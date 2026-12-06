@@ -13,7 +13,11 @@ import {
 } from './models.mjs';
 import {
   DEFAULT_SETTINGS,
+  normalizeShellEffort,
+  parseNativeModelCatalog,
+  parseNativeModelEntry,
   pickEffortForRole,
+  resolveNativeShellModel,
   resolveWorkerDraft,
   validateWorkerName,
 } from './router.mjs';
@@ -180,7 +184,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '1.3.0',
+    version: '1.3.1',
   });
 
   function getCatalog(includeHidden) {
@@ -229,6 +233,7 @@ export function createCodexSwarmServer({
       cachePath: modelsCachePath,
       includeHidden: true,
     });
+    const nativeCatalog = parseNativeModelCatalog(settings.nativeModelsSnapshot);
     const { activePlan, boundConversationId } = resolveScopedPlan({
       planId,
       conversationId,
@@ -238,6 +243,7 @@ export function createCodexSwarmServer({
     return {
       settings,
       catalog,
+      nativeCatalog,
       activePlan,
       workerStates,
       boundConversationId,
@@ -358,6 +364,8 @@ export function createCodexSwarmServer({
           modelSelectionMode: settings.modelSelectionMode,
           defaultCodexModel: settings.defaultCodexModel,
           defaultCodexEffort: settings.defaultCodexEffort,
+          defaultShellModel: settings.defaultShellModel,
+          defaultShellEffort: settings.defaultShellEffort,
           locale: settings.locale,
           visibleCodexModels: catalog.counts?.visible ?? 0,
         },
@@ -391,7 +399,7 @@ export function createCodexSwarmServer({
 
       const lines = [
         `Local Codex models (client=${catalog.clientVersion || 'unknown'}, visible=${catalog.counts.visible}, hidden=${catalog.counts.hidden}):`,
-        `Settings: approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, codex=${settings.defaultCodexModel} (effort=${settings.defaultCodexEffort}), nativeShell=${settings.defaultShellModel}, locale=${settings.locale}`,
+        `Settings: approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, codex=${settings.defaultCodexModel} (effort=${settings.defaultCodexEffort}), nativeShell=${settings.defaultShellModel} (${settings.defaultShellEffort}), locale=${settings.locale}`,
         '',
       ];
       for (const g of catalog.groups) {
@@ -419,14 +427,15 @@ export function createCodexSwarmServer({
     {
       title: 'Get Codex Swarm Settings',
       description:
-        'Read persistent Codex Swarm settings (defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort including "auto", defaultShellModel, locale, showHiddenModels, roleOverrides).',
+        'Read persistent Codex Swarm settings (defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort including "auto", defaultShellModel, defaultShellEffort, locale, showHiddenModels, roleOverrides).',
       inputSchema: {},
     },
     async () => {
       const settings = store.getSettings();
+      const nativeCatalog = parseNativeModelCatalog(settings.nativeModelsSnapshot);
       return {
         content: [{ type: 'text', text: JSON.stringify(settings, null, 2) }],
-        structuredContent: { settings },
+        structuredContent: { settings, nativeCatalog },
       };
     },
   );
@@ -436,7 +445,7 @@ export function createCodexSwarmServer({
     {
       title: 'Update Codex Swarm Settings',
       description:
-        'Persist Codex Swarm settings including defaultApprovalMode ("confirm"|"auto"), modelSelectionMode ("global_fixed"|"agent_auto"), defaultCodexModel, defaultCodexEffort (concrete effort or "auto"), defaultCodexServiceTier, defaultShellModel, locale ("zh-CN"|"en"), showHiddenModels, or roleOverrides.',
+        'Persist Codex Swarm settings including defaultApprovalMode ("confirm"|"auto"), modelSelectionMode ("global_fixed"|"agent_auto"), defaultCodexModel, defaultCodexEffort (concrete effort or "auto"), defaultCodexServiceTier, defaultShellModel, defaultShellEffort ("low"|"medium"|"high"|"extra"|"default"), locale ("zh-CN"|"en"), showHiddenModels, or roleOverrides.',
       inputSchema: {
         defaultApprovalMode: z.enum(['confirm', 'auto']).optional(),
         modelSelectionMode: z.enum(['global_fixed', 'agent_auto']).optional(),
@@ -444,6 +453,7 @@ export function createCodexSwarmServer({
         defaultCodexEffort: z.string().optional(),
         defaultCodexServiceTier: z.string().optional(),
         defaultShellModel: z.string().optional(),
+        defaultShellEffort: z.enum(['low', 'medium', 'high', 'extra', 'default']).optional(),
         locale: z.enum(['zh-CN', 'en']).optional(),
         showHiddenModels: z.boolean().optional(),
         roleOverrides: z.record(z.string(), z.any()).optional(),
@@ -465,6 +475,12 @@ export function createCodexSwarmServer({
       if (args.defaultShellModel !== undefined) {
         patch.defaultShellModel =
           String(args.defaultShellModel).trim() || DEFAULT_SETTINGS.defaultShellModel;
+      }
+      if (args.defaultShellEffort !== undefined) {
+        patch.defaultShellEffort = normalizeShellEffort(
+          args.defaultShellEffort,
+          DEFAULT_SETTINGS.defaultShellEffort,
+        );
       }
       if (args.showHiddenModels !== undefined) {
         patch.showHiddenModels = Boolean(args.showHiddenModels);
@@ -515,14 +531,15 @@ export function createCodexSwarmServer({
       }
 
       const updated = store.updateSettings(patch);
+      const nativeCatalog = parseNativeModelCatalog(updated.nativeModelsSnapshot);
       return {
         content: [
           {
             type: 'text',
-            text: `Settings updated: approval=${updated.defaultApprovalMode}, selection=${updated.modelSelectionMode}, codex=${updated.defaultCodexModel} (${updated.defaultCodexEffort}), shell=${updated.defaultShellModel}, locale=${updated.locale}.`,
+            text: `Settings updated: approval=${updated.defaultApprovalMode}, selection=${updated.modelSelectionMode}, codex=${updated.defaultCodexModel} (${updated.defaultCodexEffort}), shell=${updated.defaultShellModel} (${updated.defaultShellEffort}), locale=${updated.locale}.`,
           },
         ],
-        structuredContent: { settings: updated },
+        structuredContent: { settings: updated, nativeCatalog },
       };
     },
   );
@@ -540,6 +557,7 @@ export function createCodexSwarmServer({
     reasoningEffort: z.string().optional().describe('Concrete Codex reasoning effort (low/medium/high/xhigh/max/ultra)'),
     serviceTier: z.string().optional().describe('Optional Codex service tier (default/priority/ultrafast)'),
     shellModel: z.string().optional().describe('Optional Antigravity native shell model for Codex workers'),
+    shellEffort: z.enum(['low', 'medium', 'high', 'extra', 'default']).optional().describe('Optional Antigravity native shell effort for Codex workers'),
     workspace: z.enum(['inherit', 'share', 'branch']).optional(),
     sandbox: z.enum(['read-only', 'workspace-write']).optional(),
     ownedPaths: z.array(z.string()).optional(),
@@ -878,7 +896,40 @@ export function createCodexSwarmServer({
           dataDir: store.dataDir,
         });
 
-        const shellModel = w.shellModel || settings.defaultShellModel || 'Gemini 4 Hydrogen';
+        const liveNativeModels =
+          Array.isArray(plan.nativeModels) && plan.nativeModels.length > 0
+            ? plan.nativeModels
+            : Array.isArray(settings.nativeModelsSnapshot)
+              ? settings.nativeModelsSnapshot
+              : [];
+
+        const preferredShellModel =
+          w.shellModel || settings.defaultShellModel || DEFAULT_SETTINGS.defaultShellModel;
+        const explicitWorkerEmbeddedEffort =
+          w.shellModel && !w.shellEffort
+            ? parseNativeModelEntry(w.shellModel)?.effort
+            : null;
+        const preferredShellEffort =
+          w.shellEffort ||
+          (explicitWorkerEmbeddedEffort
+            ? undefined
+            : settings.defaultShellEffort || DEFAULT_SETTINGS.defaultShellEffort);
+        const resolvedShellModel = resolveNativeShellModel(
+          preferredShellModel,
+          preferredShellEffort,
+          liveNativeModels,
+        );
+
+        const swarmAdd = {
+          action: 'add',
+          name: w.name,
+          workspace: w.workspace || 'share',
+          brief: proxyBrief,
+        };
+        if (resolvedShellModel) {
+          swarmAdd.model = resolvedShellModel;
+        }
+
         swarmAddPayloads.push({
           workerName: w.name,
           provider: 'codex',
@@ -886,15 +937,11 @@ export function createCodexSwarmServer({
           actualModelDisplayName: w.modelDisplayName || w.model,
           reasoningEffort: w.reasoningEffort,
           serviceTier: w.serviceTier || 'default',
-          shellModel,
+          shellModel: resolvedShellModel,
+          shellModelRequested: preferredShellModel,
+          shellEffortRequested: preferredShellEffort,
           taskFile,
-          swarmAdd: {
-            action: 'add',
-            name: w.name,
-            model: shellModel,
-            workspace: w.workspace || 'share',
-            brief: proxyBrief,
-          },
+          swarmAdd,
         });
       }
 

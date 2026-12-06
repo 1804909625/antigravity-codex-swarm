@@ -1,4 +1,4 @@
-/* Smoked Obsidian & Daylight Crystal optical tokens (v1.3.0) */
+/* Smoked Obsidian & Daylight Crystal optical tokens (v1.3.1) */
 :root {
   color-scheme: dark;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -383,9 +383,28 @@ body {
 }
 
 .shell-card-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 116px;
+  gap: 8px;
+  align-items: end;
+}
+
+.shell-field {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.shell-field select {
+  width: 100%;
+}
+
+.shell-field-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-3);
+  line-height: 1.2;
 }
 
 .help-wrap {

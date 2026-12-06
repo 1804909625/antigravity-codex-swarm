@@ -15,12 +15,13 @@
   - **Selection**: `Global` (default, server-locked) / `Agent` (autonomous per-worker selection)
   - **`Agent Auto` Effort (`auto`)**: When set to `Global + Agent Auto`, the server hard-locks every Codex worker to the global model while delegating concrete reasoning effort selection per worker role/complexity; when set to a concrete level, both model and effort are strictly locked. `'auto'` is never passed raw to `codex exec`.
   - **Manual Overrides Always Win**: User edits inside the inline approval card always override `Global` locks.
-- **`/grill-me`-Style Inline Approval Flow (Infinite Wait, Zero Fake Messages)**:
+- **`/grill-me`-Style Inline Approval Flow (Hard Priority Gate & Infinite Wait)**:
+  - In `Confirm` mode, the coordinator strictly gates first — zero source reading, testing, or running other prompt-mentioned skills before user approval; it immediately creates the roster card and suspends via `ask_question`.
   - Renders an editable full roster card right inside the conversation where every edit auto-saves live (instant for selects/add/remove, 200ms debounce + blur flush for text inputs).
   - Suspends cleanly via Antigravity's native `ask_question` (no timeout, no forged user chat messages, no confirmation chatter).
   - After approval, auto-approval, or cancellation, the full roster card remains visible in clean read-only mode instead of collapsing away details.
 - **Strict Per-Conversation Isolation**: Each main conversation tracks only its own latest `/codex-swarm` plan. Opening the right side pane in a fresh conversation shows an empty Workers view and defaults to `Codex Models` — never leaking another conversation's history.
-- **Standalone Native Relay Shell Card + `?` Glassmorphic Tooltip**: Includes `<datalist>` completions from your account's native Antigravity models and a hover/focus tooltip explaining the lightweight relay shell mechanism.
+- **Standalone Native Relay Shell Linked Dropdowns + `?` Glassmorphic Tooltip**: Automatically aggregates your account's synced native Antigravity models by base model and supported effort tiers (with built-in official fallback defaults), offering instant auto-saving **Native Model + Effort** dropdowns (default `Gemini 4 Hydrogen` + `Low`; single-tier models lock to disabled `Default`) and automatic server-side resolution on launch.
 - **Native Bilingual UI (`zh-CN` / `en`) + Keyed Incremental DOM Patching**: Instant in-place `中 / EN` switching in the top bar with zero F5-style repaints and zero idle polling.
 
 ---
@@ -60,7 +61,7 @@ No Antigravity restart is required. Open **`Overview → Plugins → Codex Swarm
 1. **Configure Policies & Defaults in the Right Side Pane**:
    - Toggle **Approval** (`Confirm | Auto`), **Selection** (`Global | Agent`), and language (`中 / EN`) in place;
    - Click **`Agent Auto`** or any concrete effort (`low / medium / high / xhigh / max / ultra`) directly under a model to save it as your default immediately;
-   - Configure the native relay shell model (default `Gemini 4 Hydrogen`) in the standalone card below (hover `?` for details).
+   - Choose the native relay shell model and effort level (default `Gemini 4 Hydrogen` + `Low`) via the auto-saving linked dropdowns below (hover `?` for details).
 2. **Confirm Mode (Default)**:
    ```text
    /codex-swarm Refactor auth middleware and add integration tests

@@ -26,12 +26,17 @@ export const DICTIONARIES = {
     modelsLoading: '正在读取本机 Codex 模型列表...',
     modelsEmpty: '未检测到 ~/.codex/models_cache.json 模型缓存。',
     shellCardTitle: 'Swarm 通信壳模型（原生）',
-    shellCardPlaceholder: '例如：Gemini 4 Hydrogen',
-    shellSaveBtn: '保存',
+    shellModelLabel: '原生模型',
+    shellEffortLabel: '推理等级',
+    shellEffortLow: 'Low',
+    shellEffortMedium: 'Medium',
+    shellEffortHigh: 'High',
+    shellEffortExtra: 'Extra',
+    shellEffortDefault: 'Default',
     shellHelpAria: '查看通信壳模型说明',
     shellHelpTitle: '什么是原生通信壳模型？',
     shellHelpBody:
-      'Antigravity 原生 Swarm 节点只接受 Antigravity 原生模型，不能直接填入 GPT 模型名。Codex 子代理会在外层套一个极轻量的原生“传话壳”——它不写代码、不做重推理，只负责调起本机 Codex CLI 执行任务并将结果汇报到 Swarm 消息板。推荐选择速度最快、最省额度的 Gemini 4 Hydrogen；若当前账号不可用，启动时会自动兜底跟随主对话模型。',
+      'Antigravity 原生 Swarm 节点只接受 Antigravity 原生模型，不能直接填入 GPT 模型名。Codex 子代理会在外层套一个极轻量的原生“传话壳”——它不写代码、不做重推理，只负责调起本机 Codex CLI 执行任务并将结果汇报到 Swarm 消息板。可在此切换其他 Antigravity 原生模型与推理等级；默认推荐速度最快、最省额度的 Gemini 4 Hydrogen (Low)，若当前账号不可用，启动时会自动兜底跟随主对话模型。',
     workersEmptyTitle: '当前会话暂无 /codex-swarm 子代理',
     workersEmptyHint: '在左侧主对话输入 /codex-swarm 任务描述后，此处将仅显示本会话当次创建的子代理运行状态。',
     workerTurns: '{count}轮',
@@ -52,7 +57,7 @@ export const DICTIONARIES = {
     toastSelectionGlobal: '选模策略已设为：全局统一',
     toastSelectionAgent: '选模策略已设为：Agent自主',
     toastDefaultSaved: '默认配置已设为：{model} ({effort})',
-    toastShellSaved: '通信壳模型已保存：{model}',
+    toastShellSaved: '通信壳已保存：{model} ({effort})',
     toastLocaleSaved: '界面语言已切换为简体中文',
     toastSyncFailed: '同步失败：{error}',
     toastSaveFailed: '保存失败：{error}',
@@ -113,12 +118,17 @@ export const DICTIONARIES = {
     modelsLoading: 'Loading local Codex models...',
     modelsEmpty: 'Local ~/.codex/models_cache.json not found.',
     shellCardTitle: 'Swarm Relay Shell (Native)',
-    shellCardPlaceholder: 'e.g. Gemini 4 Hydrogen',
-    shellSaveBtn: 'Save',
+    shellModelLabel: 'Native Model',
+    shellEffortLabel: 'Effort',
+    shellEffortLow: 'Low',
+    shellEffortMedium: 'Medium',
+    shellEffortHigh: 'High',
+    shellEffortExtra: 'Extra',
+    shellEffortDefault: 'Default',
     shellHelpAria: 'About native relay shell model',
     shellHelpTitle: 'Why a Native Relay Shell Model?',
     shellHelpBody:
-      'Antigravity native Swarm only accepts native Antigravity models on its board. Each Codex worker uses a tiny native relay shell that writes no code and performs no heavy reasoning—it simply invokes your local Codex CLI and posts results back to the Swarm board. Gemini 4 Hydrogen is recommended as the fastest, lowest-cost shell; if unavailable on your account, it automatically falls back to your active conversation model.',
+      'Antigravity native Swarm only accepts native Antigravity models on its board. Each Codex worker uses a tiny native relay shell that writes no code and performs no heavy reasoning—it simply invokes your local Codex CLI and posts results back to the Swarm board. You can switch to any available Antigravity native model and effort level here; Gemini 4 Hydrogen (Low) is recommended as the fastest, lowest-cost default, and if unavailable on your account it automatically falls back to your active conversation model.',
     workersEmptyTitle: 'No /codex-swarm workers in this conversation',
     workersEmptyHint:
       'Run /codex-swarm <task> in the main conversation on the left. Only subagents created for this conversation are shown here.',
@@ -140,7 +150,7 @@ export const DICTIONARIES = {
     toastSelectionGlobal: 'Model selection: Global fixed',
     toastSelectionAgent: 'Model selection: Agent auto',
     toastDefaultSaved: 'Default saved: {model} ({effort})',
-    toastShellSaved: 'Relay shell saved: {model}',
+    toastShellSaved: 'Relay shell saved: {model} ({effort})',
     toastLocaleSaved: 'Language switched to English',
     toastSyncFailed: 'Sync failed: {error}',
     toastSaveFailed: 'Save failed: {error}',
@@ -197,4 +207,16 @@ export function formatEffortLabel(locale, effort) {
   const e = String(effort || '').trim().toLowerCase();
   if (e === 'auto') return t(locale, 'effortAuto');
   return e || 'high';
+}
+
+export function formatShellEffortLabel(locale, effort) {
+  const e = String(effort || '').trim().toLowerCase();
+  const keyMap = {
+    low: 'shellEffortLow',
+    medium: 'shellEffortMedium',
+    high: 'shellEffortHigh',
+    extra: 'shellEffortExtra',
+    default: 'shellEffortDefault',
+  };
+  return t(locale, keyMap[e] || 'shellEffortDefault');
 }

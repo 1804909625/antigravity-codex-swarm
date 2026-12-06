@@ -5,12 +5,21 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import {
   formatEffortLabel,
+  formatShellEffortLabel,
   normalizeLocale,
   t,
 } from './i18n.js';
-import { applyThemeToDocument, escapeHtml } from './shared.js';
+import { applyThemeToDocument } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '1.3.0' }, {});
+const app = new App({ name: 'Codex Swarm', version: '1.3.1' }, {});
+
+const FALLBACK_NATIVE_MODELS = [
+  { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'extra'], hasEfforts: true },
+  { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'extra'], hasEfforts: true },
+  { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', efforts: ['low', 'medium', 'high'], hasEfforts: true },
+  { id: 'claude-sonnet-5-5-thinking', name: 'Claude Sonnet 5.5 (thinking)', efforts: [], hasEfforts: false },
+  { id: 'claude-opus-5-5-thinking', name: 'Claude Opus 5.5 (thinking)', efforts: [], hasEfforts: false },
+];
 
 const state = {
   tab: 'models', // 'models' | 'swarm'
@@ -21,7 +30,6 @@ const state = {
   busy: false,
   pollTimer: null,
   toastTimer: null,
-  shellModelDraft: null,
   mounted: false,
 };
 
@@ -56,8 +64,23 @@ function setBusy(flag) {
   dom.shell
     .querySelectorAll('[data-busy-lock="1"]')
     .forEach((el) => {
-      el.disabled = flag;
+      el.disabled = flag || el.dataset.lockedDisabled === '1';
     });
+}
+
+function normalizeNativeKey(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function getNativeCatalogModels() {
+  const models = state.dashboard?.nativeCatalog?.models;
+  return Array.isArray(models) && models.length > 0
+    ? models
+    : FALLBACK_NATIVE_MODELS;
 }
 
 function statusMeta(status, locale) {
@@ -139,9 +162,14 @@ function mountShellOnce() {
             </span>
           </div>
           <div class="shell-card-controls">
-            <input type="text" id="set-shell-model" list="native-shell-options" style="flex:1;" />
-            <datalist id="native-shell-options"></datalist>
-            <button type="button" class="btn btn-xs btn-primary" id="btn-save-shell" data-busy-lock="1"></button>
+            <div class="shell-field">
+              <label class="shell-field-label" for="set-shell-model" id="lbl-shell-model"></label>
+              <select id="set-shell-model" data-busy-lock="1"></select>
+            </div>
+            <div class="shell-field">
+              <label class="shell-field-label" for="set-shell-effort" id="lbl-shell-effort"></label>
+              <select id="set-shell-effort" data-busy-lock="1"></select>
+            </div>
           </div>
         </div>
       </div>
@@ -190,9 +218,10 @@ function mountShellOnce() {
   dom.shellHelpBtn = document.getElementById('shell-help-btn');
   dom.shellHelpTitle = document.getElementById('shell-help-title');
   dom.shellHelpBody = document.getElementById('shell-help-body');
-  dom.shellModelInput = document.getElementById('set-shell-model');
-  dom.shellDatalist = document.getElementById('native-shell-options');
-  dom.btnSaveShell = document.getElementById('btn-save-shell');
+  dom.lblShellModel = document.getElementById('lbl-shell-model');
+  dom.lblShellEffort = document.getElementById('lbl-shell-effort');
+  dom.shellModelSelect = document.getElementById('set-shell-model');
+  dom.shellEffortSelect = document.getElementById('set-shell-effort');
   dom.swarmEmpty = document.getElementById('swarm-empty');
   dom.swarmEmptyTitle = document.getElementById('swarm-empty-title');
   dom.swarmEmptyHint = document.getElementById('swarm-empty-hint');
@@ -252,22 +281,48 @@ function mountShellOnce() {
     });
   });
 
-  dom.shellModelInput.addEventListener('input', (e) => {
-    state.shellModelDraft = e.target.value;
+  dom.shellModelSelect.addEventListener('change', () => {
+    if (state.busy) return;
+    const selectedName = dom.shellModelSelect.value;
+    if (!selectedName) return;
+    const models = getNativeCatalogModels();
+    const entry =
+      models.find((m) => m.name === selectedName) ||
+      models.find((m) => m.id === normalizeNativeKey(selectedName));
+    const curEff = state.dashboard?.settings?.defaultShellEffort || 'low';
+    const efforts = Array.isArray(entry?.efforts) ? entry.efforts : [];
+    const nextEffort =
+      efforts.length === 0
+        ? 'default'
+        : efforts.includes(curEff)
+          ? curEff
+          : efforts.includes('low')
+            ? 'low'
+            : efforts[0];
+    saveSettingsPatch(
+      { defaultShellModel: selectedName, defaultShellEffort: nextEffort },
+      (loc) =>
+        t(loc, 'toastShellSaved', {
+          model: selectedName,
+          effort: formatShellEffortLabel(loc, nextEffort),
+        }),
+    );
   });
 
-  dom.shellModelInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      dom.btnSaveShell.click();
-    }
-  });
-
-  dom.btnSaveShell.addEventListener('click', () => {
-    const val = dom.shellModelInput.value.trim();
-    if (!val) return;
-    saveSettingsPatch({ defaultShellModel: val }, (loc) =>
-      t(loc, 'toastShellSaved', { model: val }),
+  dom.shellEffortSelect.addEventListener('change', () => {
+    if (state.busy || dom.shellEffortSelect.disabled) return;
+    const selectedName =
+      dom.shellModelSelect.value ||
+      state.dashboard?.settings?.defaultShellModel ||
+      'Gemini 4 Hydrogen';
+    const nextEffort = dom.shellEffortSelect.value || 'low';
+    saveSettingsPatch(
+      { defaultShellModel: selectedName, defaultShellEffort: nextEffort },
+      (loc) =>
+        t(loc, 'toastShellSaved', {
+          model: selectedName,
+          effort: formatShellEffortLabel(loc, nextEffort),
+        }),
     );
   });
 
@@ -334,8 +389,8 @@ function patchStaticI18n() {
   dom.shellHelpBtn.setAttribute('aria-label', t(loc, 'shellHelpAria'));
   dom.shellHelpTitle.textContent = t(loc, 'shellHelpTitle');
   dom.shellHelpBody.textContent = t(loc, 'shellHelpBody');
-  dom.shellModelInput.placeholder = t(loc, 'shellCardPlaceholder');
-  dom.btnSaveShell.textContent = t(loc, 'shellSaveBtn');
+  dom.lblShellModel.textContent = t(loc, 'shellModelLabel');
+  dom.lblShellEffort.textContent = t(loc, 'shellEffortLabel');
 
   dom.swarmEmptyTitle.textContent = t(loc, 'workersEmptyTitle');
   dom.swarmEmptyHint.textContent = t(loc, 'workersEmptyHint');
@@ -367,28 +422,72 @@ function patchPolicyAndShell() {
   const effLabel = formatEffortLabel(loc, s.defaultCodexEffort || 'high');
   dom.activeDefaultReadout.textContent = `${s.defaultCodexModel || 'gpt-6.2-sol'} · ${effLabel}`;
 
-  // Update native relay shell input & datalist suggestions incrementally
-  const shellVal = s.defaultShellModel || 'Gemini 4 Hydrogen';
-  if (document.activeElement !== dom.shellModelInput) {
-    dom.shellModelInput.value = shellVal;
-    state.shellModelDraft = shellVal;
+  // Incrementally patch linked Native Relay Shell Model + Effort dropdowns
+  const curModelName = s.defaultShellModel || 'Gemini 4 Hydrogen';
+  const curEffort = s.defaultShellEffort || 'low';
+  const catalogModels = getNativeCatalogModels();
+  const curKey = normalizeNativeKey(curModelName);
+
+  let activeEntry =
+    catalogModels.find((m) => m.name === curModelName) ||
+    catalogModels.find((m) => m.name.toLowerCase() === curModelName.toLowerCase()) ||
+    catalogModels.find((m) => m.id === curKey) ||
+    null;
+
+  const optionModels = activeEntry
+    ? catalogModels
+    : [
+        ...catalogModels,
+        { id: curKey || '__custom__', name: curModelName, efforts: [], hasEfforts: false },
+      ];
+  if (!activeEntry) {
+    activeEntry = optionModels[optionModels.length - 1];
   }
 
-  const nativeChoices = [
-    ...new Set([
-      ...(s.nativeModelsSnapshot || []),
-      'Gemini 4 Hydrogen',
-      'Gemini 4 Neon',
-      'Gemini 4 Carbon',
-    ]),
-  ].filter(Boolean);
-  const sig = nativeChoices.join('|');
-  if (dom.shellDatalist.dataset.sig !== sig) {
-    dom.shellDatalist.dataset.sig = sig;
-    dom.shellDatalist.innerHTML = nativeChoices
-      .map((m) => `<option value="${escapeHtml(m)}"></option>`)
-      .join('');
+  const modelSig = optionModels.map((m) => m.name).join('|');
+  if (dom.shellModelSelect.dataset.sig !== modelSig) {
+    dom.shellModelSelect.dataset.sig = modelSig;
+    const frag = document.createDocumentFragment();
+    for (const m of optionModels) {
+      const opt = document.createElement('option');
+      opt.value = m.name;
+      opt.textContent = m.name;
+      frag.appendChild(opt);
+    }
+    dom.shellModelSelect.replaceChildren(frag);
   }
+  if (dom.shellModelSelect.value !== activeEntry.name) {
+    dom.shellModelSelect.value = activeEntry.name;
+  }
+
+  const efforts = Array.isArray(activeEntry.efforts) ? activeEntry.efforts : [];
+  const isSingleTier = efforts.length === 0;
+  const effOptions = isSingleTier ? ['default'] : efforts;
+  const activeEffort = isSingleTier
+    ? 'default'
+    : efforts.includes(curEffort)
+      ? curEffort
+      : efforts.includes('low')
+        ? 'low'
+        : efforts[0];
+
+  const effSig = `${loc}|${effOptions.join(',')}`;
+  if (dom.shellEffortSelect.dataset.sig !== effSig) {
+    dom.shellEffortSelect.dataset.sig = effSig;
+    const frag = document.createDocumentFragment();
+    for (const eff of effOptions) {
+      const opt = document.createElement('option');
+      opt.value = eff;
+      opt.textContent = formatShellEffortLabel(loc, eff);
+      frag.appendChild(opt);
+    }
+    dom.shellEffortSelect.replaceChildren(frag);
+  }
+  if (dom.shellEffortSelect.value !== activeEffort) {
+    dom.shellEffortSelect.value = activeEffort;
+  }
+  dom.shellEffortSelect.dataset.lockedDisabled = isSingleTier ? '1' : '0';
+  dom.shellEffortSelect.disabled = isSingleTier || state.busy;
 }
 
 // Single unified visible group + single collapsed hidden group (keyed incremental DOM diff)
@@ -766,6 +865,9 @@ async function saveSettingsPatch(patch, okMsgBuilder) {
     if (res?.isError) throw new Error(res.content?.[0]?.text || 'Save failed');
     if (res?.structuredContent?.settings && state.dashboard) {
       state.dashboard.settings = res.structuredContent.settings;
+      if (res.structuredContent.nativeCatalog) {
+        state.dashboard.nativeCatalog = res.structuredContent.nativeCatalog;
+      }
       // Incremental in-place update — ZERO full redraw!
       patchStaticI18n();
       patchPolicyAndShell();

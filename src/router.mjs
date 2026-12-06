@@ -5,6 +5,61 @@ import {
   validateCodexSelection,
 } from './models.mjs';
 
+export const NATIVE_EFFORT_ORDER = Object.freeze(['low', 'medium', 'high', 'extra']);
+export const SHELL_EFFORT_VALUES = Object.freeze(['low', 'medium', 'high', 'extra', 'default']);
+
+export const DEFAULT_NATIVE_MODEL_CATALOG = Object.freeze([
+  Object.freeze({
+    id: 'gemini-4-hydrogen',
+    name: 'Gemini 4 Hydrogen',
+    efforts: Object.freeze(['low', 'medium', 'high', 'extra']),
+    hasEfforts: true,
+    baseIdentifier: null,
+    variants: Object.freeze({}),
+    rawIdentifiers: Object.freeze([]),
+  }),
+  Object.freeze({
+    id: 'gemini-4-neon',
+    name: 'Gemini 4 Neon',
+    efforts: Object.freeze(['low', 'medium', 'high', 'extra']),
+    hasEfforts: true,
+    baseIdentifier: null,
+    variants: Object.freeze({}),
+    rawIdentifiers: Object.freeze([]),
+  }),
+  Object.freeze({
+    id: 'gemini-4-carbon',
+    name: 'Gemini 4 Carbon',
+    efforts: Object.freeze(['low', 'medium', 'high']),
+    hasEfforts: true,
+    baseIdentifier: null,
+    variants: Object.freeze({}),
+    rawIdentifiers: Object.freeze([]),
+  }),
+  Object.freeze({
+    id: 'claude-sonnet-5-5-thinking',
+    name: 'Claude Sonnet 5.5 (thinking)',
+    efforts: Object.freeze([]),
+    hasEfforts: false,
+    baseIdentifier: 'Claude Sonnet 5.5 (thinking)',
+    variants: Object.freeze({}),
+    rawIdentifiers: Object.freeze([]),
+  }),
+  Object.freeze({
+    id: 'claude-opus-5-5-thinking',
+    name: 'Claude Opus 5.5 (thinking)',
+    efforts: Object.freeze([]),
+    hasEfforts: false,
+    baseIdentifier: 'Claude Opus 5.5 (thinking)',
+    variants: Object.freeze({}),
+    rawIdentifiers: Object.freeze([]),
+  }),
+]);
+
+const KNOWN_NATIVE_DISPLAY_NAMES = new Map(
+  DEFAULT_NATIVE_MODEL_CATALOG.map((m) => [m.id, m.name]),
+);
+
 export const DEFAULT_SETTINGS = Object.freeze({
   defaultApprovalMode: 'confirm', // 'confirm' (wait for user) | 'auto'
   modelSelectionMode: 'global_fixed', // 'global_fixed' (lock to global default) | 'agent_auto'
@@ -12,12 +67,241 @@ export const DEFAULT_SETTINGS = Object.freeze({
   defaultCodexEffort: 'high', // concrete effort or 'auto' (Agent Auto effort)
   defaultCodexServiceTier: 'default',
   defaultShellModel: 'Gemini 4 Hydrogen',
+  defaultShellEffort: 'low', // 'low' | 'medium' | 'high' | 'extra' | 'default'
   locale: 'zh-CN', // 'zh-CN' | 'en'
   permissionProfile: 'turbo',
   showHiddenModels: false,
   roleOverrides: {},
   nativeModelsSnapshot: [],
 });
+
+export function normalizeShellEffort(raw, fallback = DEFAULT_SETTINGS.defaultShellEffort) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return fallback;
+  if (s === 'low') return 'low';
+  if (s === 'medium' || s === 'med') return 'medium';
+  if (s === 'high') return 'high';
+  if (s === 'extra' || s === 'xhigh' || s === 'extra high' || s === 'extra-high' || s === 'extra_high') {
+    return 'extra';
+  }
+  if (s === 'default') return 'default';
+  return fallback;
+}
+
+function canonicalizeNativeEffortToken(token) {
+  const s = String(token || '').trim().toLowerCase();
+  if (s === 'low') return 'low';
+  if (s === 'medium' || s === 'med') return 'medium';
+  if (s === 'high') return 'high';
+  if (s === 'extra' || s === 'xhigh' || /^extra[\s_-]*high$/.test(s)) {
+    return 'extra';
+  }
+  return null;
+}
+
+export function normalizeNativeBaseKey(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function isHumanReadableNativeName(name) {
+  return /[A-Z]/.test(name) || /\s/.test(name);
+}
+
+function extractRawNativeString(entry) {
+  if (typeof entry === 'string') return entry.trim();
+  if (entry && typeof entry === 'object') {
+    return String(entry.displayName || entry.name || entry.id || '').trim();
+  }
+  return '';
+}
+
+export function parseNativeModelEntry(raw) {
+  const clean = extractRawNativeString(raw);
+  if (!clean) return null;
+
+  let rawBase = clean;
+  let effort = null;
+
+  // 1. Parenthesized effort suffix: "Gemini 4 Hydrogen (Low)", "Gemini 4 Neon (Extra High)"
+  const parenMatch = clean.match(
+    /^(.*?)\s*\((low|medium|med|high|extra[\s_-]*high|extra|xhigh)\)\s*$/i,
+  );
+  if (parenMatch && parenMatch[1].trim()) {
+    rawBase = parenMatch[1].trim();
+    effort = canonicalizeNativeEffortToken(parenMatch[2]);
+  } else {
+    // 2. Delimiter-separated suffix: "gemini-4-hydrogen-low", "gemini-4-neon-xhigh", "Gemini 4 Hydrogen High"
+    const delimMatch = clean.match(
+      /^(.*?)(?:[-_]+|\s+)(low|medium|high|extra[-_\s]?high|xhigh|extra)$/i,
+    );
+    if (delimMatch && delimMatch[1].trim()) {
+      rawBase = delimMatch[1].trim();
+      effort = canonicalizeNativeEffortToken(delimMatch[2]);
+    }
+  }
+
+  const id = normalizeNativeBaseKey(rawBase);
+  if (!id) return null;
+
+  return {
+    raw: clean,
+    id,
+    rawBase,
+    effort,
+  };
+}
+
+function aggregateLiveNativeModels(nativeModels) {
+  const list = Array.isArray(nativeModels) ? nativeModels : [];
+  const groups = [];
+  const byId = new Map();
+
+  for (const item of list) {
+    const parsed = parseNativeModelEntry(item);
+    if (!parsed) continue;
+
+    let group = byId.get(parsed.id);
+    if (!group) {
+      const initialName = isHumanReadableNativeName(parsed.rawBase)
+        ? parsed.rawBase
+        : KNOWN_NATIVE_DISPLAY_NAMES.get(parsed.id) || parsed.rawBase;
+      group = {
+        id: parsed.id,
+        name: initialName,
+        _hasHumanName: isHumanReadableNativeName(parsed.rawBase),
+        efforts: [],
+        hasEfforts: false,
+        baseIdentifier: null,
+        variants: {},
+        rawIdentifiers: [],
+      };
+      byId.set(parsed.id, group);
+      groups.push(group);
+    } else if (!group._hasHumanName && isHumanReadableNativeName(parsed.rawBase)) {
+      group.name = parsed.rawBase;
+      group._hasHumanName = true;
+    }
+
+    if (!group.rawIdentifiers.includes(parsed.raw)) {
+      group.rawIdentifiers.push(parsed.raw);
+    }
+
+    if (parsed.effort) {
+      if (!group.variants[parsed.effort]) {
+        group.variants[parsed.effort] = parsed.raw;
+      }
+      if (!group.efforts.includes(parsed.effort)) {
+        group.efforts.push(parsed.effort);
+      }
+    } else if (!group.baseIdentifier) {
+      group.baseIdentifier = parsed.raw;
+    }
+  }
+
+  for (const g of groups) {
+    g.efforts.sort(
+      (a, b) => NATIVE_EFFORT_ORDER.indexOf(a) - NATIVE_EFFORT_ORDER.indexOf(b),
+    );
+    g.hasEfforts = g.efforts.length > 0;
+    delete g._hasHumanName;
+  }
+
+  return { groups, byId };
+}
+
+export function parseNativeModelCatalog(nativeModelsSnapshot) {
+  const { groups } = aggregateLiveNativeModels(nativeModelsSnapshot);
+  if (groups.length > 0) {
+    return {
+      source: 'snapshot',
+      models: groups,
+    };
+  }
+  return {
+    source: 'fallback',
+    models: DEFAULT_NATIVE_MODEL_CATALOG.map((m) => ({
+      id: m.id,
+      name: m.name,
+      efforts: [...m.efforts],
+      hasEfforts: m.hasEfforts,
+      baseIdentifier: m.baseIdentifier,
+      variants: { ...m.variants },
+      rawIdentifiers: [...m.rawIdentifiers],
+    })),
+  };
+}
+
+export function resolveNativeShellModel(preferredModel, preferredEffort, nativeModels) {
+  const prefClean = extractRawNativeString(preferredModel);
+  const rawList = (Array.isArray(nativeModels) ? nativeModels : [])
+    .map(extractRawNativeString)
+    .filter(Boolean);
+
+  if (!prefClean || rawList.length === 0) {
+    return null;
+  }
+
+  const { byId } = aggregateLiveNativeModels(rawList);
+  const prefParsed = parseNativeModelEntry(prefClean);
+  if (!prefParsed) return null;
+
+  const explicitEffortRaw = String(preferredEffort || '').trim().toLowerCase();
+  let targetEffort = 'default';
+  if (explicitEffortRaw === 'default') {
+    targetEffort = 'default';
+  } else if (explicitEffortRaw) {
+    const canon = canonicalizeNativeEffortToken(explicitEffortRaw);
+    targetEffort = canon || prefParsed.effort || 'default';
+  } else if (prefParsed.effort) {
+    targetEffort = prefParsed.effort;
+  }
+
+  const entry = byId.get(prefParsed.id);
+  if (!entry) {
+    const exactMatch = rawList.find(
+      (item) => item.toLowerCase() === prefClean.toLowerCase(),
+    );
+    return exactMatch || null;
+  }
+
+  if (targetEffort !== 'default') {
+    if (entry.variants[targetEffort]) {
+      return entry.variants[targetEffort];
+    }
+    if (entry.baseIdentifier) {
+      return entry.baseIdentifier;
+    }
+    if (entry.efforts.length > 0) {
+      const targetIdx = NATIVE_EFFORT_ORDER.indexOf(targetEffort);
+      let bestEffort = entry.efforts[0];
+      let bestDist = Infinity;
+      for (const eff of entry.efforts) {
+        const dist = Math.abs(NATIVE_EFFORT_ORDER.indexOf(eff) - targetIdx);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestEffort = eff;
+        }
+      }
+      return entry.variants[bestEffort] || null;
+    }
+    return null;
+  }
+
+  if (entry.baseIdentifier) {
+    return entry.baseIdentifier;
+  }
+  if (entry.variants.low) {
+    return entry.variants.low;
+  }
+  if (entry.efforts.length > 0) {
+    return entry.variants[entry.efforts[0]] || null;
+  }
+  return null;
+}
 
 const RESERVED_WORKER_NAMES = new Set(['all', 'coordinator']);
 
@@ -318,7 +602,10 @@ export function resolveWorkerDraft(
         modelGroup: lockedEntry.visibility === 'hide' ? 'Hidden / Special' : 'Codex',
         reasoningEffort: concreteEffort,
         serviceTier: tier,
-        shellModel: draft.shellModel || mergedSettings.defaultShellModel,
+        shellModel: draft.shellModel ? String(draft.shellModel).trim() : '',
+        shellEffort: draft.shellEffort
+          ? normalizeShellEffort(draft.shellEffort, '')
+          : '',
         workspace,
         sandbox,
         ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
@@ -374,7 +661,10 @@ export function resolveWorkerDraft(
         complexity,
         provider: 'codex',
         ...validated.normalized,
-        shellModel: draft.shellModel || mergedSettings.defaultShellModel,
+        shellModel: draft.shellModel ? String(draft.shellModel).trim() : '',
+        shellEffort: draft.shellEffort
+          ? normalizeShellEffort(draft.shellEffort, '')
+          : '',
         workspace,
         sandbox,
         ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
@@ -415,7 +705,10 @@ export function resolveWorkerDraft(
         pickedEntry,
         draft.serviceTier || autoPicked.serviceTier || 'default',
       ),
-      shellModel: draft.shellModel || mergedSettings.defaultShellModel,
+      shellModel: draft.shellModel ? String(draft.shellModel).trim() : '',
+      shellEffort: draft.shellEffort
+        ? normalizeShellEffort(draft.shellEffort, '')
+        : '',
       workspace,
       sandbox,
       ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],

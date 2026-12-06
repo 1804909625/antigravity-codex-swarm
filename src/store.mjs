@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_SETTINGS } from './router.mjs';
+import { DEFAULT_SETTINGS, normalizeShellEffort } from './router.mjs';
 
 export function resolveDataDir(explicitDir) {
   if (explicitDir && String(explicitDir).trim()) {
@@ -95,6 +95,13 @@ export class CodexSwarmStore {
       merged.modelSelectionMode === 'agent_auto'
         ? 'agent_auto'
         : 'global_fixed';
+    merged.defaultShellModel =
+      String(merged.defaultShellModel || '').trim() ||
+      DEFAULT_SETTINGS.defaultShellModel;
+    merged.defaultShellEffort = normalizeShellEffort(
+      merged.defaultShellEffort,
+      DEFAULT_SETTINGS.defaultShellEffort,
+    );
     merged.locale = merged.locale === 'en' ? 'en' : 'zh-CN';
     return merged;
   }
@@ -118,6 +125,13 @@ export class CodexSwarmStore {
       next.defaultApprovalMode === 'auto' ? 'auto' : 'confirm';
     next.modelSelectionMode =
       next.modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
+    next.defaultShellModel =
+      String(next.defaultShellModel || '').trim() ||
+      DEFAULT_SETTINGS.defaultShellModel;
+    next.defaultShellEffort = normalizeShellEffort(
+      next.defaultShellEffort,
+      DEFAULT_SETTINGS.defaultShellEffort,
+    );
     next.locale = next.locale === 'en' ? 'en' : 'zh-CN';
     writeJsonAtomic(this.settingsPath, next);
     return next;
