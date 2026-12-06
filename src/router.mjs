@@ -5,78 +5,29 @@ import {
   validateCodexSelection,
 } from './models.mjs';
 
-export const NATIVE_EFFORT_ORDER = Object.freeze(['low', 'medium', 'high', 'extra']);
-export const SHELL_EFFORT_VALUES = Object.freeze(['low', 'medium', 'high', 'extra', 'default']);
+export const RECLAIM_TTL_OPTIONS = Object.freeze([1, 24, 168]);
 
-export const DEFAULT_NATIVE_MODEL_CATALOG = Object.freeze([
-  Object.freeze({
-    id: 'gemini-4-hydrogen',
-    name: 'Gemini 4 Hydrogen',
-    efforts: Object.freeze(['low', 'medium', 'high', 'extra']),
-    hasEfforts: true,
-    baseIdentifier: null,
-    variants: Object.freeze({}),
-    rawIdentifiers: Object.freeze([]),
-  }),
-  Object.freeze({
-    id: 'gemini-4-neon',
-    name: 'Gemini 4 Neon',
-    efforts: Object.freeze(['low', 'medium', 'high', 'extra']),
-    hasEfforts: true,
-    baseIdentifier: null,
-    variants: Object.freeze({}),
-    rawIdentifiers: Object.freeze([]),
-  }),
-  Object.freeze({
-    id: 'gemini-4-carbon',
-    name: 'Gemini 4 Carbon',
-    efforts: Object.freeze(['low', 'medium', 'high']),
-    hasEfforts: true,
-    baseIdentifier: null,
-    variants: Object.freeze({}),
-    rawIdentifiers: Object.freeze([]),
-  }),
-  Object.freeze({
-    id: 'claude-sonnet-5-5-thinking',
-    name: 'Claude Sonnet 5.5 (thinking)',
-    efforts: Object.freeze([]),
-    hasEfforts: false,
-    baseIdentifier: 'Claude Sonnet 5.5 (thinking)',
-    variants: Object.freeze({}),
-    rawIdentifiers: Object.freeze([]),
-  }),
-  Object.freeze({
-    id: 'claude-opus-5-5-thinking',
-    name: 'Claude Opus 5.5 (thinking)',
-    efforts: Object.freeze([]),
-    hasEfforts: false,
-    baseIdentifier: 'Claude Opus 5.5 (thinking)',
-    variants: Object.freeze({}),
-    rawIdentifiers: Object.freeze([]),
-  }),
-]);
-
-const KNOWN_NATIVE_DISPLAY_NAMES = new Map([
-  ...DEFAULT_NATIVE_MODEL_CATALOG.map((m) => [m.id, m.name]),
-  ['claude-sonnet-5-5', 'Claude Sonnet 5.5'],
-  ['claude-opus-5-5', 'Claude Opus 5.5'],
-]);
+export function normalizeReclaimTtlHours(raw, fallback = 24) {
+  const num = Number(raw);
+  if (RECLAIM_TTL_OPTIONS.includes(num)) return num;
+  return RECLAIM_TTL_OPTIONS.includes(fallback) ? fallback : 24;
+}
 
 export const DEFAULT_SETTINGS = Object.freeze({
   defaultApprovalMode: 'confirm', // 'confirm' (wait for user) | 'auto'
   modelSelectionMode: 'global_fixed', // 'global_fixed' (lock to global default) | 'agent_auto'
   defaultCodexModel: 'gpt-6.2-sol',
-  defaultCodexEffort: 'high', // concrete effort or 'auto' (Agent Auto effort)
+  defaultCodexEffort: 'high', // concrete effort or 'auto' (Auto Effort by task difficulty)
   defaultCodexServiceTier: 'default',
   agentAllowedModels: [], // empty = all visible models; non-empty = explicit slug[] whitelist for agent_auto
   agentModelEfforts: {}, // slug -> 'auto' (by task difficulty) | concrete effort (hard-locked for that model in agent_auto)
-  defaultShellModel: 'Gemini 4 Hydrogen',
-  defaultShellEffort: 'low', // 'low' | 'medium' | 'high' | 'extra' | 'default'
+  autoReclaimEnabled: true, // periodic & cold-start cleanup of finished Codex sessions & clean worktrees
+  reclaimTtlHours: 24, // 1 | 24 | 168
+  reclaimSkipDirtyWorktrees: true, // protect worktrees with uncommitted changes during auto-reclaim
   locale: 'zh-CN', // 'zh-CN' | 'en'
   permissionProfile: 'turbo',
   showHiddenModels: false,
   roleOverrides: {},
-  nativeModelsSnapshot: [],
 });
 
 export function normalizeSlugList(list) {
@@ -169,234 +120,6 @@ export function resolveAgentAllowedPool(catalog, settings = DEFAULT_SETTINGS) {
   };
 }
 
-export function normalizeShellEffort(raw, fallback = DEFAULT_SETTINGS.defaultShellEffort) {
-  const s = String(raw || '').trim().toLowerCase();
-  if (!s) return fallback;
-  if (s === 'low') return 'low';
-  if (s === 'medium' || s === 'med') return 'medium';
-  if (s === 'high') return 'high';
-  if (s === 'extra' || s === 'xhigh' || s === 'extra high' || s === 'extra-high' || s === 'extra_high') {
-    return 'extra';
-  }
-  if (s === 'default') return 'default';
-  return fallback;
-}
-
-function canonicalizeNativeEffortToken(token) {
-  const s = String(token || '').trim().toLowerCase();
-  if (s === 'low') return 'low';
-  if (s === 'medium' || s === 'med') return 'medium';
-  if (s === 'high') return 'high';
-  if (s === 'extra' || s === 'xhigh' || /^extra[\s_-]*high$/.test(s)) {
-    return 'extra';
-  }
-  return null;
-}
-
-export function normalizeNativeBaseKey(name) {
-  return String(name || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-}
-
-function isHumanReadableNativeName(name) {
-  return /[A-Z]/.test(name) || /\s/.test(name);
-}
-
-function extractRawNativeString(entry) {
-  if (typeof entry === 'string') return entry.trim();
-  if (entry && typeof entry === 'object') {
-    return String(entry.displayName || entry.name || entry.id || '').trim();
-  }
-  return '';
-}
-
-export function parseNativeModelEntry(raw) {
-  const clean = extractRawNativeString(raw);
-  if (!clean) return null;
-
-  let rawBase = clean;
-  let effort = null;
-
-  // 1. Parenthesized effort suffix: "Gemini 4 Hydrogen (Low)", "Gemini 4 Neon (Extra High)"
-  const parenMatch = clean.match(
-    /^(.*?)\s*\((low|medium|med|high|extra[\s_-]*high|extra|xhigh)\)\s*$/i,
-  );
-  if (parenMatch && parenMatch[1].trim()) {
-    rawBase = parenMatch[1].trim();
-    effort = canonicalizeNativeEffortToken(parenMatch[2]);
-  } else {
-    // 2. Delimiter-separated suffix: "gemini-4-hydrogen-low", "gemini-4-neon-xhigh", "Gemini 4 Hydrogen High"
-    const delimMatch = clean.match(
-      /^(.*?)(?:[-_]+|\s+)(low|medium|high|extra[-_\s]?high|xhigh|extra)$/i,
-    );
-    if (delimMatch && delimMatch[1].trim()) {
-      rawBase = delimMatch[1].trim();
-      effort = canonicalizeNativeEffortToken(delimMatch[2]);
-    }
-  }
-
-  const id = normalizeNativeBaseKey(rawBase);
-  if (!id) return null;
-
-  return {
-    raw: clean,
-    id,
-    rawBase,
-    effort,
-  };
-}
-
-function aggregateLiveNativeModels(nativeModels) {
-  const list = Array.isArray(nativeModels) ? nativeModels : [];
-  const groups = [];
-  const byId = new Map();
-
-  for (const item of list) {
-    const parsed = parseNativeModelEntry(item);
-    if (!parsed) continue;
-
-    let group = byId.get(parsed.id);
-    if (!group) {
-      const initialName = isHumanReadableNativeName(parsed.rawBase)
-        ? parsed.rawBase
-        : KNOWN_NATIVE_DISPLAY_NAMES.get(parsed.id) || parsed.rawBase;
-      group = {
-        id: parsed.id,
-        name: initialName,
-        _hasHumanName: isHumanReadableNativeName(parsed.rawBase),
-        efforts: [],
-        hasEfforts: false,
-        baseIdentifier: null,
-        variants: {},
-        rawIdentifiers: [],
-      };
-      byId.set(parsed.id, group);
-      groups.push(group);
-    } else if (!group._hasHumanName && isHumanReadableNativeName(parsed.rawBase)) {
-      group.name = parsed.rawBase;
-      group._hasHumanName = true;
-    }
-
-    if (!group.rawIdentifiers.includes(parsed.raw)) {
-      group.rawIdentifiers.push(parsed.raw);
-    }
-
-    if (parsed.effort) {
-      if (!group.variants[parsed.effort]) {
-        group.variants[parsed.effort] = parsed.raw;
-      }
-      if (!group.efforts.includes(parsed.effort)) {
-        group.efforts.push(parsed.effort);
-      }
-    } else if (!group.baseIdentifier) {
-      group.baseIdentifier = parsed.raw;
-    }
-  }
-
-  for (const g of groups) {
-    g.efforts.sort(
-      (a, b) => NATIVE_EFFORT_ORDER.indexOf(a) - NATIVE_EFFORT_ORDER.indexOf(b),
-    );
-    g.hasEfforts = g.efforts.length > 0;
-    delete g._hasHumanName;
-  }
-
-  return { groups, byId };
-}
-
-export function parseNativeModelCatalog(nativeModelsSnapshot) {
-  const { groups } = aggregateLiveNativeModels(nativeModelsSnapshot);
-  if (groups.length > 0) {
-    return {
-      source: 'snapshot',
-      models: groups,
-    };
-  }
-  return {
-    source: 'fallback',
-    models: DEFAULT_NATIVE_MODEL_CATALOG.map((m) => ({
-      id: m.id,
-      name: m.name,
-      efforts: [...m.efforts],
-      hasEfforts: m.hasEfforts,
-      baseIdentifier: m.baseIdentifier,
-      variants: { ...m.variants },
-      rawIdentifiers: [...m.rawIdentifiers],
-    })),
-  };
-}
-
-export function resolveNativeShellModel(preferredModel, preferredEffort, nativeModels) {
-  const prefClean = extractRawNativeString(preferredModel);
-  const rawList = (Array.isArray(nativeModels) ? nativeModels : [])
-    .map(extractRawNativeString)
-    .filter(Boolean);
-
-  if (!prefClean || rawList.length === 0) {
-    return null;
-  }
-
-  const { byId } = aggregateLiveNativeModels(rawList);
-  const prefParsed = parseNativeModelEntry(prefClean);
-  if (!prefParsed) return null;
-
-  const explicitEffortRaw = String(preferredEffort || '').trim().toLowerCase();
-  let targetEffort = 'default';
-  if (explicitEffortRaw === 'default') {
-    targetEffort = 'default';
-  } else if (explicitEffortRaw) {
-    const canon = canonicalizeNativeEffortToken(explicitEffortRaw);
-    targetEffort = canon || prefParsed.effort || 'default';
-  } else if (prefParsed.effort) {
-    targetEffort = prefParsed.effort;
-  }
-
-  const entry = byId.get(prefParsed.id);
-  if (!entry) {
-    const exactMatch = rawList.find(
-      (item) => item.toLowerCase() === prefClean.toLowerCase(),
-    );
-    return exactMatch || null;
-  }
-
-  if (targetEffort !== 'default') {
-    if (entry.variants[targetEffort]) {
-      return entry.variants[targetEffort];
-    }
-    if (entry.baseIdentifier) {
-      return entry.baseIdentifier;
-    }
-    if (entry.efforts.length > 0) {
-      const targetIdx = NATIVE_EFFORT_ORDER.indexOf(targetEffort);
-      let bestEffort = entry.efforts[0];
-      let bestDist = Infinity;
-      for (const eff of entry.efforts) {
-        const dist = Math.abs(NATIVE_EFFORT_ORDER.indexOf(eff) - targetIdx);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestEffort = eff;
-        }
-      }
-      return entry.variants[bestEffort] || null;
-    }
-    return null;
-  }
-
-  if (entry.baseIdentifier) {
-    return entry.baseIdentifier;
-  }
-  if (entry.variants.low) {
-    return entry.variants.low;
-  }
-  if (entry.efforts.length > 0) {
-    return entry.variants[entry.efforts[0]] || null;
-  }
-  return null;
-}
-
 const RESERVED_WORKER_NAMES = new Set(['all', 'coordinator']);
 
 export function sanitizeWorkerName(rawName, fallbackIndex = 1) {
@@ -432,7 +155,7 @@ export function validateWorkerName(name) {
   if (RESERVED_WORKER_NAMES.has(s) || s.startsWith('coordinator-')) {
     return {
       ok: false,
-      error: `Worker name "${s}" is reserved by native Swarm.`,
+      error: `Worker name "${s}" is reserved.`,
     };
   }
   return { ok: true };
@@ -491,7 +214,7 @@ export function pickAutoCodexModel(
 
   // 1. Honor explicit user role override ONLY if valid and within active allowed pool
   const override = mergedSettings.roleOverrides?.[roleKey];
-  if (override && override.provider !== 'native' && override.model) {
+  if (override && override.model) {
     const ovEntry = findCodexModel(catalog, override.model);
     if (ovEntry && (!allowedSlugSet.size || allowedSlugSet.has(ovEntry.slug))) {
       const ovEffort =
@@ -615,40 +338,6 @@ export function resolveWorkerDraft(
         ? 'read-only'
         : 'workspace-write';
 
-  // Determine provider: explicit provider, or infer codex if model matches codex catalog, else default to codex
-  let provider = draft.provider ? String(draft.provider).trim().toLowerCase() : null;
-  if (!provider) {
-    if (draft.model) {
-      provider = findCodexModel(catalog, draft.model) ? 'codex' : 'native';
-    } else {
-      provider = 'codex';
-    }
-  }
-
-  if (provider === 'native') {
-    return {
-      ok: true,
-      worker: {
-        name,
-        role,
-        complexity,
-        provider: 'native',
-        model: draft.model || '(coordinator default)',
-        modelDisplayName: draft.model || '(coordinator default)',
-        modelGroup: 'Antigravity Native',
-        reasoningEffort: draft.reasoningEffort || '',
-        serviceTier: 'default',
-        shellModel: '',
-        workspace,
-        sandbox,
-        ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
-        task: String(draft.task || draft.brief || '').trim(),
-        rationale:
-          draft.rationale || 'Native Antigravity Swarm worker (direct execution)',
-      },
-    };
-  }
-
   // HARD SERVER-SIDE LOCK when modelSelectionMode === 'global_fixed' (unless user manually edited in card)
   const selectionMode =
     mergedSettings.modelSelectionMode === 'agent_auto'
@@ -677,7 +366,6 @@ export function resolveWorkerDraft(
     let concreteEffort;
     let rationale;
     if (globalEffort === AUTO_EFFORT) {
-      // Model is locked to global default, reasoning effort is delegated to agent / role heuristic
       const requestedEffort = String(draft.reasoningEffort || '').trim().toLowerCase();
       concreteEffort =
         requestedEffort && requestedEffort !== AUTO_EFFORT
@@ -687,7 +375,6 @@ export function resolveWorkerDraft(
         draft.rationale ||
         `Global locked model (${lockedEntry.displayName}), agent-selected effort (${concreteEffort})`;
     } else {
-      // Both model and effort are strictly locked to global default
       concreteEffort = pickNearestEffort(lockedEntry, globalEffort);
       rationale =
         draft.rationale ||
@@ -705,16 +392,11 @@ export function resolveWorkerDraft(
         name,
         role,
         complexity,
-        provider: 'codex',
         model: lockedEntry.slug,
         modelDisplayName: lockedEntry.displayName,
         modelGroup: lockedEntry.visibility === 'hide' ? 'Hidden / Special' : 'Codex',
         reasoningEffort: concreteEffort,
         serviceTier: tier,
-        shellModel: draft.shellModel ? String(draft.shellModel).trim() : '',
-        shellEffort: draft.shellEffort
-          ? normalizeShellEffort(draft.shellEffort, '')
-          : '',
         workspace,
         sandbox,
         ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
@@ -772,12 +454,7 @@ export function resolveWorkerDraft(
           name,
           role,
           complexity,
-          provider: 'codex',
           ...validated.normalized,
-          shellModel: draft.shellModel ? String(draft.shellModel).trim() : '',
-          shellEffort: draft.shellEffort
-            ? normalizeShellEffort(draft.shellEffort, '')
-            : '',
           workspace,
           sandbox,
           ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
@@ -789,7 +466,7 @@ export function resolveWorkerDraft(
       };
     }
 
-    // agent_auto mode: enforce allowedPool whitelist + per-model effort lock!
+    // agent_auto mode: enforce allowedPool whitelist + per-model effort lock
     if (modelEntry && (!allowedSlugSet?.size || allowedSlugSet.has(modelEntry.slug))) {
       const { effort: concreteEffort, locked: effortLocked } =
         resolveEffortForAgentModel(modelEntry, {
@@ -814,12 +491,7 @@ export function resolveWorkerDraft(
           name,
           role,
           complexity,
-          provider: 'codex',
           ...validated.normalized,
-          shellModel: draft.shellModel ? String(draft.shellModel).trim() : '',
-          shellEffort: draft.shellEffort
-            ? normalizeShellEffort(draft.shellEffort, '')
-            : '',
           workspace,
           sandbox,
           ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
@@ -833,7 +505,7 @@ export function resolveWorkerDraft(
     }
 
     // Requested model is outside user's agentAllowedModels whitelist (or unknown):
-    // constrain automatically to best allowed model in allowedPoolInfo.models!
+    // constrain automatically to best allowed model in allowedPoolInfo.models
     if (allowedPoolInfo && allowedPoolInfo.models.length > 0) {
       const constrained = pickAutoCodexModel(catalog, {
         role,
@@ -856,7 +528,6 @@ export function resolveWorkerDraft(
           name,
           role,
           complexity,
-          provider: 'codex',
           model: constrained.model,
           modelDisplayName: constrained.modelDisplayName,
           modelGroup: constrained.modelGroup,
@@ -865,10 +536,6 @@ export function resolveWorkerDraft(
             pickedEntry,
             draft.serviceTier || constrained.serviceTier || 'default',
           ),
-          shellModel: draft.shellModel ? String(draft.shellModel).trim() : '',
-          shellEffort: draft.shellEffort
-            ? normalizeShellEffort(draft.shellEffort, '')
-            : '',
           workspace,
           sandbox,
           ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
@@ -908,7 +575,6 @@ export function resolveWorkerDraft(
       name,
       role,
       complexity,
-      provider: 'codex',
       model: autoPicked.model,
       modelDisplayName: autoPicked.modelDisplayName,
       modelGroup: autoPicked.modelGroup,
@@ -917,10 +583,6 @@ export function resolveWorkerDraft(
         pickedEntry,
         draft.serviceTier || autoPicked.serviceTier || 'default',
       ),
-      shellModel: draft.shellModel ? String(draft.shellModel).trim() : '',
-      shellEffort: draft.shellEffort
-        ? normalizeShellEffort(draft.shellEffort, '')
-        : '',
       workspace,
       sandbox,
       ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],

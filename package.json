@@ -1,9 +1,9 @@
 {
   "name": "antigravity-codex-swarm",
-  "version": "1.6.0",
+  "version": "2.2.0",
   "type": "module",
   "license": "MIT",
-  "description": "Antigravity plugin adding single-group newest-first local Codex models, dual-mode approval & model selection locks, live-saving inline roster cards, per-conversation isolation, and zh-CN/EN i18n on top of native Swarm.",
+  "description": "Direct-connect Codex multi-agent Antigravity plugin powered by @openai/codex-sdk, with global sidebar + side-pane 4-view Kanban dashboard (Overview/Feed/Workers/Graph), inline follow-ups, Git worktree isolation, and foolproof scheduled + one-click resource reclamation.",
   "homepage": "https://github.com/1804909625/antigravity-codex-swarm",
   "repository": {
     "type": "git",
@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "latest",
+    "@openai/codex-sdk": "^0.174.0",
     "zod": "^4.2.0"
   },
   "devDependencies": {

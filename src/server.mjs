@@ -4,23 +4,19 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { CodexSwarmRunner, formatWorkerSummary } from './codex-runner.mjs';
 import {
   AUTO_EFFORT,
   findCodexModel,
   loadCodexCatalog,
-  pickNearestEffort,
   validateCodexSelection,
 } from './models.mjs';
+import { CodexResourceReclaimer } from './reclaimer.mjs';
 import {
-  DEFAULT_SETTINGS,
   normalizeAgentModelEfforts,
-  normalizeShellEffort,
+  normalizeReclaimTtlHours,
   normalizeSlugList,
-  parseNativeModelCatalog,
-  parseNativeModelEntry,
-  pickEffortForRole,
   resolveAgentAllowedPool,
-  resolveNativeShellModel,
   resolveWorkerDraft,
   validateWorkerName,
 } from './router.mjs';
@@ -71,22 +67,15 @@ export function extractConversationId(args, extra) {
 
 export function formatPlanMarkdownTable(plan) {
   const rows = (plan.workers || []).map((w, idx) => {
-    const engineLabel = w.provider === 'codex' ? 'Codex' : 'Native';
-    const modelLabel =
-      w.provider === 'codex'
-        ? `${w.modelDisplayName || w.model} (\`${w.model}\`)`
-        : w.model || '(coordinator default)';
-    const effortLabel =
-      w.provider === 'codex' ? w.reasoningEffort || 'high' : '-';
+    const modelLabel = `${w.modelDisplayName || w.model} (\`${w.model}\`)`;
+    const effortLabel = w.reasoningEffort || 'high';
     const tierLabel =
-      w.provider === 'codex' && w.serviceTier && w.serviceTier !== 'default'
-        ? w.serviceTier
-        : 'default';
+      w.serviceTier && w.serviceTier !== 'default' ? w.serviceTier : 'default';
     const scope =
       w.ownedPaths?.length > 0
         ? `${w.role} (${w.ownedPaths.join(', ')})`
         : w.role || 'coder';
-    return `| ${idx + 1} | \`${w.name}\` | ${scope} | \`${w.workspace}\` | ${engineLabel} | ${modelLabel} | \`${effortLabel}\` | ${tierLabel} |`;
+    return `| ${idx + 1} | \`${w.name}\` | ${scope} | \`${w.workspace}\` | \`${w.sandbox}\` | ${modelLabel} | \`${effortLabel}\` | ${tierLabel} |`;
   });
 
   return [
@@ -94,53 +83,43 @@ export function formatPlanMarkdownTable(plan) {
     `- **Plan ID**: \`${plan.id}\`${plan.conversationId ? ` | **Conversation**: \`${plan.conversationId}\`` : ''}`,
     `- **Approval**: \`${plan.approvalMode}\` | **Selection**: \`${plan.modelSelectionMode || 'global_fixed'}\` | **Status**: \`${plan.status}\``,
     '',
-    '| # | Name | Role / Scope | Workspace | Engine | Model | Effort | Tier |',
+    '| # | Name | Role / Scope | Workspace | Sandbox | Model | Effort | Tier |',
     '| :-: | :--- | :--- | :-: | :-: | :--- | :-: | :-: |',
     ...rows,
   ].join('\n');
 }
 
-export function buildCodexProxyBrief({
-  plan,
-  worker,
-  pluginRoot,
-  dataDir,
-}) {
-  const cliScript = path.join(pluginRoot, 'bin', 'codex-worker.mjs');
-  const escapedCli = cliScript.replace(/"/g, '\\"');
-  const escapedDataDir = dataDir.replace(/"/g, '\\"');
-  const label = `[Codex: ${worker.modelDisplayName || worker.model} / effort=${worker.reasoningEffort}${worker.serviceTier && worker.serviceTier !== 'default' ? ` / tier=${worker.serviceTier}` : ''}]`;
+function formatUsageInline(usage) {
+  if (!usage) return '';
+  const inp = Number(usage.input_tokens || 0);
+  const out = Number(usage.output_tokens || 0);
+  if (!inp && !out) return '';
+  return `in=${inp}/out=${out}`;
+}
 
-  return [
-    `You are a Codex Proxy Worker inside this Swarm (${label}).`,
-    `Your role is ONLY to act as a lightweight board relay shell — DO NOT write code or do heavy reasoning yourself. Delegate all technical work to the local Codex CLI via the bridge command below.`,
-    '',
-    `## Ownership & Scope`,
-    `- Worker name: \`${worker.name}\` (role: \`${worker.role}\`, workspace: \`${worker.workspace}\`, sandbox: \`${worker.sandbox}\`)`,
-    worker.ownedPaths?.length
-      ? `- Owned paths: ${worker.ownedPaths.join(', ')}`
-      : `- Scope: follow the materialized task brief strictly and do not edit files owned by other workers.`,
-    '',
-    `## Step 1: Run Initial Turn via Local Codex`,
-    `Run this exact command in your current working directory (do not modify the plan/worker IDs):`,
-    '```powershell',
-    `node "${escapedCli}" --data-dir "${escapedDataDir}" --plan "${plan.id}" --worker "${worker.name}"`,
-    '```',
-    '',
-    `## Step 2: Report Back to the Swarm Board`,
-    `- After the command exits, post the concise result to the appropriate recipient on the board using \`post_message\`, starting with \`[done] ${label}\` (or \`[blocked] ${label}\` if it failed).`,
-    `- Include the changed files list, verification results, and key summary from the Codex output.`,
-    '',
-    `## Step 3: Follow-up Turns (When Mentioned Again on the Board)`,
-    `Whenever another member mentions \`@${worker.name}\` with review feedback or follow-up instructions:`,
-    `1. Write their follow-up instructions to a temporary file (e.g., \`.codex_reply.md\` inside your workspace, and remove it afterwards) or pass \`--reply "..."\`.`,
-    `2. Resume the SAME Codex thread so full context is preserved:`,
-    '```powershell',
-    `node "${escapedCli}" --data-dir "${escapedDataDir}" --plan "${plan.id}" --worker "${worker.name}" --reply-file ".codex_reply.md"`,
-    '```',
-    `3. If asked to change Codex model or reasoning effort mid-task, add \`--model <slug> --effort <level>\`.`,
-    `4. Post the updated summary back to the board with \`${label}\`.`,
-  ].join('\n');
+function formatWorkersSummaryText(header, workers) {
+  const lines = [header];
+  for (const w of workers || []) {
+    const parts = [
+      `status=${w.status}`,
+      `model=${w.modelDisplayName || w.model} (${w.reasoningEffort})`,
+    ];
+    if (w.threadId) parts.push(`threadId=${w.threadId}`);
+    if (w.branch) parts.push(`branch=${w.branch}`);
+    if (w.changedFiles?.length) parts.push(`files=${w.changedFiles.length}`);
+    const tok = formatUsageInline(w.totalUsage || w.usage);
+    if (tok) parts.push(`tokens=${tok}`);
+    if (w.currentActivity && w.status === 'running') {
+      parts.push(`activity="${w.currentActivity}"`);
+    }
+    if (w.error) parts.push(`error="${w.error}"`);
+    lines.push(`- \`${w.workerName}\`: ${parts.join(', ')}`);
+    if (w.lastMessage && w.status !== 'running') {
+      const snippet = String(w.lastMessage).replace(/\s+/g, ' ').trim().slice(0, 260);
+      lines.push(`  > ${snippet}`);
+    }
+  }
+  return lines.join('\n');
 }
 
 function uniqueWorkers(workers, catalog, settings, options = {}) {
@@ -177,8 +156,15 @@ export function createCodexSwarmServer({
   dataDir,
   pluginRoot = DEFAULT_PLUGIN_ROOT,
   modelsCachePath,
+  createCodexClient,
+  deleteSessionFn,
+  disableScheduler = false,
+  nowFn,
 } = {}) {
   const store = new CodexSwarmStore(dataDir);
+  // Recover any stale "running" worker state left on disk from an earlier server restart
+  store.recoverInterruptedWorkers();
+
   const uiHtmlPath =
     process.env.CODEX_SWARM_APP_HTML || path.join(pluginRoot, 'ui', 'app.html');
   const approvalCardHtmlPath =
@@ -187,7 +173,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '1.6.0',
+    version: '2.2.0',
   });
 
   function getCatalog(includeHidden) {
@@ -198,6 +184,22 @@ export function createCodexSwarmServer({
       cachePath: modelsCachePath,
       includeHidden: showHidden,
     });
+  }
+
+  const runner = new CodexSwarmRunner({
+    store,
+    getCatalog: () => loadCodexCatalog({ cachePath: modelsCachePath, includeHidden: true }),
+    createCodexClient,
+  });
+
+  const reclaimer = new CodexResourceReclaimer({
+    store,
+    runner,
+    deleteSessionFn,
+    nowFn,
+  });
+  if (!disableScheduler) {
+    reclaimer.startScheduler();
   }
 
   /**
@@ -230,27 +232,61 @@ export function createCodexSwarmServer({
     };
   }
 
+  function summarizeRecentPlan(p) {
+    const states = store.listWorkerStates(p.id);
+    const workers = Array.isArray(p.workers) ? p.workers : [];
+    let completedCount = 0;
+    let runningCount = 0;
+    let failedCount = 0;
+    for (const w of workers) {
+      const st = states.find((x) => x.workerName === w.name);
+      const effStatus = st?.status || (p.status === 'launched' ? 'pending' : p.status);
+      if (effStatus === 'completed') completedCount++;
+      else if (effStatus === 'running') runningCount++;
+      else if (effStatus === 'failed' || effStatus === 'interrupted') failedCount++;
+    }
+    return {
+      id: p.id,
+      conversationId: p.conversationId || '',
+      swarmTitle: p.swarmTitle || 'Codex Swarm Task',
+      goal: p.goal || '',
+      cwd: p.cwd || '',
+      status: p.status || 'awaiting_approval',
+      approvalMode: p.approvalMode || 'confirm',
+      workerCount: workers.length,
+      completedCount,
+      runningCount,
+      failedCount,
+      createdAt: p.createdAt || null,
+      updatedAt: p.updatedAt || null,
+    };
+  }
+
   function buildDashboardState({ planId, conversationId } = {}) {
     const settings = store.getSettings();
     const catalog = loadCodexCatalog({
       cachePath: modelsCachePath,
       includeHidden: true,
     });
-    const nativeCatalog = parseNativeModelCatalog(settings.nativeModelsSnapshot);
     const effectiveAgentPool = resolveAgentAllowedPool(catalog, settings);
     const { activePlan, boundConversationId } = resolveScopedPlan({
       planId,
       conversationId,
     });
     const workerStates = activePlan ? store.listWorkerStates(activePlan.id) : [];
+    const recentPlans = store.listPlans(10).map(summarizeRecentPlan);
+    const reclaimStats = reclaimer.getReclaimStats({
+      protectedPlanIds: activePlan ? [activePlan.id] : [],
+    });
 
     return {
       settings,
       catalog,
-      nativeCatalog,
       effectiveAgentAllowedModels: effectiveAgentPool.slugs,
       activePlan,
       workerStates,
+      recentPlans,
+      reclaimStats,
       boundConversationId,
       pluginRoot,
       dataDir: store.dataDir,
@@ -264,7 +300,7 @@ export function createCodexSwarmServer({
     {
       title: 'Codex Swarm Side Pane',
       description:
-        'Right-side aux_pane workbench for dual-mode policy switches, single-group local Codex models, native relay shell config, and conversation-isolated worker monitor.',
+        'Right-side aux_pane workbench for dual-mode policy switches, single-group local Codex models, and live direct-SDK worker monitoring.',
       mimeType: APP_MIME_TYPE,
       _meta: { ui: { prefersBorder: false } },
     },
@@ -310,13 +346,13 @@ export function createCodexSwarmServer({
     },
   );
 
-  // 1. Entrypoint tool for MCP App (aux_pane ONLY)
+  // 1. Entrypoint tool for MCP App (both right-side aux_pane and left-sidebar global view)
   server.registerTool(
     'open_codex_swarm_panel',
     {
       title: 'Codex Swarm',
       description:
-        'Open or bind the Codex Swarm right-side aux_pane panel (Overview -> Plugins -> Codex Swarm) to the current conversation for policy settings, local Codex model selection, and live worker monitoring.',
+        'Open or bind the Codex Swarm panel (right-side aux_pane or left-sidebar global view) for policy settings, local Codex model selection, and live visual swarm monitoring.',
       inputSchema: {
         conversationId: z
           .string()
@@ -331,7 +367,10 @@ export function createCodexSwarmServer({
       _meta: {
         ui: { resourceUri: APP_URI },
         'com.google.antigravity/ui': {
-          entrypoints: [{ type: 'aux_pane', title: 'Codex Swarm' }],
+          entrypoints: [
+            { type: 'aux_pane', title: 'Codex Swarm' },
+            { type: 'global', title: 'Codex Swarm' },
+          ],
         },
       },
     },
@@ -369,8 +408,6 @@ export function createCodexSwarmServer({
           modelSelectionMode: settings.modelSelectionMode,
           defaultCodexModel: settings.defaultCodexModel,
           defaultCodexEffort: settings.defaultCodexEffort,
-          defaultShellModel: settings.defaultShellModel,
-          defaultShellEffort: settings.defaultShellEffort,
           locale: settings.locale,
           visibleCodexModels: catalog.counts?.visible ?? 0,
         },
@@ -425,7 +462,7 @@ export function createCodexSwarmServer({
 
       const lines = [
         `Local Codex models (client=${catalog.clientVersion || 'unknown'}, visible=${catalog.counts.visible}, hidden=${catalog.counts.hidden}):`,
-        `Settings: approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, codex=${settings.defaultCodexModel} (effort=${settings.defaultCodexEffort}), nativeShell=${settings.defaultShellModel} (${settings.defaultShellEffort}), locale=${settings.locale}`,
+        `Settings: approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, codex=${settings.defaultCodexModel} (effort=${settings.defaultCodexEffort}), locale=${settings.locale}`,
         `Agent Allowed Pool (${effectiveAllowed.isCustom ? 'custom whitelist' : 'default: all visible'}): ${poolSummary}`,
       ];
       if (settings.modelSelectionMode === 'agent_auto') {
@@ -449,7 +486,6 @@ export function createCodexSwarmServer({
         }
       }
 
-      // If user explicitly whitelisted any hidden models while includeHidden is false, surface their details too
       const extraAllowedHidden = effectiveAllowed.models.filter(
         (m) => !listedSlugs.has(m.slug),
       );
@@ -483,15 +519,14 @@ export function createCodexSwarmServer({
     {
       title: 'Get Codex Swarm Settings',
       description:
-        'Read persistent Codex Swarm settings (defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort including "auto", agentAllowedModels, agentModelEfforts, defaultShellModel, defaultShellEffort, locale, showHiddenModels, roleOverrides).',
+        'Read persistent Codex Swarm settings (defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort including "auto", agentAllowedModels, agentModelEfforts, locale, showHiddenModels, roleOverrides).',
       inputSchema: {},
     },
     async () => {
       const settings = store.getSettings();
-      const nativeCatalog = parseNativeModelCatalog(settings.nativeModelsSnapshot);
       return {
         content: [{ type: 'text', text: JSON.stringify(settings, null, 2) }],
-        structuredContent: { settings, nativeCatalog },
+        structuredContent: { settings },
       };
     },
   );
@@ -501,7 +536,7 @@ export function createCodexSwarmServer({
     {
       title: 'Update Codex Swarm Settings',
       description:
-        'Persist Codex Swarm settings including defaultApprovalMode ("confirm"|"auto"), modelSelectionMode ("global_fixed"|"agent_auto"), defaultCodexModel, defaultCodexEffort (concrete effort or "auto"), defaultCodexServiceTier, agentAllowedModels (non-empty Codex slug[] whitelist for agent_auto, or resetAgentAllowedModels: true), agentModelEfforts (per-model effort map in agent_auto: slug -> "auto" or concrete effort), defaultShellModel, defaultShellEffort ("low"|"medium"|"high"|"extra"|"default"), locale ("zh-CN"|"en"), showHiddenModels, or roleOverrides.',
+        'Persist Codex Swarm settings including defaultApprovalMode ("confirm"|"auto"), modelSelectionMode ("global_fixed"|"agent_auto"), defaultCodexModel, defaultCodexEffort (concrete effort or "auto"), defaultCodexServiceTier, agentAllowedModels (non-empty Codex slug[] whitelist for agent_auto, or resetAgentAllowedModels: true), agentModelEfforts (per-model effort map in agent_auto: slug -> "auto" or concrete effort), locale ("zh-CN"|"en"), showHiddenModels, or roleOverrides.',
       inputSchema: {
         defaultApprovalMode: z.enum(['confirm', 'auto']).optional(),
         modelSelectionMode: z.enum(['global_fixed', 'agent_auto']).optional(),
@@ -511,12 +546,12 @@ export function createCodexSwarmServer({
         agentAllowedModels: z.array(z.string()).optional(),
         resetAgentAllowedModels: z.boolean().optional(),
         agentModelEfforts: z.record(z.string(), z.string()).optional(),
-        defaultShellModel: z.string().optional(),
-        defaultShellEffort: z.enum(['low', 'medium', 'high', 'extra', 'default']).optional(),
+        autoReclaimEnabled: z.boolean().optional(),
+        reclaimTtlHours: z.union([z.literal(1), z.literal(24), z.literal(168)]).optional(),
+        reclaimSkipDirtyWorktrees: z.boolean().optional(),
         locale: z.enum(['zh-CN', 'en']).optional(),
         showHiddenModels: z.boolean().optional(),
         roleOverrides: z.record(z.string(), z.any()).optional(),
-        nativeModelsSnapshot: z.array(z.string()).optional(),
       },
     },
     async (args = {}) => {
@@ -531,24 +566,20 @@ export function createCodexSwarmServer({
       if (args.locale !== undefined) {
         patch.locale = args.locale;
       }
-      if (args.defaultShellModel !== undefined) {
-        patch.defaultShellModel =
-          String(args.defaultShellModel).trim() || DEFAULT_SETTINGS.defaultShellModel;
+      if (args.autoReclaimEnabled !== undefined) {
+        patch.autoReclaimEnabled = Boolean(args.autoReclaimEnabled);
       }
-      if (args.defaultShellEffort !== undefined) {
-        patch.defaultShellEffort = normalizeShellEffort(
-          args.defaultShellEffort,
-          DEFAULT_SETTINGS.defaultShellEffort,
-        );
+      if (args.reclaimTtlHours !== undefined) {
+        patch.reclaimTtlHours = normalizeReclaimTtlHours(args.reclaimTtlHours, 24);
+      }
+      if (args.reclaimSkipDirtyWorktrees !== undefined) {
+        patch.reclaimSkipDirtyWorktrees = Boolean(args.reclaimSkipDirtyWorktrees);
       }
       if (args.showHiddenModels !== undefined) {
         patch.showHiddenModels = Boolean(args.showHiddenModels);
       }
       if (args.roleOverrides !== undefined) {
         patch.roleOverrides = args.roleOverrides;
-      }
-      if (args.nativeModelsSnapshot !== undefined) {
-        patch.nativeModelsSnapshot = args.nativeModelsSnapshot;
       }
 
       const needsFullCatalog =
@@ -685,7 +716,6 @@ export function createCodexSwarmServer({
       }
 
       const updated = store.updateSettings(patch);
-      const nativeCatalog = parseNativeModelCatalog(updated.nativeModelsSnapshot);
       const effectiveCatalog =
         fullCatalog ||
         loadCodexCatalog({ cachePath: modelsCachePath, includeHidden: true });
@@ -696,19 +726,18 @@ export function createCodexSwarmServer({
         content: [
           {
             type: 'text',
-            text: `Settings updated: approval=${updated.defaultApprovalMode}, selection=${updated.modelSelectionMode}, codex=${updated.defaultCodexModel} (${updated.defaultCodexEffort}), agentPool=${updated.agentAllowedModels.length ? updated.agentAllowedModels.join(',') : 'all-visible'}, shell=${updated.defaultShellModel} (${updated.defaultShellEffort}), locale=${updated.locale}.`,
+            text: `Settings updated: approval=${updated.defaultApprovalMode}, selection=${updated.modelSelectionMode}, codex=${updated.defaultCodexModel} (${updated.defaultCodexEffort}), agentPool=${updated.agentAllowedModels.length ? updated.agentAllowedModels.join(',') : 'all-visible'}, locale=${updated.locale}.`,
           },
         ],
         structuredContent: {
           settings: updated,
-          nativeCatalog,
           effectiveAgentAllowedModels,
         },
       };
     },
   );
 
-  // 4. Create plan (enforces global_fixed hard lock + binds to conversationId + renders inline approval card)
+  // 4. Create plan (enforces global_fixed / agent_auto hard locks + renders inline approval card)
   const workerInputSchema = z.object({
     name: z.string().describe('Short lowercase worker name (e.g. auth-coder, verifier)'),
     role: z
@@ -716,12 +745,9 @@ export function createCodexSwarmServer({
       .optional()
       .describe('Role: architect | coder | refactor | debugger | tester | verifier | researcher'),
     complexity: z.enum(['low', 'medium', 'high', 'critical']).optional(),
-    provider: z.enum(['codex', 'native']).optional().describe('Defaults to codex'),
-    model: z.string().optional().describe('Codex slug (e.g. gpt-6.2-sol) or native model name'),
+    model: z.string().optional().describe('Codex model slug (e.g. gpt-6.2-sol)'),
     reasoningEffort: z.string().optional().describe('Concrete Codex reasoning effort (low/medium/high/xhigh/max/ultra)'),
     serviceTier: z.string().optional().describe('Optional Codex service tier (default/priority/ultrafast)'),
-    shellModel: z.string().optional().describe('Optional Antigravity native shell model for Codex workers'),
-    shellEffort: z.enum(['low', 'medium', 'high', 'extra', 'default']).optional().describe('Optional Antigravity native shell effort for Codex workers'),
     workspace: z.enum(['inherit', 'share', 'branch']).optional(),
     sandbox: z.enum(['read-only', 'workspace-write']).optional(),
     ownedPaths: z.array(z.string()).optional(),
@@ -734,7 +760,7 @@ export function createCodexSwarmServer({
     {
       title: 'Create Codex Swarm Plan',
       description:
-        'Create a conversation-scoped subagent roster plan and render the inline approval card. Respects modelSelectionMode ("global_fixed" hard-locks Codex model/effort; "agent_auto" allows per-worker selection). Always pass conversationId from <user_information>.',
+        'Create a conversation-scoped direct-Codex subagent roster plan and render the inline approval card. Respects modelSelectionMode ("global_fixed" hard-locks Codex model/effort; "agent_auto" enforces allowed model pool and per-model effort locks). Always pass conversationId from <user_information>.',
       inputSchema: {
         conversationId: z
           .string()
@@ -747,10 +773,6 @@ export function createCodexSwarmServer({
           .enum(['confirm', 'auto'])
           .optional()
           .describe('Override global defaultApprovalMode for this plan'),
-        nativeModels: z
-          .array(z.string())
-          .optional()
-          .describe('Optional list of Antigravity native models from swarm(action="models", all=true)'),
         workers: z.array(workerInputSchema).min(1),
       },
       _meta: {
@@ -796,14 +818,13 @@ export function createCodexSwarmServer({
         approvalMode,
         modelSelectionMode: settings.modelSelectionMode,
         workers: resolved.workers,
-        nativeModels: args.nativeModels || settings.nativeModelsSnapshot || [],
       });
 
       const md = formatPlanMarkdownTable(plan);
       const nextStepNote =
         plan.status === 'awaiting_approval'
           ? '\n\nNext: call native `ask_question` in this same turn to wait indefinitely for user approval or cancellation.'
-          : '\n\nAuto-approved: proceed immediately to `codex_prepare_swarm_briefs`, `open_codex_swarm_panel`, and native `swarm`.';
+          : '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}` + `open_codex_swarm_panel{conversationId, planId, tab: "swarm"}`.';
 
       return {
         content: [{ type: 'text', text: md + nextStepNote }],
@@ -818,7 +839,7 @@ export function createCodexSwarmServer({
     {
       title: 'Update Codex Swarm Plan',
       description:
-        'Update workers (name, provider, model, reasoningEffort, serviceTier, workspace, task) on an existing plan. Always honors explicit user edits even when global_fixed mode is active.',
+        'Update workers (name, model, reasoningEffort, serviceTier, workspace, sandbox, task) on an existing plan. Always honors explicit user edits even when global_fixed mode is active.',
       inputSchema: {
         planId: z.string(),
         swarmTitle: z.string().optional(),
@@ -885,167 +906,23 @@ export function createCodexSwarmServer({
     },
   );
 
-  function materializeApprovedPlanBriefs(planId) {
-    const plan = store.assertPlanApproved(planId);
-    const settings = store.getSettings();
-    const catalog = loadCodexCatalog({
-      cachePath: modelsCachePath,
-      includeHidden: true,
-    });
-    const swarmAddPayloads = [];
-    let workersNormalized = false;
-
-    for (const w of plan.workers || []) {
-      if (w.provider === 'native') {
-        const payload = {
-          action: 'add',
-          name: w.name,
-          workspace: w.workspace || 'inherit',
-          brief: w.task,
-        };
-        if (w.model && w.model !== '(coordinator default)') {
-          payload.model = w.model;
-        }
-        swarmAddPayloads.push({
-          workerName: w.name,
-          provider: 'native',
-          actualModel: w.model,
-          reasoningEffort: '',
-          swarmAdd: payload,
-        });
-        continue;
-      }
-
-      // Belt-and-suspenders guard: never emit "auto" to codex exec
-      if (!w.reasoningEffort || w.reasoningEffort === AUTO_EFFORT) {
-        const entry = findCodexModel(catalog, w.model);
-        w.reasoningEffort = entry
-          ? pickEffortForRole(entry, { role: w.role, complexity: w.complexity })
-          : 'high';
-        workersNormalized = true;
-      } else if (catalog.ok) {
-        const entry = findCodexModel(catalog, w.model);
-        if (
-          entry &&
-          entry.supportedEfforts.length &&
-          !entry.supportedEfforts.includes(w.reasoningEffort)
-        ) {
-          w.reasoningEffort = pickNearestEffort(entry, w.reasoningEffort);
-          workersNormalized = true;
-        }
-      }
-
-      const taskMarkdown = [
-        `# Task for Worker: ${w.name}`,
-        `- Swarm: ${plan.swarmTitle}`,
-        `- Goal: ${plan.goal}`,
-        `- Role: ${w.role}`,
-        w.ownedPaths?.length ? `- Owned paths: ${w.ownedPaths.join(', ')}` : '',
-        '',
-        `## Instructions`,
-        w.task,
-        '',
-        `## Output Format`,
-        `Summarize the concrete changes made, files touched, verification commands/results, and any follow-up risks concisely.`,
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      const taskFile = store.writeWorkerTaskFile(plan.id, w.name, taskMarkdown);
-      store.upsertWorkerState(plan.id, w.name, {
-        status: 'pending',
-        model: w.model,
-        modelDisplayName: w.modelDisplayName || w.model,
-        reasoningEffort: w.reasoningEffort,
-        serviceTier: w.serviceTier || 'default',
-        sandbox: w.sandbox || 'workspace-write',
-        taskFile,
-      });
-
-      const proxyBrief = buildCodexProxyBrief({
-        plan,
-        worker: w,
-        pluginRoot,
-        dataDir: store.dataDir,
-      });
-
-      const liveNativeModels =
-        Array.isArray(plan.nativeModels) && plan.nativeModels.length > 0
-          ? plan.nativeModels
-          : Array.isArray(settings.nativeModelsSnapshot)
-            ? settings.nativeModelsSnapshot
-            : [];
-
-      const preferredShellModel =
-        w.shellModel || settings.defaultShellModel || DEFAULT_SETTINGS.defaultShellModel;
-      const explicitWorkerEmbeddedEffort =
-        w.shellModel && !w.shellEffort
-          ? parseNativeModelEntry(w.shellModel)?.effort
-          : null;
-      const preferredShellEffort =
-        w.shellEffort ||
-        (explicitWorkerEmbeddedEffort
-          ? undefined
-          : settings.defaultShellEffort || DEFAULT_SETTINGS.defaultShellEffort);
-      const resolvedShellModel = resolveNativeShellModel(
-        preferredShellModel,
-        preferredShellEffort,
-        liveNativeModels,
-      );
-
-      const swarmAdd = {
-        action: 'add',
-        name: w.name,
-        workspace: w.workspace || 'share',
-        brief: proxyBrief,
-      };
-      if (resolvedShellModel) {
-        swarmAdd.model = resolvedShellModel;
-      }
-
-      swarmAddPayloads.push({
-        workerName: w.name,
-        provider: 'codex',
-        actualModel: w.model,
-        actualModelDisplayName: w.modelDisplayName || w.model,
-        reasoningEffort: w.reasoningEffort,
-        serviceTier: w.serviceTier || 'default',
-        shellModel: resolvedShellModel,
-        shellModelRequested: preferredShellModel,
-        shellEffortRequested: preferredShellEffort,
-        taskFile,
-        swarmAdd,
-      });
-    }
-
-    if (workersNormalized) {
-      store.savePlan(plan);
-    }
-    const launchedPlan = store.markPlanLaunched(plan.id);
-    return {
-      plan: launchedPlan,
-      swarmTitlePayload: { action: 'title', title: launchedPlan.swarmTitle },
-      workers: swarmAddPayloads,
-    };
-  }
-
-  // 6. Approve or cancel a plan (idempotent + optional prepare: true one-step materialize)
+  // 6. Approve or cancel a plan (idempotent + optional launch: true one-step start)
   server.registerTool(
     'codex_plan_approve',
     {
       title: 'Approve or Cancel Codex Swarm Plan',
       description:
-        'Idempotently approve (or cancel) a Codex Swarm plan. Safe to call even if already approved/launched by the ask_question hook. Omit `workers` to preserve live card edits. Set `prepare: true` with decision="approve" to approve and return materialized swarmTitlePayload + workers payloads in one step.',
+        'Idempotently approve (or cancel) a Codex Swarm plan. Safe to call even if already approved by the ask_question hook. Omit `workers` to preserve live card edits. Set `launch: true` with decision="approve" to approve and immediately start all Codex workers in one step.',
       inputSchema: {
         planId: z.string(),
         decision: z.enum(['approve', 'cancel']).default('approve'),
         actor: z.enum(['user', 'panel', 'hook']).optional(),
         note: z.string().optional(),
-        prepare: z
+        launch: z
           .boolean()
           .optional()
           .describe(
-            'When true and decision="approve", also materialize worker task files and return swarmTitlePayload + workers payloads identical to codex_prepare_swarm_briefs.',
+            'When true and decision="approve", immediately launch all workers via @openai/codex-sdk in the background and return in <1s.',
           ),
         workers: z.array(workerInputSchema).min(1).optional(),
       },
@@ -1095,10 +972,10 @@ export function createCodexSwarmServer({
         note: args.note || '',
       });
 
-      if (args.decision === 'approve' && args.prepare === true) {
-        let prepared;
+      if (args.decision === 'approve' && args.launch === true) {
+        let launched;
         try {
-          prepared = materializeApprovedPlanBriefs(updated.id);
+          launched = runner.startPlan(updated.id);
         } catch (err) {
           return {
             isError: true,
@@ -1109,10 +986,13 @@ export function createCodexSwarmServer({
           content: [
             {
               type: 'text',
-              text: `Approved & prepared ${prepared.workers.length} worker payload(s) for plan \`${prepared.plan.id}\` ("${prepared.plan.swarmTitle}"). Call native \`swarm(action="title")\` and \`swarm(action="add")\`:\n\n\`\`\`json\n${JSON.stringify(prepared.workers, null, 2)}\n\`\`\``,
+              text: formatWorkersSummaryText(
+                `Approved & launched ${launched.workers.length} Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Call \`codex_swarm_wait{planId: "${launched.plan.id}"}\` to collect results.`,
+                launched.workers,
+              ),
             },
           ],
-          structuredContent: prepared,
+          structuredContent: launched,
         };
       }
 
@@ -1122,7 +1002,7 @@ export function createCodexSwarmServer({
             type: 'text',
             text:
               updated.status === 'approved' || updated.status === 'launched'
-                ? `Plan \`${updated.id}\` is ${updated.status}. Proceed directly to \`codex_prepare_swarm_briefs\`.`
+                ? `Plan \`${updated.id}\` is ${updated.status}. Call \`codex_swarm_run{planId: "${updated.id}"}\` to launch workers.`
                 : `Plan \`${updated.id}\` cancelled.`,
           },
         ],
@@ -1131,46 +1011,187 @@ export function createCodexSwarmServer({
     },
   );
 
-  // 7. Hard approval gate + materialize worker task files & native swarm(action:"add") payloads
+  // 7. Launch all approved Codex workers concurrently in background (<1s non-blocking)
   server.registerTool(
-    'codex_prepare_swarm_briefs',
+    'codex_swarm_run',
     {
-      title: 'Prepare Approved Swarm Worker Briefs',
+      title: 'Run Approved Codex Swarm',
       description:
-        'Enforces the approval gate (blocks unapproved plans), guarantees concrete Codex reasoning efforts (never "auto"), writes per-worker task files, and returns exact native swarm(action="add") payloads.',
+        'Validate that a plan is approved, allocate isolated git worktrees for share/branch workers, and immediately launch all Codex workers concurrently via @openai/codex-sdk in the background (returns in <1s; follow up with codex_swarm_wait).',
       inputSchema: {
-        planId: z.string(),
+        planId: z.string().describe('Approved plan ID from codex_plan_create'),
       },
     },
     async (args) => {
-      let prepared;
+      let launched;
       try {
-        prepared = materializeApprovedPlanBriefs(args.planId);
+        launched = runner.startPlan(args.planId);
       } catch (err) {
         return {
           isError: true,
           content: [{ type: 'text', text: err.message }],
         };
       }
+
       return {
         content: [
           {
             type: 'text',
-            text: `Prepared ${prepared.workers.length} approved worker payload(s) for plan \`${prepared.plan.id}\` ("${prepared.plan.swarmTitle}"). Call native \`swarm(action="title")\` and \`swarm(action="add")\`:\n\n\`\`\`json\n${JSON.stringify(prepared.workers, null, 2)}\n\`\`\``,
+            text: formatWorkersSummaryText(
+              `Launched ${launched.workers.length} direct Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Call \`codex_swarm_wait{planId: "${launched.plan.id}"}\` to wait for completion.`,
+              launched.workers,
+            ),
           },
         ],
-        structuredContent: prepared,
+        structuredContent: launched,
       };
     },
   );
 
-  // 8. Query live Codex worker status (strictly scoped by conversationId / planId)
+  // 8. Event-driven wait (ZERO polling/sleep, max 45s, wakes immediately on any worker settle)
+  server.registerTool(
+    'codex_swarm_wait',
+    {
+      title: 'Wait for Codex Swarm Progress',
+      description:
+        'Event-driven wait (zero polling) that returns immediately as soon as any running worker in the plan finishes/fails, when all workers are already settled, or at timeoutSec (default & max 45s).',
+      inputSchema: {
+        planId: z.string().describe('Plan ID to wait on'),
+        timeoutSec: z
+          .number()
+          .min(1)
+          .max(45)
+          .optional()
+          .describe('Max wait duration in seconds (default 45, max 45)'),
+      },
+    },
+    async (args) => {
+      let result;
+      try {
+        result = await runner.waitForPlan(args.planId, {
+          timeoutSec: args.timeoutSec,
+        });
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err.message }],
+        };
+      }
+
+      const header = result.settled
+        ? `Plan \`${result.planId}\` settled (all workers finished).`
+        : result.timedOut
+          ? `Wait timed out after ${Math.min(45, Math.max(1, Number(args.timeoutSec) || 45))}s; still running: ${result.activeWorkers.join(', ')}. Call \`codex_swarm_wait\` again to continue waiting.`
+          : `Worker \`${result.triggeredBy}\` settled (${result.triggeredStatus}); still running: ${result.activeWorkers.join(', ')}.`;
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: formatWorkersSummaryText(header, result.workers),
+          },
+        ],
+        structuredContent: result,
+      };
+    },
+  );
+
+  // 9. Send follow-up turn to a Codex worker by resuming its persisted threadId
+  server.registerTool(
+    'codex_worker_send',
+    {
+      title: 'Send Follow-Up to Codex Worker',
+      description:
+        'Resume an existing Codex worker thread via official codex.resumeThread(threadId) to send follow-up instructions or review feedback. Starts in background and returns immediately; use codex_swarm_wait to collect results.',
+      inputSchema: {
+        planId: z.string().describe('Plan ID'),
+        workerName: z.string().describe('Target worker name'),
+        message: z.string().min(1).describe('Follow-up prompt or review feedback'),
+      },
+    },
+    async (args) => {
+      let workerSummary;
+      try {
+        workerSummary = runner.sendWorkerMessage(
+          args.planId,
+          args.workerName,
+          args.message,
+        );
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err.message }],
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Resumed Codex worker \`${workerSummary.workerName}\` (threadId=${workerSummary.threadId}). Call \`codex_swarm_wait{planId: "${args.planId}"}\` to await completion.`,
+          },
+        ],
+        structuredContent: { planId: args.planId, worker: workerSummary },
+      };
+    },
+  );
+
+  // 10. Immediately abort single worker or all workers (+ optional git worktree cleanup)
+  server.registerTool(
+    'codex_worker_stop',
+    {
+      title: 'Stop Codex Worker(s)',
+      description:
+        'Immediately abort a running Codex worker (or all workers in the plan when workerName is omitted) via AbortController. Optionally pass cleanupWorktree: true to safely remove its git worktree(s).',
+      inputSchema: {
+        planId: z.string().describe('Plan ID'),
+        workerName: z
+          .string()
+          .optional()
+          .describe('Optional specific worker name; omit to stop all workers in plan'),
+        cleanupWorktree: z
+          .boolean()
+          .optional()
+          .describe('When true, remove the worker git worktree(s) and temporary codex-swarm/* branch after stopping'),
+      },
+    },
+    async (args) => {
+      let res;
+      try {
+        res = await runner.stopWorkers(args.planId, {
+          workerName: args.workerName || null,
+          cleanupWorktree: Boolean(args.cleanupWorktree),
+        });
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err.message }],
+        };
+      }
+
+      const lines = res.stopped.map(
+        (s) =>
+          `- \`${s.workerName}\`: status=${s.status} (wasRunning=${s.wasRunning}${s.cleanup ? `, worktreeRemoved=${s.cleanup.worktreeRemoved}, branchDeleted=${s.cleanup.branchDeleted}` : ''})`,
+      );
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Stopped ${res.stopped.length} worker(s) in plan \`${res.planId}\`:\n${lines.join('\n')}`,
+          },
+        ],
+        structuredContent: res,
+      };
+    },
+  );
+
+  // 11. Query live Codex worker status (strictly scoped by conversationId / planId)
   server.registerTool(
     'codex_worker_status',
     {
       title: 'Get Codex Worker Status',
       description:
-        'Check real-time execution status, persisted thread_id, actual Codex model/effort, changed files, and last summary for workers in the current conversation or specific plan.',
+        'Check real-time execution status, live activity, persisted threadId, model/effort, token usage, worktree branch/path, changed files, and last summary for workers in the current conversation or specific plan.',
       inputSchema: {
         conversationId: z.string().optional(),
         planId: z.string().optional(),
@@ -1190,27 +1211,95 @@ export function createCodexSwarmServer({
         };
       }
       const states = store.listWorkerStates(plan.id);
-      const filtered = args.workerName
+      const filtered = (args.workerName
         ? states.filter((s) => s.workerName === args.workerName)
-        : states;
-
-      const summaryLines = [
-        `Plan \`${plan.id}\` (${plan.swarmTitle}) — status=${plan.status}`,
-      ];
-      for (const s of filtered) {
-        summaryLines.push(
-          `- \`${s.workerName}\`: status=${s.status}, model=${s.modelDisplayName || s.model} (${s.reasoningEffort}), turns=${s.turns?.length || 0}, threadId=${s.threadId || 'none'}${s.error ? `, error=${s.error}` : ''}`,
-        );
-      }
+        : states
+      ).map(formatWorkerSummary);
 
       return {
-        content: [{ type: 'text', text: summaryLines.join('\n') }],
+        content: [
+          {
+            type: 'text',
+            text: formatWorkersSummaryText(
+              `Plan \`${plan.id}\` (${plan.swarmTitle}) — status=${plan.status}`,
+              filtered,
+            ),
+          },
+        ],
         structuredContent: { plan, workers: filtered },
       };
     },
   );
 
-  // 9. App-only state loader for MCP App UI (strict per-conversation isolation)
+  // 11b. Proactive / on-demand resource reclamation (visible to BOTH model and app!)
+  server.registerTool(
+    'codex_reclaim_resources',
+    {
+      title: 'Reclaim Finished Codex Sessions & Worktrees',
+      description:
+        'Safely reclaim finished Codex worker sessions (via native `codex delete --force <UUID>` on registered plugin worker UUIDs only), clean unused git worktrees (protecting uncommitted changes unless forceDirtyWorktrees is true), and prune old plan history. Never touches running workers.',
+      inputSchema: {
+        forceAllFinished: z
+          .boolean()
+          .optional()
+          .describe('Reclaim all finished workers regardless of TTL'),
+        forceDirtyWorktrees: z
+          .boolean()
+          .optional()
+          .describe('Explicitly remove worktrees even if they contain uncommitted changes'),
+        planId: z
+          .string()
+          .optional()
+          .describe('Optional specific planId to reclaim'),
+        protectPlanId: z
+          .string()
+          .optional()
+          .describe('Optional currently viewed planId to keep in history while reclaiming its sessions/worktrees'),
+      },
+    },
+    async (args = {}) => {
+      const protectedPlanIds = args.protectPlanId ? [args.protectPlanId] : [];
+      const result = await reclaimer.reclaim({
+        mode: 'manual',
+        forceAllFinished: Boolean(args.forceAllFinished),
+        forceDirtyWorktrees: Boolean(args.forceDirtyWorktrees),
+        planId: args.planId || null,
+        protectedPlanIds,
+      });
+      const reclaimStats = reclaimer.getReclaimStats({ protectedPlanIds });
+
+      if (result.skipped) {
+        return {
+          content: [{ type: 'text', text: `Reclaim skipped (${result.reason}).` }],
+          structuredContent: { ...result, reclaimStats },
+        };
+      }
+
+      const s = result.summary;
+      const parts = [
+        `sessions=${s.reclaimedSessions}`,
+        `worktrees=${s.reclaimedWorktrees}`,
+        `plans=${s.reclaimedPlans}`,
+      ];
+      if (s.skippedDirtyWorktrees > 0) parts.push(`skippedDirty=${s.skippedDirtyWorktrees}`);
+      if (s.skippedRunning > 0) parts.push(`skippedRunning=${s.skippedRunning}`);
+      if (s.failedSessions + s.failedWorktrees > 0) {
+        parts.push(`failed=${s.failedSessions + s.failedWorktrees}`);
+      }
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Resource reclaim complete: ${parts.join(', ')}.`,
+          },
+        ],
+        structuredContent: { ...result, reclaimStats },
+      };
+    },
+  );
+
+  // 12. App-only state loader for MCP App UI (strict per-conversation isolation)
   server.registerTool(
     'app_get_dashboard_state',
     {
@@ -1238,7 +1327,7 @@ export function createCodexSwarmServer({
     },
   );
 
-  // 10. Ultra-lightweight app-only plan status check (<2ms, single plan.json read)
+  // 13. Ultra-lightweight app-only plan status check (<2ms, single plan.json read)
   server.registerTool(
     'app_get_plan_status',
     {
@@ -1280,15 +1369,30 @@ export function createCodexSwarmServer({
     },
   );
 
-  return { server, store };
+  return { server, store, runner, reclaimer };
 }
 
 async function main() {
   const flags = parseCliFlags(process.argv.slice(2));
-  const { server } = createCodexSwarmServer({
+  const { server, runner, reclaimer } = createCodexSwarmServer({
     dataDir: flags['data-dir'],
     pluginRoot: flags['plugin-root'] || DEFAULT_PLUGIN_ROOT,
   });
+
+  let shuttingDown = false;
+  const handleShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    reclaimer.stopScheduler();
+    runner.shutdownAll().finally(() => process.exit(0));
+  };
+  process.on('SIGINT', handleShutdown);
+  process.on('SIGTERM', handleShutdown);
+  process.stdin.on('end', () => {
+    reclaimer.stopScheduler();
+    runner.shutdownAll().catch(() => {});
+  });
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
@@ -1298,7 +1402,7 @@ const isDirectRun =
   path.resolve(process.argv[1]) === path.resolve(__filename);
 if (isDirectRun) {
   main().catch((err) => {
-    console.error('[codex-swarm-mcp] Fatal:', err);
+    console.error('[codex-swarm] fatal:', err);
     process.exit(1);
   });
 }

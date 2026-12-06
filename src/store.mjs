@@ -5,7 +5,7 @@ import path from 'node:path';
 import {
   DEFAULT_SETTINGS,
   normalizeAgentModelEfforts,
-  normalizeShellEffort,
+  normalizeReclaimTtlHours,
   normalizeSlugList,
 } from './router.mjs';
 
@@ -64,13 +64,72 @@ function readJsonSafe(filePath, fallback = null) {
   }
 }
 
+/**
+ * Sanitize persisted settings while silently ignoring legacy v1.x fields
+ * (defaultShellModel, defaultShellEffort, nativeModelsSnapshot, etc.).
+ */
+function sanitizeSettingsObject(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const result = {
+    defaultApprovalMode: src.defaultApprovalMode === 'auto' ? 'auto' : 'confirm',
+    modelSelectionMode:
+      src.modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed',
+    defaultCodexModel:
+      String(src.defaultCodexModel || '').trim() ||
+      DEFAULT_SETTINGS.defaultCodexModel,
+    defaultCodexEffort:
+      String(src.defaultCodexEffort || '').trim().toLowerCase() ||
+      DEFAULT_SETTINGS.defaultCodexEffort,
+    defaultCodexServiceTier:
+      String(src.defaultCodexServiceTier || '').trim().toLowerCase() ||
+      DEFAULT_SETTINGS.defaultCodexServiceTier,
+    agentAllowedModels: normalizeSlugList(src.agentAllowedModels),
+    agentModelEfforts: normalizeAgentModelEfforts(src.agentModelEfforts),
+    autoReclaimEnabled:
+      src.autoReclaimEnabled === undefined
+        ? DEFAULT_SETTINGS.autoReclaimEnabled
+        : Boolean(src.autoReclaimEnabled),
+    reclaimTtlHours: normalizeReclaimTtlHours(
+      src.reclaimTtlHours,
+      DEFAULT_SETTINGS.reclaimTtlHours,
+    ),
+    reclaimSkipDirtyWorktrees:
+      src.reclaimSkipDirtyWorktrees === undefined
+        ? DEFAULT_SETTINGS.reclaimSkipDirtyWorktrees
+        : Boolean(src.reclaimSkipDirtyWorktrees),
+    locale: src.locale === 'en' ? 'en' : 'zh-CN',
+    permissionProfile:
+      String(src.permissionProfile || '').trim() ||
+      DEFAULT_SETTINGS.permissionProfile,
+    showHiddenModels: Boolean(src.showHiddenModels),
+    roleOverrides:
+      src.roleOverrides && typeof src.roleOverrides === 'object' && !Array.isArray(src.roleOverrides)
+        ? { ...src.roleOverrides }
+        : {},
+  };
+  if (src.updatedAt) {
+    result.updatedAt = src.updatedAt;
+  }
+  return result;
+}
+
+/**
+ * Normalize a loaded plan while silently tolerating legacy v1.x fields
+ * (nativeModels, worker.provider, worker.shellModel, worker.shellEffort).
+ */
+function normalizeLoadedPlan(rawPlan) {
+  if (!rawPlan || typeof rawPlan !== 'object') return null;
+  return rawPlan;
+}
+
 export class CodexSwarmStore {
   constructor(dataDir) {
     this.dataDir = resolveDataDir(dataDir);
     this.plansDir = path.join(this.dataDir, 'plans');
     this.workersDir = path.join(this.dataDir, 'workers');
-    this.tasksDir = path.join(this.dataDir, 'tasks');
+    this.worktreesDir = path.join(this.dataDir, 'worktrees');
     this.settingsPath = path.join(this.dataDir, 'settings.json');
+    this.reclaimStatusPath = path.join(this.dataDir, 'reclaim-status.json');
     this.conversationIndexPath = path.join(
       this.dataDir,
       'conversation-index.json',
@@ -78,46 +137,28 @@ export class CodexSwarmStore {
     ensureDir(this.dataDir);
     ensureDir(this.plansDir);
     ensureDir(this.workersDir);
-    ensureDir(this.tasksDir);
+    ensureDir(this.worktreesDir);
   }
 
   getSettings() {
     const saved = readJsonSafe(this.settingsPath, {});
-    const merged = {
+    return sanitizeSettingsObject({
       ...DEFAULT_SETTINGS,
       ...(saved && typeof saved === 'object' ? saved : {}),
       roleOverrides: {
         ...(DEFAULT_SETTINGS.roleOverrides || {}),
-        ...(saved?.roleOverrides || {}),
+        ...(saved?.roleOverrides && typeof saved.roleOverrides === 'object'
+          ? saved.roleOverrides
+          : {}),
       },
-      agentAllowedModels: normalizeSlugList(saved?.agentAllowedModels),
-      agentModelEfforts: normalizeAgentModelEfforts(saved?.agentModelEfforts),
-      nativeModelsSnapshot: Array.isArray(saved?.nativeModelsSnapshot)
-        ? saved.nativeModelsSnapshot
-        : [],
-    };
-    merged.defaultApprovalMode =
-      merged.defaultApprovalMode === 'auto' ? 'auto' : 'confirm';
-    merged.modelSelectionMode =
-      merged.modelSelectionMode === 'agent_auto'
-        ? 'agent_auto'
-        : 'global_fixed';
-    merged.defaultShellModel =
-      String(merged.defaultShellModel || '').trim() ||
-      DEFAULT_SETTINGS.defaultShellModel;
-    merged.defaultShellEffort = normalizeShellEffort(
-      merged.defaultShellEffort,
-      DEFAULT_SETTINGS.defaultShellEffort,
-    );
-    merged.locale = merged.locale === 'en' ? 'en' : 'zh-CN';
-    return merged;
+    });
   }
 
   updateSettings(patch = {}) {
     const current = this.getSettings();
-    const next = {
+    const next = sanitizeSettingsObject({
       ...current,
-      ...patch,
+      ...(patch && typeof patch === 'object' ? patch : {}),
       roleOverrides:
         patch.roleOverrides !== undefined
           ? patch.roleOverrides
@@ -130,24 +171,8 @@ export class CodexSwarmStore {
         patch.agentModelEfforts !== undefined
           ? normalizeAgentModelEfforts(patch.agentModelEfforts)
           : current.agentModelEfforts,
-      nativeModelsSnapshot:
-        patch.nativeModelsSnapshot !== undefined
-          ? patch.nativeModelsSnapshot
-          : current.nativeModelsSnapshot,
       updatedAt: new Date().toISOString(),
-    };
-    next.defaultApprovalMode =
-      next.defaultApprovalMode === 'auto' ? 'auto' : 'confirm';
-    next.modelSelectionMode =
-      next.modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
-    next.defaultShellModel =
-      String(next.defaultShellModel || '').trim() ||
-      DEFAULT_SETTINGS.defaultShellModel;
-    next.defaultShellEffort = normalizeShellEffort(
-      next.defaultShellEffort,
-      DEFAULT_SETTINGS.defaultShellEffort,
-    );
-    next.locale = next.locale === 'en' ? 'en' : 'zh-CN';
+    });
     writeJsonAtomic(this.settingsPath, next);
     return next;
   }
@@ -185,12 +210,11 @@ export class CodexSwarmStore {
       }
     }
 
-    // Legacy fallback scan only when index doesn't exist yet or mapped file is missing
     if (!fs.existsSync(this.plansDir)) return null;
     const matches = [];
     for (const f of fs.readdirSync(this.plansDir)) {
       if (!f.endsWith('.json')) continue;
-      const p = readJsonSafe(path.join(this.plansDir, f), null);
+      const p = normalizeLoadedPlan(readJsonSafe(path.join(this.plansDir, f), null));
       if (p && normalizeConversationId(p.conversationId) === cid) {
         matches.push(p);
       }
@@ -218,7 +242,6 @@ export class CodexSwarmStore {
     approvalMode,
     modelSelectionMode,
     workers,
-    nativeModels = [],
     cwd = '',
     conversationId = '',
   }) {
@@ -240,7 +263,6 @@ export class CodexSwarmStore {
       approvedBy: mode === 'auto' ? 'auto' : null,
       approvedAt: mode === 'auto' ? now : null,
       workers: Array.isArray(workers) ? workers : [],
-      nativeModels: Array.isArray(nativeModels) ? nativeModels : [],
       createdAt: now,
       updatedAt: now,
     };
@@ -248,16 +270,13 @@ export class CodexSwarmStore {
     if (cid) {
       this.setConversationLatestPlan(cid, id);
     }
-    if (nativeModels.length > 0) {
-      this.updateSettings({ nativeModelsSnapshot: nativeModels });
-    }
     return plan;
   }
 
   getPlan(planId) {
     if (!planId) return null;
     try {
-      return readJsonSafe(this.planPath(planId), null);
+      return normalizeLoadedPlan(readJsonSafe(this.planPath(planId), null));
     } catch {
       return null;
     }
@@ -276,7 +295,7 @@ export class CodexSwarmStore {
       .filter((f) => f.endsWith('.json'));
     const plans = [];
     for (const f of files) {
-      const p = readJsonSafe(path.join(this.plansDir, f), null);
+      const p = normalizeLoadedPlan(readJsonSafe(path.join(this.plansDir, f), null));
       if (p) plans.push(p);
     }
     plans.sort((a, b) =>
@@ -284,7 +303,87 @@ export class CodexSwarmStore {
         String(a.updatedAt || a.createdAt || ''),
       ),
     );
-    return plans.slice(0, limit);
+    return limit > 0 ? plans.slice(0, limit) : plans;
+  }
+
+  listAllPlans() {
+    return this.listPlans(0);
+  }
+
+  getReclaimStatus() {
+    const saved = readJsonSafe(this.reclaimStatusPath, null);
+    if (!saved || typeof saved !== 'object') {
+      return {
+        lastReclaimAt: null,
+        lastReclaimMode: null,
+        lastSummary: null,
+      };
+    }
+    return {
+      lastReclaimAt: saved.lastReclaimAt || null,
+      lastReclaimMode: saved.lastReclaimMode || null,
+      lastSummary: saved.lastSummary || null,
+    };
+  }
+
+  saveReclaimStatus(status) {
+    const next = {
+      lastReclaimAt: status?.lastReclaimAt || new Date().toISOString(),
+      lastReclaimMode: status?.lastReclaimMode || 'manual',
+      lastSummary: status?.lastSummary || null,
+    };
+    writeJsonAtomic(this.reclaimStatusPath, next);
+    return next;
+  }
+
+  deletePlanAndWorkerFiles(planId) {
+    const safeId = String(planId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeId) return false;
+    const planFile = path.join(this.plansDir, `${safeId}.json`);
+    const planObj = readJsonSafe(planFile, null);
+    const cid = normalizeConversationId(planObj?.conversationId);
+    let removed = false;
+    if (fs.existsSync(planFile)) {
+      try {
+        fs.unlinkSync(planFile);
+        removed = true;
+      } catch {
+        // ignore
+      }
+    }
+    const workerDir = path.join(this.workersDir, safeId);
+    if (fs.existsSync(workerDir)) {
+      try {
+        fs.rmSync(workerDir, { recursive: true, force: true });
+        removed = true;
+      } catch {
+        // ignore
+      }
+    }
+    // Keep conversation-index.json clean of dangling pointers
+    if (fs.existsSync(this.conversationIndexPath)) {
+      const idx = this.getConversationIndex();
+      let changed = false;
+      for (const [convKey, mappedPlanId] of Object.entries(idx)) {
+        if (mappedPlanId === safeId) {
+          delete idx[convKey];
+          changed = true;
+        }
+      }
+      if (cid && !idx[cid]) {
+        const remaining = this.listAllPlans().find(
+          (p) => normalizeConversationId(p.conversationId) === cid,
+        );
+        if (remaining) {
+          idx[cid] = remaining.id;
+          changed = true;
+        }
+      }
+      if (changed) {
+        writeJsonAtomic(this.conversationIndexPath, idx);
+      }
+    }
+    return removed;
   }
 
   approvePlan(planId, { decision = 'approve', actor = 'user', note = '' } = {}) {
@@ -340,7 +439,7 @@ export class CodexSwarmStore {
     }
     if (plan.status !== 'approved' && plan.status !== 'launched') {
       const err = new Error(
-        `APPROVAL_REQUIRED: Plan "${planId}" is currently "${plan.status}". Wait for explicit user approval via ask_question before materializing briefs or spawning workers.`,
+        `APPROVAL_REQUIRED: Plan "${planId}" is currently "${plan.status}". Wait for explicit user approval via ask_question before launching Codex workers.`,
       );
       err.code = 'APPROVAL_REQUIRED';
       throw err;
@@ -353,16 +452,6 @@ export class CodexSwarmStore {
     plan.status = 'launched';
     plan.launchedAt = plan.launchedAt || new Date().toISOString();
     return this.savePlan(plan);
-  }
-
-  writeWorkerTaskFile(planId, workerName, content) {
-    const safePlan = String(planId).replace(/[^a-zA-Z0-9_-]/g, '');
-    const safeWorker = String(workerName).replace(/[^a-zA-Z0-9_-]/g, '');
-    const dir = path.join(this.tasksDir, safePlan, safeWorker);
-    ensureDir(dir);
-    const taskPath = path.join(dir, 'task.md');
-    fs.writeFileSync(taskPath, String(content || ''), 'utf8');
-    return taskPath;
   }
 
   workerStatePath(planId, workerName) {
@@ -381,9 +470,29 @@ export class CodexSwarmStore {
       workerName,
       status: 'pending',
       threadId: null,
+      workingDirectory: '',
+      worktreePath: null,
+      branch: null,
+      repoRoot: null,
+      currentActivity: '',
+      lastMessage: '',
       turns: [],
+      usage: null,
+      totalUsage: {
+        input_tokens: 0,
+        cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
+        output_tokens: 0,
+        reasoning_output_tokens: 0,
+      },
       changedFiles: [],
       recentEvents: [],
+      error: null,
+      finishedAt: null,
+      sessionReclaimedAt: null,
+      worktreeReclaimedAt: null,
+      reclaimError: null,
+      reclaimAttempts: 0,
       createdAt: new Date().toISOString(),
     };
     const next = {
@@ -404,5 +513,64 @@ export class CodexSwarmStore {
       .filter((f) => f.endsWith('.json'))
       .map((f) => readJsonSafe(path.join(dir, f), null))
       .filter(Boolean);
+  }
+
+  /**
+   * Called on MCP server startup: any stale "running" worker persisted on disk
+   * from a previous process crash/restart is transitioned to "interrupted" so
+   * the UI never hangs forever showing a dead worker as active.
+   */
+  recoverInterruptedWorkers() {
+    if (!fs.existsSync(this.workersDir)) return [];
+    const recovered = [];
+    const now = new Date().toISOString();
+    let planDirs = [];
+    try {
+      planDirs = fs.readdirSync(this.workersDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+
+    for (const dirent of planDirs) {
+      if (!dirent.isDirectory()) continue;
+      const planDir = path.join(this.workersDir, dirent.name);
+      let files = [];
+      try {
+        files = fs.readdirSync(planDir).filter((f) => f.endsWith('.json'));
+      } catch {
+        continue;
+      }
+      for (const file of files) {
+        const filePath = path.join(planDir, file);
+        const st = readJsonSafe(filePath, null);
+        if (!st || st.status !== 'running') continue;
+        const recentEvents = Array.isArray(st.recentEvents)
+          ? st.recentEvents.slice(-39)
+          : [];
+        recentEvents.push({
+          ts: now,
+          type: 'interrupted',
+          text: 'Worker interrupted by server restart',
+        });
+        const updated = {
+          ...st,
+          status: 'interrupted',
+          currentActivity: 'Interrupted by server restart',
+          error:
+            st.error ||
+            'Worker interrupted by server restart (resume via codex_worker_send if threadId exists).',
+          recentEvents,
+          finishedAt: st.finishedAt || now,
+          interruptedAt: now,
+          updatedAt: now,
+        };
+        writeJsonAtomic(filePath, updated);
+        recovered.push({
+          planId: updated.planId || dirent.name,
+          workerName: updated.workerName || file.replace(/\.json$/, ''),
+        });
+      }
+    }
+    return recovered;
   }
 }

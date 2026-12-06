@@ -2,30 +2,62 @@
 
 **简体中文（当前）** | [English](./README.en.md)
 
-> 轻量、零侵入的 **Google Antigravity** 插件：在保持原版 `/swarm` 100% 不受影响的前提下，通过独立斜杠命令 **`/codex-swarm`** 与右侧辅助栏工作台，叠加 **本机 Codex CLI 单分组模型列表**、**启动审批 / 选模策略双正交开关**、**会话内实时保存审批卡** 以及 **严格按主会话隔离的子代理运行监控**。
+> 极简、纯直连的 **Google Antigravity** 多代理插件（`v2.2.0`）：直接基于 OpenAI 官方开源的 **`@openai/codex-sdk`** 驱动本机官方 Rust `codex` 二进制并发执行多代理任务（**零原生 Swarm 桥接层、零 Gemini 传话壳**），并提供 **左侧主边栏全局入口 + 右侧辅助栏双入口**、**四视图实时可视化看板（总览 / 实况流 / 子代理 / 关系图）**、**面板内多轮对话围观与 `Ctrl+Enter` 快捷追问**、**防呆的定时 + 一键主动资源回收**，以及 **单分组最新到最旧本地 Codex 模型目录** 与 **双正交策略锁**。
 
 ---
 
 ## 核心特性
 
-- **原版 `/swarm` 零侵入**：绝不监听原版 `swarm` 工具，不修改原生任务栏交互；仅在用户主动输入 `/codex-swarm` 时进入本插件编排流（`hooks.json` 仅对存在待审 Codex Swarm 计划的会话同步 `ask_question` 审批结果，对其他会话与原版 `/swarm` 100% 零影响）。
-- **单分组、按版本号由新到旧排列**：自动读取 `~/.codex/models_cache.json`（复用本机 Codex CLI 登录态，零额外 API Key），按 **主版本降序 → 次版本降序 → 官方 `priority` 升序 → `slug` 升序** 排列，全部可见模型统一收纳在单一 `Codex 模型` 分组中，隐藏/专用模型收纳在底部默认折叠栏。
-- **双正交开关 + 「按难度自动」推理等级（服务端硬锁定）**：
+### 1. 纯官方 `@openai/codex-sdk` 直连多代理引擎 + 标准 Git Worktree 隔离
+- **彻底告别原生桥接与传话壳**：直接调用官方 `new Codex({ config })` / `startThread()` / `resumeThread(threadId)` / `runStreamed(prompt, { signal })` 驱动本机原生 Rust `codex` 二进制（Windows 自动直连 `codex.exe`），精确透传每个子代理的 `model`、`modelReasoningEffort`、`sandboxMode`、`workingDirectory`、`approvalPolicy: "never"` 与非默认 `service_tier`。
+- **标准 Git Worktree 隔离**：
+  - `workspace: "inherit"`（只读调研/审查）直接在 `cwd` 运行；
+  - `workspace: "share"` / `"branch"`（需要修改文件的 Author）在 Git 仓库下自动分配独立工作树（`codex-swarm/<planShort>-<workerName>`），持久化 `worktreePath` 与 `branch` 供主对话 diff / 合并 / 清理；非 Git 目录安全回退为 `cwd`。
+- **即时中止与重启自愈**：每个运行中 Worker 绑定独立 `AbortController` 支持毫秒级中止（零僵尸 `codex.exe` 残留）；服务重启时自动将磁盘遗留的 `running` 状态修正为 `interrupted`，防止界面假死；对原版 `/swarm` 保持 100% 零侵入。
+
+### 2. 双入口 + 四视图可视化监控看板 + 面板内多轮追问
+- **双入口设计（左侧主边栏 `global` + 右侧对话 `aux_pane`）**：
+  - **左侧主边栏一级全局入口（`global`）**：宽屏全页展示，顶部内置 **最近 10 次任务下拉切换栏**，随时回放历史与监控任意任务；
+  - **右侧辅助栏（`aux_pane`）**：在具体对话中严格按 `conversationId` 隔离，绝不跨会话串话。
+- **顶部实时状态栏**：展示任务标题、右上角呼吸态 **`● Live`** 绿点（完成后转为静态）、总体完成进度条、总耗时、总 Token 消耗汇总以及运行中一键「全部停止」。
+- **四视图零闪烁切换（增量 DOM 更新，支持中英双语）**：
+  - **`总览（Overview）`**：顶部 `GOAL` 目标卡片 + 自适应响应式子代理进度卡片，一眼掌握全局；点击卡片直达对应子代理详情；
+  - **`实况流（Feed）`**：将所有子代理的流式事件合并为统一全局时间线，配彩色 `@workerName` 标签，支持按成员筛选与「最新优先 ↓ / 时间正序 ↑」切换；
+  - **`子代理（Workers）`**：展示每个子代理完整的多轮对话时间线（每轮完整 `prompt` 指令与 `response` 回复，单轮安全截断上限 12,000 字符）、改动文件列表（点击优先调用 Antigravity 官方 `com.google.antigravity/toggle-aux-pane` 在侧栏打开文件，不支持或在 `global` 视图时自动优雅降级为复制路径）、完整事件日志，以及底部的 **`Ctrl+Enter` 快捷追问输入框**（直接唤醒官方 `resumeThread()`）；
+  - **`关系图（Graph）`**：纯原生 SVG 绘制的 `Coordinator → @workerName` 星型拓扑图（零第三方图库），实时以动态流光虚线/绿线/红线/灰线呈现任务状态，点击节点直接跳至详情。
+
+### 3. 防呆的「定时回收 + 一键主动回收」系统（主页「历史与回收」功能区）
+- **严防误删铁律**：
+  - **严禁扫描 `~/.codex/sessions`**：仅对插件台账登记过的合法 UUID `threadId` 串行调用原生 `codex delete --force <UUID>`（单条 10s 超时、重复或已删会话幂等成功）；
+  - **绝不误杀运行中任务**：自动跳过所有 `status === 'running'` 或内存中活跃的 Worker；
+  - **脏 Worktree 安全保护**：删除前检查 `git -C <worktreePath> status --porcelain`，默认跳过含未提交改动的 Worktree（照常回收其 Codex 会话），清理后自动执行 `git worktree prune`；清理过期历史计划时同步维护 `conversation-index.json` 防止悬空指针。
+- **三点幂等触发**：冷启动延迟 3 秒补扫 + 运行期每 15 分钟低频扫尾（`.unref()` 不阻塞退出，带内存互斥锁）+ 手动 MCP 工具 `codex_reclaim_resources` 一键立即回收。
+- **主页「历史与回收」卡片**：实时显示待回收 Codex 会话数、待清理 Worktree 数、未合并脏 Worktree 警示及上次回收时间；支持开关 `自动定时回收`、切换保留时长（`1 小时 / 24 小时 / 7 天`）、勾选保护脏 Worktree，并提供 **`一键立即回收`** 按钮与（仅存在脏 Worktree 时出现的）二次确认强清警示按钮。
+
+### 4. 单分组模型目录、双正交策略锁与秒级审批流
+- **单分组最新到最旧模型列表**：直接读取 `~/.codex/models_cache.json`（复用本机 Codex 登录态，零额外 API Key），按 **主版本降序 → 次版本降序 → 官方 `priority` 升序 → `slug` 升序** 排列，隐藏/专用模型收纳在底部默认折叠栏。
+- **双正交策略开关 + 单模型推理等级硬锁定**：
   - **启动审批**：`人工确认（默认）` / `自动放行`
   - **选模策略**：`全局统一（默认，单选）` / `Agent 自主（多选白名单候选池）`，两种模式独立持久化互不覆盖；
-  - **Agent 自主白名单 + 单模型推理等级硬约束**：在 `Agent 自主` 模式下，整行点击即可多选勾选允许 Agent 选用的模型池（至少保留 1 个，支持「全选常用」）；每个**已勾选模型**均可独立选择 **`按难度自动`**（Agent 按任务难度自动匹配档位）或**固定具体推理档位**（`low`–`ultra`，服务端硬锁定）；未勾选模型保持折叠弱化只读；若主 Agent 传入白名单外模型或违背固定档位，服务端自动纠正，确保 100% 按用户配置执行；
-  - **整行点击 + 统一绿色对号（`✓`）交互**：面板内所有单选项（启动审批、选模策略、全局模型单选、推理等级单选）与多选候选池均采用统一绿色高光与 `✓` 指示器（单选圆形 / 多选圆角方形一目了然）；
-  - **推理等级支持 `按难度自动`（`auto`）**：无论在 `全局统一` 还是 `Agent 自主` 下，模型均可在「固定推理档位」与「按难度自动」之间自由切换；`auto` 仅作配置态，永不透传给底层 `codex exec`。
-  - **手动审核优先**：用户在审批卡片里手动修改的任意行模型/推理等级始终优先生效，不被全局锁覆盖。
-- **对齐 `/grill-me` 的无超时会话内审批流（最高优先级门禁）**：
-  - 审核模式下主代理严格遵守审批门禁铁律：用户通过原生 `ask_question` 同意前绝不提前读源码、跑测试或执行其他技能，第一轮直接出清单并等待确认；
-  - 主对话直接渲染完整可编辑子代理清单卡片，所有修改实时自动落盘（下拉/增删即时保存，文本 200ms 防抖 + 失焦保存）；
-  - 通过 Antigravity 原生 `ask_question` 无限期挂起等待用户同意或取消（无超时、零伪造聊天消息、零确认废话）；
-  - **代码级审批硬链接（< 0.6s 秒级翻绿）**：`hooks/sync-approval.mjs` 在点击同意/取消瞬间纯代码直写计划状态，审批卡片通过超轻量 `app_get_plan_status` 每 500ms 检测状态变更并在 0.6 秒内翻绿锁定只读，同时跳过多余的 LLM 批准回合直接启动子代理；
-  - 同意、自动通过或取消后原地保持完整只读清单预览，绝不折叠丢失信息。
-- **严格按主会话隔离**：每个主会话拥有独立的最新 Swarm 绑定映射，不同会话之间绝不串话；未运行过 `/codex-swarm` 的新会话打开右侧面板时子代理页保持干净空态，同一会话再次创建时自动替换为当次子代理。
-- **独立「Swarm 通信壳模型（原生）」双联动下拉卡片 + `?` 毛玻璃说明**：自动聚合账号实时同步的原生模型及推理档位（内置官方默认目录兜底），支持原生模型 + 推理等级联动选择、选中即保存（默认 `Gemini 4 Hydrogen` + `Low`，单档模型自动显示 `Default` 并禁用），启动时由服务端精准解析真实模型标识或平滑兜底跟随主对话模型。
-- **原生中英双语（`zh-CN` / `en`）+ 定点增量 DOM 更新**：顶栏 `中 / EN` 一键原地切换全界面语言，零 F5 整屏重绘、零空闲轮询。
+  - 无论在 `全局统一` 还是 `Agent 自主`（已勾选模型）下，均可固定具体推理等级（`low`–`ultra`，服务端硬锁定）或设为 **`按难度自动`**（`auto`，绝不透传给底层 `codex`）；审批卡片内手动微调始终优先。
+- **秒级审批联动**：首轮预检仅需 1 次 `codex_list_models`，随后同步呈现任务进度条、实时自动保存的审批卡片与无限等待 `ask_question`；`hooks/sync-approval.mjs` 代码级毫秒同步审批状态，卡片 < 0.6s 原地翻绿锁定只读。
+
+---
+
+## 核心 MCP 工具集（`eager: true` 零 schema 延迟）
+
+| 工具名 | 作用 |
+| :--- | :--- |
+| `open_codex_swarm_panel` | 打开/绑定右侧 `aux_pane` 或左侧主边栏 `global` 全局看板 |
+| `codex_list_models` | 读取本地单分组 Codex 模型目录、当前设置及 `Agent 自主` 白名单/档位约束 |
+| `codex_plan_create` | 创建会话隔离的子代理计划并渲染行内实时自动保存审批卡片 |
+| `codex_plan_approve` | 幂等审批/取消计划；支持 `launch: true` 一步审批并启动 |
+| `codex_swarm_run` | 校验审批通过后分配 Git Worktree 并并发后台启动全部 Codex Worker（< 1s 返回） |
+| `codex_swarm_wait` | 内存事件驱动等待（零轮询，上限 45s），任一 Worker 结束即刻提前返回完整汇总 |
+| `codex_worker_send` | 调用官方 `resumeThread(threadId)` 向指定 Worker 追发多轮指令（面板前端与主对话均可用） |
+| `codex_worker_stop` | 通过 `AbortController` 立即中止单个或全部 Worker，支持 `cleanupWorktree: true` 一键清工作树 |
+| `codex_worker_status` | 查询指定会话/计划的实时状态、活动、真实 `threadId`、Token、分支与改动文件 |
+| `codex_reclaim_resources` | 主动回收已结束的 Codex 会话、干净 Worktree 与过期历史（支持 `forceAllFinished` / `forceDirtyWorktrees`） |
 
 ---
 
@@ -33,7 +65,7 @@
 
 - **Google Antigravity**（支持 Plugins & MCP Apps）
 - **Node.js** `>= 20`（推荐 `v22+` / `v24+`）
-- **OpenAI Codex CLI** 已安装并登录（`codex login`，本机存在 `~/.codex/models_cache.json`）
+- **OpenAI Codex CLI** 已登录（`codex login`，本机存在 `~/.codex/models_cache.json` 与有效凭据）
 
 ---
 
@@ -53,24 +85,24 @@ cd ~/.gemini/config/plugins/codex-swarm
 npm install --omit=dev
 ```
 
-> 仓库已内含预构建的单文件 UI 产物（`ui/app.html`、`ui/approval-card.html`），安装生产依赖即可使用；如需二次开发前端，执行 `npm install && npm run build:ui` 重新打包。
+> 仓库已内含预构建的单文件 UI 产物（`ui/app.html`、`ui/approval-card.html`），安装生产依赖（含 `@openai/codex-sdk`）即可使用；如需二次开发前端，执行 `npm install && npm run build:ui` 重新打包。
 
-安装后无需重启 Antigravity，在右侧 **`Overview → Plugins → Codex Swarm`** 打开面板即可配置与查看。
+安装后无需重启 Antigravity，可直接从 **左侧主边栏 `Codex Swarm`** 或右侧 **`Overview → Plugins → Codex Swarm`** 打开面板。
 
 ---
 
 ## 日常使用
 
-1. **右侧面板配置策略与默认模型**：
-   - 顶部切换 **启动审批**（`人工确认 / 自动放行`）与 **选模策略**（`全局统一 / Agent 自主`），右上角 `EN / ZH` 随时切换界面语言；
-   - 在 **Codex 模型** 列表中直接点击整行即可单选默认模型（`全局统一` 圆形绿 `✓`）或多选勾选候选模型池（`Agent 自主` 圆角方形绿 `✓`）；选中/已勾选的模型下方均可直接点选 **`按难度自动`** 或固定具体推理档位；
-   - 在底部独立的 **Swarm 通信壳模型（原生）** 卡片中通过「原生模型 + 推理等级」双联动下拉框选择原生传话壳（默认 `Gemini 4 Hydrogen` + `Low`，选中即保存，悬浮 `?` 查看原理说明）。
-2. **手动审核模式（默认）**：
+1. **主页配置策略、模型与资源回收**：
+   - 顶部切换 **启动审批**（`人工确认 / 自动放行`）与 **选模策略**（`全局统一 / Agent 自主`），右上角 `EN / ZH` 随时原地切换中英文界面；
+   - 在 **Codex 模型** 列表中点击整行即可单选默认模型或勾选候选池，选中/已勾选模型下方可直接切换 **`按难度自动`** 或固定具体推理等级；
+   - 在下方 **历史与回收** 卡片中配置定时回收保留时长（`1 小时 / 24 小时 / 7 天`），或随时点击 **一键立即回收** 释放已结束的 Codex 会话与干净 Worktree。
+2. **人工确认模式（默认）**：
    ```text
    /codex-swarm 重构认证模块并补充测试
    ```
-   主对话会渲染实时自动保存的审批清单卡片并弹出原生确认选项；确认后静默启动底层原生 `swarm` 并自动绑定右侧子代理监控页。
-3. **自动审核模式**：
+   主对话渲染实时自动保存的审批卡片并弹出确认选项；同意后通过 `@openai/codex-sdk` 并发启动子代理，并在四视图看板中实时监控或直接在详情页追问。
+3. **自动放行模式**：
    ```text
    /codex-swarm --auto 并行修复 parser 和 formatter 的边界 bug 并交叉审查
    ```
@@ -82,22 +114,22 @@ npm install --omit=dev
 ```text
 antigravity-codex-swarm/
 ├── plugin.json                  # Antigravity 插件清单
-├── mcp_config.json              # stdio MCP Server 注册配置（核心工具 eager 加载）
+├── mcp_config.json              # stdio MCP Server 注册配置（10 个核心工具 eager 加载）
 ├── hooks.json                   # ask_question 审批结果代码级硬链接 Hook（零监听 swarm）
 ├── hooks/sync-approval.mjs      # < 30ms 审批状态同步脚本（自动放行无关会话与自定义文本）
-├── skills/codex-swarm/SKILL.md  # /codex-swarm 独立命令编排规范
-├── bin/codex-worker.mjs         # 给原生 Swarm 壳节点调用的 Codex CLI 桥接器
+├── skills/codex-swarm/SKILL.md  # /codex-swarm 纯直连编排规范
 ├── src/
 │   ├── models.mjs               # models_cache.json 版本号降序单分组解析与校验
-│   ├── router.mjs               # global_fixed / agent_auto 硬锁与自动选型路由
-│   ├── store.mjs                # 持久化配置、审批门禁与按会话隔离索引
-│   ├── codex-exec.mjs           # 跨平台无 shell 启动 codex exec / resume 与 JSONL 解析
-│   └── server.mjs               # MCP Server 与双 MCP App 资源注册
+│   ├── router.mjs               # global_fixed / agent_auto 白名单、推理等级锁与回收默认策略
+│   ├── store.mjs                # 持久化配置（旧字段静默兼容）、台账、回收状态与重启恢复
+│   ├── codex-runner.mjs         # 基于 @openai/codex-sdk 的直连执行器 + Git Worktree + 多轮留存
+│   ├── reclaimer.mjs            # 防呆定时 + 一键主动资源回收器（codex delete --force + 脏树保护）
+│   └── server.mjs               # MCP Server、直连工具集、双入口与双 MCP App 资源注册
 ├── ui-src/
-│   ├── i18n.js                  # zh-CN / en 可扩展双语词典
+│   ├── i18n.js                  # zh-CN / en 双语词典
 │   ├── tokens.css               # Smoked Obsidian / Daylight Crystal 光学样式
-│   ├── shared.js                # 共享单分组模型选择与审批行组件
-│   ├── app.js                   # 右侧 aux_pane 增量 DOM 工作台
+│   ├── shared.js                # 共享单分组模型选择与纯 Codex 审批行组件
+│   ├── app.js                   # 双入口增量 DOM 工作台（四视图看板、SVG 关系图、追问与回收）
 │   └── approval-card.js         # 会话内实时保存与只读保留审批卡片
 ├── ui/                          # 单文件自包含 HTML 产物（符合严格 CSP）
 └── scripts/build-ui.mjs         # esbuild 单文件打包脚本

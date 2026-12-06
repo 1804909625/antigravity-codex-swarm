@@ -18,29 +18,6 @@ export function renderModelOptions(dashboard, worker, locale = 'zh-CN') {
   const allGroups = dashboard?.catalog?.groups || [];
   const visibleGroup = allGroups.find((g) => !g.hidden);
   const hiddenGroup = allGroups.find((g) => g.hidden);
-  const nativeModels =
-    dashboard?.activePlan?.nativeModels ||
-    dashboard?.settings?.nativeModelsSnapshot ||
-    [];
-
-  if (worker.provider === 'native') {
-    const list = nativeModels.length
-      ? nativeModels
-      : [
-          '(coordinator default)',
-          'Gemini 4 Neon',
-          'Gemini 4 Carbon',
-          'Gemini 4 Hydrogen',
-        ];
-    const opts = list.includes(worker.model) ? list : [worker.model, ...list];
-    return opts
-      .filter(Boolean)
-      .map(
-        (m) =>
-          `<option value="${escapeHtml(m)}" ${m === worker.model ? 'selected' : ''}>${escapeHtml(m)}</option>`,
-      )
-      .join('');
-  }
 
   let html = '';
   const visibleModels = visibleGroup?.models || [];
@@ -90,34 +67,25 @@ export function renderRosterEditorRows(
   const loc = normalizeLocale(locale);
   return draftWorkers
     .map((w, idx) => {
-      const isCodex = w.provider !== 'native';
       const isOpen = expandedTasks.has(idx);
       const taskPreview = (w.task || '').replace(/\s+/g, ' ').slice(0, 64);
       return `
         <div class="roster-item" data-worker-idx="${idx}">
           <div class="roster-top ${editable ? '' : 'readonly'}">
             <input type="text" class="mono" data-field="name" data-idx="${idx}" value="${escapeHtml(w.name)}" placeholder="${escapeHtml(t(loc, 'workerNamePlaceholder'))}" ${editable ? '' : 'disabled'} />
-            <select data-field="provider" data-idx="${idx}" title="${escapeHtml(t(loc, 'providerTitle'))}" ${editable ? '' : 'disabled'}>
-              <option value="codex" ${isCodex ? 'selected' : ''}>${escapeHtml(t(loc, 'providerCodex'))}</option>
-              <option value="native" ${!isCodex ? 'selected' : ''}>${escapeHtml(t(loc, 'providerNative'))}</option>
-            </select>
             ${
               editable
                 ? `<button type="button" class="icon-btn" style="width:24px;height:24px;font-size:12px;" data-action="remove-worker" data-idx="${idx}" title="${escapeHtml(t(loc, 'removeWorkerTitle'))}" ${draftWorkers.length <= 1 ? 'disabled' : ''}>×</button>`
                 : ''
             }
           </div>
-          <div class="roster-controls ${isCodex ? '' : 'native-mode'}">
+          <div class="roster-controls">
             <select data-field="model" data-idx="${idx}" title="${escapeHtml(t(loc, 'modelTitle'))}" ${editable ? '' : 'disabled'}>
               ${renderModelOptions(dashboard, w, loc)}
             </select>
-            ${
-              isCodex
-                ? `<select data-field="reasoningEffort" data-idx="${idx}" title="${escapeHtml(t(loc, 'effortTitle'))}" ${editable ? '' : 'disabled'}>
-                    ${renderEffortOptions(dashboard, w.model, w.reasoningEffort)}
-                  </select>`
-                : ''
-            }
+            <select data-field="reasoningEffort" data-idx="${idx}" title="${escapeHtml(t(loc, 'effortTitle'))}" ${editable ? '' : 'disabled'}>
+              ${renderEffortOptions(dashboard, w.model, w.reasoningEffort)}
+            </select>
             <select data-field="workspace" data-idx="${idx}" title="${escapeHtml(t(loc, 'workspaceTitle'))}" ${editable ? '' : 'disabled'}>
               <option value="share" ${w.workspace === 'share' ? 'selected' : ''}>share</option>
               <option value="inherit" ${w.workspace === 'inherit' ? 'selected' : ''}>inherit</option>
@@ -163,28 +131,7 @@ export function bindRosterInputs(
       if (!w) return;
       w[field] = e.target.value;
 
-      if (field === 'provider') {
-        if (w.provider === 'codex') {
-          const defSlug = dashboard?.settings?.defaultCodexModel || 'gpt-6.2-sol';
-          const entry = findModelEntry(dashboard, defSlug);
-          const defEff = dashboard?.settings?.defaultCodexEffort;
-          w.model = defSlug;
-          w.modelDisplayName = entry?.displayName || defSlug;
-          w.reasoningEffort =
-            defEff && defEff !== 'auto' && entry?.supportedEfforts?.includes(defEff)
-              ? defEff
-              : entry?.supportedEfforts?.includes('high')
-                ? 'high'
-                : entry?.defaultReasoningLevel || 'high';
-          w.serviceTier = 'default';
-        } else {
-          w.model = '(coordinator default)';
-          w.modelDisplayName = '(coordinator default)';
-          w.reasoningEffort = '';
-        }
-        onRerender();
-        onImmediateSave();
-      } else if (field === 'model' && w.provider !== 'native') {
+      if (field === 'model') {
         const entry = findModelEntry(dashboard, w.model);
         if (entry && !entry.supportedEfforts.includes(w.reasoningEffort)) {
           w.reasoningEffort =

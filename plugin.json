@@ -1,8 +1,8 @@
 {
   "name": "codex-swarm",
   "displayName": "Codex Swarm",
-  "version": "1.6.0",
-  "description": "Layer single-group newest-first local Codex GPT models, dual orthogonal switches (Confirm/Auto approval & Global/Agent model selection), live-saving inline roster cards, strict per-conversation isolation, and bilingual zh-CN/EN UI on top of Antigravity's native Swarm.",
+  "version": "2.2.0",
+  "description": "Direct-connect Codex multi-agent plugin for Antigravity powered by @openai/codex-sdk, featuring a global sidebar + side-pane 4-view visual dashboard (Overview/Feed/Workers/Graph), inline follow-ups, Git worktree isolation, and foolproof scheduled + one-click resource reclamation.",
   "author": {
     "name": "1804909625",
     "url": "https://github.com/1804909625"

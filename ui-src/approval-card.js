@@ -12,7 +12,7 @@ import {
   renderRosterEditorRows,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm Approval', version: '1.6.0' }, {});
+const app = new App({ name: 'Codex Swarm Approval', version: '2.2.0' }, {});
 
 const state = {
   planId: null,
@@ -296,7 +296,6 @@ function render() {
       state.draftWorkers.push({
         name: `worker-${state.draftWorkers.length + 1}`,
         role: 'coder',
-        provider: 'codex',
         model: defSlug,
         modelDisplayName: entry?.displayName || defSlug,
         reasoningEffort: concreteEff,

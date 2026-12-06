@@ -17,13 +17,25 @@
         "codex_plan_approve": {
           "eager": true
         },
-        "codex_prepare_swarm_briefs": {
+        "codex_swarm_run": {
           "eager": true
         },
-        "open_codex_swarm_panel": {
+        "codex_swarm_wait": {
+          "eager": true
+        },
+        "codex_worker_send": {
+          "eager": true
+        },
+        "codex_worker_stop": {
           "eager": true
         },
         "codex_worker_status": {
+          "eager": true
+        },
+        "codex_reclaim_resources": {
+          "eager": true
+        },
+        "open_codex_swarm_panel": {
           "eager": true
         }
       }
