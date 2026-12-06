@@ -717,10 +717,69 @@ function inspectBalancedOuterQuotes(str, shell) {
       i += 3;
       continue;
     }
+    if (shell === 'posix' && str.slice(i, i + 5) === "'\"'\"'" && i + 4 < str.length - 1) {
+      i += 4;
+      continue;
+    }
     if (isBackslashEscaped(str, i)) continue;
     return null;
   }
   return { quote: q, usedDoubledDoubleQuote: false };
+}
+
+function unwrapPosixQuotedPayload(str) {
+  if (!str || str.length < 2) return null;
+  if (str[0] !== "'" && str[0] !== '"' && !str.startsWith("\\'")) return null;
+  let i = 0;
+  let out = '';
+  let quotedSegments = 0;
+  while (i < str.length) {
+    const ch = str[i];
+    if (ch === "'") {
+      const end = str.indexOf("'", i + 1);
+      if (end === -1) return null;
+      out += str.slice(i + 1, end);
+      i = end + 1;
+      quotedSegments++;
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      let closed = false;
+      while (j < str.length) {
+        if (
+          str[j] === '\\' &&
+          j + 1 < str.length &&
+          (str[j + 1] === '"' ||
+            str[j + 1] === '\\' ||
+            str[j + 1] === '$' ||
+            str[j + 1] === '`')
+        ) {
+          out += str[j + 1];
+          j += 2;
+          continue;
+        }
+        if (str[j] === '"') {
+          i = j + 1;
+          quotedSegments++;
+          closed = true;
+          break;
+        }
+        out += str[j];
+        j++;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < str.length) {
+      out += str[i + 1];
+      i += 2;
+      continue;
+    }
+    // Unquoted whitespace or shell operator means multiple shell words, not a single quoted payload
+    return null;
+  }
+  return quotedSegments > 0 ? out : null;
 }
 
 function hasUnescapedQuoteAfterStart(str, q, shell) {
@@ -737,6 +796,10 @@ function hasUnescapedQuoteAfterStart(str, q, shell) {
     }
     if (shell === 'posix' && str.slice(i, i + 4) === "'\\''") {
       i += 3;
+      continue;
+    }
+    if (shell === 'posix' && str.slice(i, i + 5) === "'\"'\"'") {
+      i += 4;
       continue;
     }
     if (isBackslashEscaped(str, i)) continue;
@@ -769,7 +832,8 @@ function unescapePayloadQuotes(inner, q, shell, usedDoubledDoubleQuote = false) 
     if (shell === 'powershell') {
       out = out.replace(/''/g, "'");
     } else if (shell === 'posix') {
-      out = out.replace(/'\\''/g, "'");
+      out = out.replace(/'\\''/g, "'").replace(/'"'"'/g, "'");
+      return out;
     }
     return out.replace(/\\'/g, "'");
   }
@@ -902,32 +966,39 @@ export function stripShellWrapper(raw) {
     let payload = matched.payload;
     const { shell } = matched;
 
-    const outer = inspectBalancedOuterQuotes(payload, shell);
-    if (outer) {
-      const inner = unescapePayloadQuotes(
-        payload.slice(1, -1),
-        outer.quote,
-        shell,
-        outer.usedDoubledDoubleQuote,
-      ).trim();
+    const posixUnwrapped =
+      shell === 'posix' ? unwrapPosixQuotedPayload(payload) : null;
+    if (posixUnwrapped !== null) {
+      const inner = posixUnwrapped.trim();
       if (inner) payload = inner;
-    } else if (
-      shell === 'cmd' &&
-      payload.length >= 4 &&
-      payload.startsWith('""') &&
-      payload.endsWith('"')
-    ) {
-      const inner = payload.slice(1, -1).trim();
-      if (inner && countUnescapedDoubleQuotes(inner) % 2 === 0) {
-        payload = inner;
+    } else {
+      const outer = inspectBalancedOuterQuotes(payload, shell);
+      if (outer) {
+        const inner = unescapePayloadQuotes(
+          payload.slice(1, -1),
+          outer.quote,
+          shell,
+          outer.usedDoubledDoubleQuote,
+        ).trim();
+        if (inner) payload = inner;
+      } else if (
+        shell === 'cmd' &&
+        payload.length >= 4 &&
+        payload.startsWith('""') &&
+        payload.endsWith('"')
+      ) {
+        const inner = payload.slice(1, -1).trim();
+        if (inner && countUnescapedDoubleQuotes(inner) % 2 === 0) {
+          payload = inner;
+        }
+      } else if (
+        (payload.startsWith('"') || payload.startsWith("'")) &&
+        !hasUnescapedQuoteAfterStart(payload, payload[0], shell)
+      ) {
+        const q = payload[0];
+        const inner = unescapePayloadQuotes(payload.slice(1), q, shell).trim();
+        if (inner) payload = inner;
       }
-    } else if (
-      (payload.startsWith('"') || payload.startsWith("'")) &&
-      !hasUnescapedQuoteAfterStart(payload, payload[0], shell)
-    ) {
-      const q = payload[0];
-      const inner = unescapePayloadQuotes(payload.slice(1), q, shell).trim();
-      if (inner) payload = inner;
     }
 
     if (!payload || payload === cmd) break;
@@ -1035,10 +1106,16 @@ export function summarizeSdkEvent(ev) {
         Math.max(24, 260 - textPrefix.length - exitSuffix.length),
       );
       const activityCmd = compactText(unwrapped, activityBudget);
-      const eventCmd = compactText(unwrapped, eventBudget);
+      const fullCommand = unwrapped.replace(/\s+/g, ' ').trim();
+      const tailLen = Math.min(60, Math.floor((eventBudget - 1) / 2));
+      const eventCmd =
+        fullCommand.length <= eventBudget
+          ? fullCommand
+          : `${fullCommand.slice(0, eventBudget - tailLen - 1)}…${fullCommand.slice(-tailLen)}`;
       return {
         type,
         itemType,
+        itemId: item.id,
         activity: `${activityPrefix}${activityCmd}${exitSuffix}`,
         text: isUpdated ? null : `${textPrefix}${eventCmd}${exitSuffix}`,
         milestone: isCompleted || type === 'item.started',
@@ -1262,40 +1339,23 @@ export class CodexSwarmRunner {
 
     for (const w of launchedPlan.workers || []) {
       const key = this.runKey(launchedPlan.id, w.name);
-      const existingState = this.store.getWorkerState(launchedPlan.id, w.name);
-      const alreadyStarted =
-        this.activeRuns.has(key) ||
-        this.launchingWorkers.has(key) ||
-        (wasAlreadyLaunched && Boolean(existingState)) ||
-        Boolean(
-          existingState &&
-            ((Array.isArray(existingState.turns) && existingState.turns.length > 0) ||
-              existingState.threadId ||
-              ['running', 'stopping', 'completed', 'failed', 'cancelled', 'interrupted'].includes(
-                existingState.status,
-              )),
-        );
-      if (alreadyStarted) {
-        if (existingState) {
-          workerSummaries.push(formatWorkerSummary(existingState));
+      if (this.activeRuns.has(key) || this.launchingWorkers.has(key)) {
+        const cur = this.store.getWorkerState(launchedPlan.id, w.name);
+        if (cur) {
+          workerSummaries.push(formatWorkerSummary(cur));
         }
         continue;
       }
 
       this.launchingWorkers.add(key);
       try {
-        let workspaceInfo;
-        try {
-          workspaceInfo = prepareWorkerWorkspace({
-            plan: launchedPlan,
-            worker: w,
-            worktreesDir: this.store.worktreesDir,
-          });
-        } catch (err) {
-          const failNow = new Date().toISOString();
-          const errMsg = err?.message || String(err);
-          this.store.upsertWorkerState(launchedPlan.id, w.name, {
-            status: 'failed',
+        const claim = this.store.claimWorkerLease(launchedPlan.id, w.name, {
+          ownerInstanceId: this.ownerInstanceId,
+          ownerPid: process.pid,
+          leaseMs: this.leaseMs,
+          mode: 'start',
+          allowRetryFailed: false,
+          buildInitialState: () => ({
             model: w.model,
             modelDisplayName: w.modelDisplayName || w.model,
             reasoningEffort: w.reasoningEffort,
@@ -1306,6 +1366,81 @@ export class CodexSwarmRunner {
             worktreePath: null,
             branch: null,
             repoRoot: null,
+            currentActivity: 'Preparing workspace...',
+            lastMessage: '',
+            recentEvents: [],
+          }),
+        });
+        if (!claim.claimed) {
+          if (claim.state) {
+            workerSummaries.push(formatWorkerSummary(claim.state));
+          }
+          continue;
+        }
+
+        let workspaceInfo = null;
+        let initialState = claim.state;
+        try {
+          workspaceInfo = prepareWorkerWorkspace({
+            plan: launchedPlan,
+            worker: w,
+            worktreesDir: this.store.worktreesDir,
+          });
+
+          const prompt = buildInitialWorkerPrompt(launchedPlan, w, workspaceInfo);
+          const nowIso = new Date().toISOString();
+          const initialEvents = [
+            {
+              ts: nowIso,
+              type: 'workspace',
+              text: workspaceInfo.note,
+            },
+          ];
+
+          initialState = this.store.upsertWorkerState(launchedPlan.id, w.name, {
+            status: 'running',
+            model: w.model,
+            modelDisplayName: w.modelDisplayName || w.model,
+            reasoningEffort: w.reasoningEffort,
+            serviceTier: w.serviceTier || 'default',
+            sandbox: w.sandbox || 'workspace-write',
+            workspace: w.workspace || 'share',
+            workingDirectory: workspaceInfo.workingDirectory,
+            worktreePath: workspaceInfo.worktreePath,
+            branch: workspaceInfo.branch,
+            repoRoot: workspaceInfo.repoRoot,
+            ownerInstanceId: this.ownerInstanceId,
+            ownerPid: process.pid,
+            heartbeatAt: nowIso,
+            currentActivity: 'Starting Codex thread...',
+            lastMessage: '',
+            finishedAt: null,
+            error: null,
+            recentEvents: initialEvents,
+          });
+
+          this.#launchTurn({
+            plan: launchedPlan,
+            worker: w,
+            prompt,
+            resumeThreadId: null,
+            workingDirectory: workspaceInfo.workingDirectory,
+          });
+        } catch (err) {
+          const failNow = new Date().toISOString();
+          const errMsg = err?.message || String(err);
+          const failedState = this.store.upsertWorkerState(launchedPlan.id, w.name, {
+            status: 'failed',
+            model: w.model,
+            modelDisplayName: w.modelDisplayName || w.model,
+            reasoningEffort: w.reasoningEffort,
+            serviceTier: w.serviceTier || 'default',
+            sandbox: w.sandbox || 'workspace-write',
+            workspace: w.workspace || 'share',
+            workingDirectory: workspaceInfo?.workingDirectory || '',
+            worktreePath: workspaceInfo?.worktreePath || null,
+            branch: workspaceInfo?.branch || null,
+            repoRoot: workspaceInfo?.repoRoot || null,
             ownerInstanceId: null,
             ownerPid: null,
             heartbeatAt: null,
@@ -1320,47 +1455,9 @@ export class CodexSwarmRunner {
               },
             ],
           });
-          throw err;
+          workerSummaries.push(formatWorkerSummary(failedState));
+          continue;
         }
-
-        const prompt = buildInitialWorkerPrompt(launchedPlan, w, workspaceInfo);
-        const nowIso = new Date().toISOString();
-        const initialEvents = [
-          {
-            ts: nowIso,
-            type: 'workspace',
-            text: workspaceInfo.note,
-          },
-        ];
-
-        const initialState = this.store.upsertWorkerState(launchedPlan.id, w.name, {
-          status: 'running',
-          model: w.model,
-          modelDisplayName: w.modelDisplayName || w.model,
-          reasoningEffort: w.reasoningEffort,
-          serviceTier: w.serviceTier || 'default',
-          sandbox: w.sandbox || 'workspace-write',
-          workspace: w.workspace || 'share',
-          workingDirectory: workspaceInfo.workingDirectory,
-          worktreePath: workspaceInfo.worktreePath,
-          branch: workspaceInfo.branch,
-          repoRoot: workspaceInfo.repoRoot,
-          ownerInstanceId: this.ownerInstanceId,
-          ownerPid: process.pid,
-          heartbeatAt: nowIso,
-          currentActivity: 'Starting Codex thread...',
-          finishedAt: null,
-          error: null,
-          recentEvents: initialEvents,
-        });
-
-        this.#launchTurn({
-          plan: launchedPlan,
-          worker: w,
-          prompt,
-          resumeThreadId: null,
-          workingDirectory: workspaceInfo.workingDirectory,
-        });
 
         const currentState =
           this.store.getWorkerState(launchedPlan.id, w.name) || initialState;
@@ -1393,26 +1490,8 @@ export class CodexSwarmRunner {
       err.code = 'WORKER_NOT_FOUND';
       throw err;
     }
-    const existing = this.store.getWorkerState(planId, workerName);
-    if (!existing || !existing.threadId) {
-      const err = new Error(
-        `Worker "${workerName}" has no persisted threadId yet; run codex_swarm_run first.`,
-      );
-      err.code = 'NO_THREAD_ID';
-      throw err;
-    }
-    if (existing.sessionReclaimedAt) {
-      const err = new Error(
-        `SESSION_RECLAIMED: Worker "${workerName}" session (${existing.threadId}) was already reclaimed at ${existing.sessionReclaimedAt} and cannot be resumed.`,
-      );
-      err.code = 'SESSION_RECLAIMED';
-      throw err;
-    }
     const key = this.runKey(planId, workerName);
-    const remoteActive =
-      (existing.status === 'running' || existing.status === 'stopping') &&
-      isWorkerLeaseAlive(existing, { leaseMs: this.leaseMs });
-    if (this.isWorkerActive(planId, workerName) || this.launchingWorkers.has(key) || remoteActive) {
+    if (this.isWorkerActive(planId, workerName) || this.launchingWorkers.has(key)) {
       const err = new Error(
         `Worker "${workerName}" is currently running. Wait via codex_swarm_wait or stop it first.`,
       );
@@ -1420,73 +1499,125 @@ export class CodexSwarmRunner {
       throw err;
     }
 
-    const effectiveWorkspace = existing.workspace || worker.workspace || 'share';
-    const requiresIsolatedWorktree = Boolean(
-      existing.worktreePath ||
-        existing.worktreeReclaimedAt ||
-        effectiveWorkspace === 'share' ||
-        effectiveWorkspace === 'branch',
-    );
-    let workingDirectory;
-    if (requiresIsolatedWorktree) {
-      const wtExists = Boolean(existing.worktreePath && fs.existsSync(existing.worktreePath));
-      const cwdExists = Boolean(
-        existing.workingDirectory && fs.existsSync(existing.workingDirectory),
-      );
-      if (existing.worktreeReclaimedAt || !wtExists || !cwdExists) {
+    this.launchingWorkers.add(key);
+    try {
+      let resolvedWorkingDirectory = '';
+      let concreteEffort = worker.reasoningEffort;
+
+      const claim = this.store.claimWorkerLease(planId, workerName, {
+        ownerInstanceId: this.ownerInstanceId,
+        ownerPid: process.pid,
+        leaseMs: this.leaseMs,
+        mode: 'resume',
+        buildInitialState: (existing, leasePatch) => {
+          const effectiveWorkspace = existing.workspace || worker.workspace || 'share';
+          const requiresIsolatedWorktree = Boolean(
+            existing.worktreePath ||
+              existing.worktreeReclaimedAt ||
+              effectiveWorkspace === 'share' ||
+              effectiveWorkspace === 'branch',
+          );
+          if (requiresIsolatedWorktree) {
+            const wtExists = Boolean(
+              existing.worktreePath && fs.existsSync(existing.worktreePath),
+            );
+            const cwdExists = Boolean(
+              existing.workingDirectory && fs.existsSync(existing.workingDirectory),
+            );
+            if (existing.worktreeReclaimedAt || !wtExists || !cwdExists) {
+              const err = new Error(
+                `WORKTREE_MISSING: Isolated worktree for worker "${workerName}" no longer exists (${existing.worktreePath || existing.workingDirectory || 'reclaimed'}). Refusing to fall back to main repository.`,
+              );
+              err.code = 'WORKTREE_MISSING';
+              throw err;
+            }
+            resolvedWorkingDirectory = existing.workingDirectory;
+          } else {
+            resolvedWorkingDirectory =
+              existing.workingDirectory && fs.existsSync(existing.workingDirectory)
+                ? existing.workingDirectory
+                : plan.cwd && fs.existsSync(plan.cwd)
+                  ? path.resolve(plan.cwd)
+                  : process.cwd();
+          }
+
+          concreteEffort = this.ensureConcreteEffort({
+            ...worker,
+            reasoningEffort: existing.reasoningEffort || worker.reasoningEffort,
+          });
+
+          const nowIso = leasePatch.heartbeatAt || new Date().toISOString();
+          const recentEvents = Array.isArray(existing.recentEvents)
+            ? existing.recentEvents.slice(-(MAX_RECENT_EVENTS - 1))
+            : [];
+          recentEvents.push({
+            ts: nowIso,
+            type: 'followup',
+            text: `Follow-up sent: ${compactText(message, 100)}`,
+          });
+
+          return {
+            currentActivity: 'Resuming thread...',
+            lastMessage: '',
+            recentEvents,
+          };
+        },
+      });
+
+      if (!claim.claimed) {
+        if (claim.reason === 'no_thread_id') {
+          const err = new Error(
+            `Worker "${workerName}" has no persisted threadId yet; run codex_swarm_run first.`,
+          );
+          err.code = 'NO_THREAD_ID';
+          throw err;
+        }
+        if (claim.reason === 'session_reclaimed') {
+          const reclaimedAt =
+            claim.state?.sessionReclaimedAt || claim.state?.reclaimedAt || 'earlier';
+          const err = new Error(
+            `SESSION_RECLAIMED: Worker "${workerName}" session (${claim.state?.threadId || 'unknown'}) was already reclaimed at ${reclaimedAt} and cannot be resumed.`,
+          );
+          err.code = 'SESSION_RECLAIMED';
+          throw err;
+        }
         const err = new Error(
-          `WORKTREE_MISSING: Isolated worktree for worker "${workerName}" no longer exists (${existing.worktreePath || existing.workingDirectory || 'reclaimed'}). Refusing to fall back to main repository.`,
+          `Worker "${workerName}" is currently running. Wait via codex_swarm_wait or stop it first.`,
         );
-        err.code = 'WORKTREE_MISSING';
+        err.code = 'WORKER_BUSY';
         throw err;
       }
-      workingDirectory = existing.workingDirectory;
-    } else {
-      workingDirectory =
-        existing.workingDirectory && fs.existsSync(existing.workingDirectory)
-          ? existing.workingDirectory
-          : plan.cwd && fs.existsSync(plan.cwd)
-            ? path.resolve(plan.cwd)
-            : process.cwd();
+
+      const resumeThreadId = claim.state?.threadId || claim.previousState?.threadId;
+      try {
+        this.#launchTurn({
+          plan,
+          worker: { ...worker, reasoningEffort: concreteEffort },
+          prompt: String(message || ''),
+          resumeThreadId,
+          workingDirectory: resolvedWorkingDirectory,
+        });
+      } catch (err) {
+        const failNow = new Date().toISOString();
+        const errMsg = err?.message || String(err);
+        this.store.upsertWorkerState(planId, workerName, {
+          status: 'failed',
+          ownerInstanceId: null,
+          ownerPid: null,
+          heartbeatAt: null,
+          currentActivity: `Failed: ${compactText(errMsg, 90)}`,
+          finishedAt: failNow,
+          error: errMsg,
+        });
+        throw err;
+      }
+
+      return formatWorkerSummary(
+        this.store.getWorkerState(planId, workerName) || claim.state,
+      );
+    } finally {
+      this.launchingWorkers.delete(key);
     }
-
-    const concreteEffort = this.ensureConcreteEffort({
-      ...worker,
-      reasoningEffort: existing.reasoningEffort || worker.reasoningEffort,
-    });
-
-    const nowIso = new Date().toISOString();
-    const recentEvents = Array.isArray(existing.recentEvents)
-      ? existing.recentEvents.slice(-(MAX_RECENT_EVENTS - 1))
-      : [];
-    recentEvents.push({
-      ts: nowIso,
-      type: 'followup',
-      text: `Follow-up sent: ${compactText(message, 100)}`,
-    });
-
-    const updatedState = this.store.upsertWorkerState(planId, workerName, {
-      status: 'running',
-      ownerInstanceId: this.ownerInstanceId,
-      ownerPid: process.pid,
-      heartbeatAt: nowIso,
-      currentActivity: 'Resuming thread...',
-      finishedAt: null,
-      error: null,
-      recentEvents,
-    });
-
-    this.#launchTurn({
-      plan,
-      worker: { ...worker, reasoningEffort: concreteEffort },
-      prompt: String(message || ''),
-      resumeThreadId: existing.threadId,
-      workingDirectory,
-    });
-
-    return formatWorkerSummary(
-      this.store.getWorkerState(planId, workerName) || updatedState,
-    );
   }
 
   #launchTurn({ plan, worker, prompt, resumeThreadId, workingDirectory }) {
@@ -1526,7 +1657,7 @@ export class CodexSwarmRunner {
 
         const existing = this.store.getWorkerState(plan.id, worker.name) || {};
         let threadId = resumeThreadId || existing.threadId || null;
-        let lastMessage = existing.lastMessage || '';
+        let turnResponse = '';
         let turnUsage = null;
         let totalUsage = existing.totalUsage || emptyUsage();
         let turnError = null;
@@ -1537,19 +1668,31 @@ export class CodexSwarmRunner {
         const recentEvents = Array.isArray(existing.recentEvents)
           ? [...existing.recentEvents]
           : [];
-        const turnErrorKeys = new Set();
+        const turnErrorEntries = new Map();
         let lastFlushAt = 0;
 
-        const pushEvent = (type, text) => {
+        const pushEvent = (type, text, itemId) => {
           if (!text) return;
+          let errorNorm = null;
           if (isErrorEventEntry(type, text)) {
-            const norm = normalizeErrorText(text);
-            if (norm) {
-              if (turnErrorKeys.has(norm)) return;
-              turnErrorKeys.add(norm);
+            errorNorm = normalizeErrorText(text);
+            if (errorNorm) {
+              const existingRef = turnErrorEntries.get(errorNorm);
+              if (existingRef && recentEvents.includes(existingRef)) {
+                return;
+              }
             }
           }
-          recentEvents.push({ ts: new Date().toISOString(), type, text });
+          const entry = {
+            ts: new Date().toISOString(),
+            type,
+            text,
+            ...(itemId ? { itemId } : {}),
+          };
+          recentEvents.push(entry);
+          if (errorNorm) {
+            turnErrorEntries.set(errorNorm, entry);
+          }
           if (recentEvents.length > MAX_RECENT_EVENTS) {
             recentEvents.splice(0, recentEvents.length - MAX_RECENT_EVENTS);
           }
@@ -1567,7 +1710,7 @@ export class CodexSwarmRunner {
             heartbeatAt: new Date(now).toISOString(),
             threadId,
             currentActivity,
-            lastMessage,
+            lastMessage: turnResponse,
             changedFiles: [...changedFilesSet],
             usage: turnUsage,
             totalUsage,
@@ -1623,7 +1766,7 @@ export class CodexSwarmRunner {
               if (summary.threadId) threadId = summary.threadId;
               if (summary.activity) currentActivity = summary.activity;
               if (summary.agentMessage !== undefined && summary.agentMessage) {
-                lastMessage = summary.agentMessage;
+                turnResponse = summary.agentMessage;
               }
               if (Array.isArray(summary.files)) {
                 for (const f of summary.files) changedFilesSet.add(f);
@@ -1636,7 +1779,7 @@ export class CodexSwarmRunner {
                 turnError = summary.error;
               }
               if (summary.text) {
-                pushEvent(summary.type, summary.text);
+                pushEvent(summary.type, summary.text, summary.itemId);
               }
               flushProgress(Boolean(summary.milestone));
             }
@@ -1696,6 +1839,13 @@ export class CodexSwarmRunner {
 
         if (aborted) {
           pushEvent('cancelled', 'Worker stopped by user');
+        } else if (turnError) {
+          const hasTurnErrorInWindow = [...turnErrorEntries.values()].some((ref) =>
+            recentEvents.includes(ref),
+          );
+          if (!hasTurnErrorInWindow) {
+            pushEvent('turn.failed', `Turn failed: ${turnError}`);
+          }
         }
 
         const completedAt = new Date().toISOString();
@@ -1706,13 +1856,13 @@ export class CodexSwarmRunner {
           ts: new Date(startedAt).toISOString(),
           resumed: Boolean(resumeThreadId),
           prompt: truncateTurnText(prompt, MAX_TURN_TEXT_CHARS),
-          response: truncateTurnText(lastMessage, MAX_TURN_TEXT_CHARS),
+          response: truncateTurnText(turnResponse, MAX_TURN_TEXT_CHARS),
           promptPreview: compactText(prompt, 120),
           durationMs,
           ok: finalStatus === 'completed',
           status: finalStatus,
           usage: turnUsage,
-          lastMessagePreview: compactText(lastMessage, 200),
+          lastMessagePreview: compactText(turnResponse, 200),
           error: aborted ? null : turnError,
           completedAt,
         });
@@ -1724,7 +1874,7 @@ export class CodexSwarmRunner {
           heartbeatAt: null,
           threadId,
           currentActivity: finalActivity,
-          lastMessage,
+          lastMessage: turnResponse,
           changedFiles: [...changedFilesSet],
           usage: turnUsage,
           totalUsage,
@@ -1776,10 +1926,25 @@ export class CodexSwarmRunner {
       Math.max(1, Number(timeoutSec) || DEFAULT_WAIT_TIMEOUT_SEC),
     );
 
+    const getRemoteLiveStates = (states, localActiveSet) =>
+      states.filter(
+        (st) =>
+          st &&
+          !localActiveSet.has(st.workerName) &&
+          (st.status === 'running' || st.status === 'stopping') &&
+          isWorkerLeaseAlive(st, { leaseMs: this.leaseMs }),
+      );
+
     const buildSnapshot = ({ timedOut, triggeredBy, triggeredStatus }) => {
       const currentPlan = this.store.getPlan(planId) || plan;
-      const activeWorkers = this.getActiveWorkerNames(planId);
+      const localActive = this.getActiveWorkerNames(planId);
+      const localActiveSet = new Set(localActive);
       const states = this.store.listWorkerStates(planId);
+      const remoteLive = getRemoteLiveStates(states, localActiveSet);
+      const activeWorkers = [
+        ...localActive,
+        ...remoteLive.map((st) => st.workerName),
+      ];
       const ordered = (currentPlan.workers || []).map((w) => {
         const st = states.find((x) => x.workerName === w.name);
         return st
@@ -1824,7 +1989,14 @@ export class CodexSwarmRunner {
       };
     };
 
-    if (!this.hasActiveWorkers(planId)) {
+    const initialLocal = this.getActiveWorkerNames(planId);
+    const initialRemote = getRemoteLiveStates(
+      this.store.listWorkerStates(planId),
+      new Set(initialLocal),
+    );
+    const trackedRemote = new Set(initialRemote.map((st) => st.workerName));
+
+    if (initialLocal.length === 0 && trackedRemote.size === 0) {
       return buildSnapshot({
         timedOut: false,
         triggeredBy: null,
@@ -1835,34 +2007,78 @@ export class CodexSwarmRunner {
     return new Promise((resolve) => {
       let finished = false;
       let timer = null;
+      let pollTimer = null;
+
+      const finish = (payload) => {
+        if (finished) return;
+        finished = true;
+        if (timer) clearTimeout(timer);
+        if (pollTimer) clearInterval(pollTimer);
+        this.events.off('worker:settled', onSettled);
+        resolve(buildSnapshot(payload));
+      };
 
       const onSettled = (ev) => {
         if (finished || ev.planId !== planId) return;
-        finished = true;
-        if (timer) clearTimeout(timer);
-        this.events.off('worker:settled', onSettled);
-        resolve(
-          buildSnapshot({
-            timedOut: false,
-            triggeredBy: ev.workerName,
-            triggeredStatus: ev.status,
-          }),
-        );
+        finish({
+          timedOut: false,
+          triggeredBy: ev.workerName,
+          triggeredStatus: ev.status,
+        });
       };
 
       this.events.on('worker:settled', onSettled);
       timer = setTimeout(() => {
-        if (finished) return;
-        finished = true;
-        this.events.off('worker:settled', onSettled);
-        resolve(
-          buildSnapshot({
-            timedOut: true,
-            triggeredBy: null,
-            triggeredStatus: null,
-          }),
-        );
+        finish({
+          timedOut: true,
+          triggeredBy: null,
+          triggeredStatus: null,
+        });
       }, clampedSec * 1000);
+
+      if (trackedRemote.size > 0) {
+        const pollRemote = () => {
+          if (finished) return;
+          const states = this.store.listWorkerStates(planId);
+          const byName = new Map(states.map((st) => [st.workerName, st]));
+          for (const workerName of [...trackedRemote]) {
+            const st = byName.get(workerName);
+            if (!st) {
+              trackedRemote.delete(workerName);
+              finish({
+                timedOut: false,
+                triggeredBy: workerName,
+                triggeredStatus: 'cancelled',
+              });
+              return;
+            }
+            if (st.status !== 'running' && st.status !== 'stopping') {
+              trackedRemote.delete(workerName);
+              finish({
+                timedOut: false,
+                triggeredBy: workerName,
+                triggeredStatus: st.status,
+              });
+              return;
+            }
+            if (!isWorkerLeaseAlive(st, { leaseMs: this.leaseMs })) {
+              trackedRemote.delete(workerName);
+              if (this.getActiveWorkerNames(planId).length === 0 && trackedRemote.size === 0) {
+                finish({
+                  timedOut: false,
+                  triggeredBy: workerName,
+                  triggeredStatus: 'interrupted',
+                });
+                return;
+              }
+            }
+          }
+        };
+        pollTimer = setInterval(pollRemote, 250);
+        if (typeof pollTimer.unref === 'function') {
+          pollTimer.unref();
+        }
+      }
     });
   }
 

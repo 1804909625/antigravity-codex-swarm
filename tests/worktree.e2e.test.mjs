@@ -75,7 +75,7 @@ test('Git isolation ignores inherited repo, index, system and global config over
     cwd: repo, env, encoding: 'utf8', windowsHide: true, timeout: 10000,
   });
   const [gitDir, index, config] = JSON.parse(result);
-  assert.equal(fs.realpathSync(gitDir), fs.realpathSync(path.join(repo, '.git')));
+  assert.equal(fs.realpathSync.native(gitDir), fs.realpathSync.native(path.join(repo, '.git')));
   assert.equal(path.resolve(repo, index), path.join(repo, '.git', 'index'));
   assert.doesNotMatch(config, /fixture\.marker=/);
   assert.equal(fs.readFileSync(fakeIndex, 'utf8'), 'untouched index');

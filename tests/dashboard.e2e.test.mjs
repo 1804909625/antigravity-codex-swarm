@@ -24,6 +24,17 @@ async function mount(t, onTool, hostCapabilities, onRequest) {
   await host.frame.getByText('Goal A', { exact: true }).waitFor();
   return host;
 }
+async function mountGlobalDetail(t, onTool, planId = 'A', onRequest) {
+  const host = await openApp({ htmlPath, onTool, hostCapabilities: { serverTools: {} }, onRequest });
+  t.after(async () => {
+    await host.close();
+    assert.deepEqual(host.errors, [], 'unhandled errors in browser');
+  });
+  await host.frame.locator('#global-console').waitFor({ state: 'visible' });
+  await host.frame.locator(`button[data-open-detail="${planId}"]`).click();
+  await host.frame.getByText('Goal ' + planId, { exact: true }).waitFor();
+  return host;
+}
 const snapshot = structuredContent => ({ structuredContent });
 
 test('four tabs render the plan; All is read-only; follow-up retries the same worker and clears only on success', async t => {
@@ -92,13 +103,17 @@ test('confirming IME text with Enter does not submit a partial follow-up', async
 test('late dashboard response cannot undo a more recent global plan selection', { timeout: 15000 }, async t => {
   const slow = Promise.withResolvers();
   const requested = Promise.withResolvers();
-  const { frame } = await mount(t, async (name, args) => {
+  let sawB = false;
+  const { frame } = await mountGlobalDetail(t, async (name, args) => {
     assert.equal(name, 'app_get_dashboard_state');
-    if (args.planId === 'B') { requested.resolve(); await slow.promise; }
-    const sc = dashboard(args.planId);
-    if (args.planId === 'A') sc.activePlan.goal = 'New A';
+    if (!args.planId) {
+      return snapshot({ ...dashboard('A'), surface: 'global', activePlan: null, workerStates: [] });
+    }
+    if (args.planId === 'B') { sawB = true; requested.resolve(); await slow.promise; }
+    const sc = { ...dashboard(args.planId), surface: 'global' };
+    if (args.planId === 'A' && sawB) sc.activePlan.goal = 'New A';
     return snapshot(sc);
-  }, { serverTools: {} });
+  });
   try {
     const picker = frame.locator('#global-plan-select');
     await picker.selectOption('B');
@@ -164,13 +179,16 @@ test('settings keep the global effort separate from the allowed pool and per-mod
 });
 
 test('P1-4: explicit plan selection remains pinned across dashboard refreshes', async t => {
-  const { frame, calls } = await mount(t, async (name, args) => {
+  const { frame, calls } = await mountGlobalDetail(t, async (name, args) => {
     if (name === 'app_refresh_codex_status') {
       return snapshot({ codexStatus: { source: 'local_cache', account: { loggedIn: false } } });
     }
     assert.equal(name, 'app_get_dashboard_state');
-    return snapshot(dashboard(args.planId || 'A'));
-  }, { serverTools: {} });
+    if (!args.planId) {
+      return snapshot({ ...dashboard('A'), surface: 'global', activePlan: null, workerStates: [] });
+    }
+    return snapshot({ ...dashboard(args.planId), surface: 'global' });
+  });
   const picker = frame.locator('#global-plan-select');
   await picker.selectOption('B');
   await frame.getByText('Goal B', { exact: true }).waitFor();
@@ -310,7 +328,7 @@ test('F2 UI: long Notice event renders as wrapping amber is-warn card without tr
     const cs = getComputedStyle(el);
     return { whiteSpace: cs.whiteSpace, textOverflow: cs.textOverflow, overflow: cs.overflow, color: cs.color };
   });
-  assert.equal(stylesDark.whiteSpace, 'normal', 'Notice label must wrap lines (white-space: normal)');
+  assert.equal(stylesDark.whiteSpace, 'pre-wrap', 'Notice label must wrap lines and preserve newlines (white-space: pre-wrap)');
   assert.notEqual(stylesDark.textOverflow, 'ellipsis', 'Notice label must not truncate with ellipsis');
 
   // Verify light theme also preserves wrapping and updates contrast color
@@ -320,7 +338,7 @@ test('F2 UI: long Notice event renders as wrapping amber is-warn card without tr
     const cs = getComputedStyle(el);
     return { whiteSpace: cs.whiteSpace, textOverflow: cs.textOverflow, color: cs.color };
   });
-  assert.equal(stylesLight.whiteSpace, 'normal');
+  assert.equal(stylesLight.whiteSpace, 'pre-wrap');
   assert.notEqual(stylesLight.textOverflow, 'ellipsis');
   assert.notEqual(stylesLight.color, stylesDark.color, 'Notice text color should adapt between dark and light themes');
 });
@@ -423,13 +441,17 @@ test('Global View falls back to recentPlans[0] when selected plan is reclaimed, 
   // Part 1: Global View (isGlobalView = true) falls back to fallbackPlan when selected plan is missing
   let reclaimedB = false;
   let allMissing = false;
-  const { frame, calls } = await mount(t, async (name, args) => {
+  const { frame, calls } = await mountGlobalDetail(t, async (name, args) => {
     if (name === 'app_refresh_codex_status') {
       return snapshot({ codexStatus: { source: 'local_cache', account: { loggedIn: false } } });
     }
     assert.equal(name, 'app_get_dashboard_state');
+    if (!args.planId) {
+      return snapshot({ ...dashboard('A'), surface: 'global', activePlan: null, workerStates: [] });
+    }
     if (allMissing) {
       return snapshot({
+        surface: 'global',
         settings: { locale: 'en' },
         catalog: { groups: [], allModels: [] },
         requestedPlanMissing: true,
@@ -440,6 +462,7 @@ test('Global View falls back to recentPlans[0] when selected plan is reclaimed, 
     }
     if (reclaimedB && args.planId === 'B') {
       return snapshot({
+        surface: 'global',
         settings: { locale: 'en' },
         catalog: { groups: [], allModels: [] },
         requestedPlanMissing: true,
@@ -448,8 +471,8 @@ test('Global View falls back to recentPlans[0] when selected plan is reclaimed, 
         recentPlans: [{ id: 'A', swarmTitle: 'A', workerCount: 1, completedCount: 1 }],
       });
     }
-    return snapshot(dashboard(args.planId || 'A'));
-  }, { serverTools: {} });
+    return snapshot({ ...dashboard(args.planId), surface: 'global' });
+  });
 
   const picker = frame.locator('#global-plan-select');
   await picker.selectOption('B');

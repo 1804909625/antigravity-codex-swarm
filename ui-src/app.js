@@ -25,7 +25,16 @@ import {
 } from './i18n.js';
 import { applyThemeToDocument, escapeHtml } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '2.5.1' }, {});
+const app = new App({ name: 'Codex Swarm', version: '2.6.0' }, {});
+
+const CONVERSATION_OVERRIDABLE_KEYS = new Set([
+  'defaultApprovalMode',
+  'modelSelectionMode',
+  'defaultCodexModel',
+  'defaultCodexEffort',
+  'agentAllowedModels',
+  'agentModelEfforts',
+]);
 
 const TOGGLE_AUX_PANE_RESULT_SCHEMA = {
   safeParse: (data) => ({
@@ -49,13 +58,20 @@ const state = {
   expandedMembers: new Set(),
   openGroups: new Set(['__visible__']),
   stopAllArmed: false,
-  stopSingleArmed: null,
+  stopSingleArmed: null, // `${planId}:${workerName}`
   reclaimPending: null, // null | 'safe' | 'dirty'
+  surface: 'aux_pane', // 'global' | 'aux_pane'
+  hostDeclaredSurface: null, // null | 'global' | 'aux_pane'
   isGlobalView: false,
+  globalRoute: 'console', // 'console' | 'detail'
+  expandedGlobalPlanIds: new Set(),
+  settingsScope: 'global', // 'global' | 'conversation'
+  settingsScopeUserPicked: false,
   selectedPlanId: null,
   selectedGlobalPlanId: null,
   boundConversationId: null,
   boundPlanId: null,
+  switchingContext: false,
   sawToolInput: false,
   toolInputHadPlanId: false,
   dashboard: null,
@@ -67,10 +83,13 @@ const state = {
   autoSyncedLiveStatus: false,
   stoppingKeys: new Set(),
   pollTimer: null,
+  consecutivePollErrors: 0,
   toasts: [],
   mounted: false,
   lastPlanIdForAutoExpand: null,
 };
+
+let activeSaveToken = 0;
 
 const graphPhysics = {
   planId: null,
@@ -86,7 +105,111 @@ const TOAST_ICONS = { success: '✓', info: '●', warn: '!', error: '✕' };
 const dom = {};
 
 function getLocale() {
-  return normalizeLocale(state.dashboard?.settings?.locale);
+  return normalizeLocale(
+    state.dashboard?.globalSettings?.locale || state.dashboard?.settings?.locale,
+  );
+}
+
+function normalizeSurface(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'global' || s === 'aux_pane') return s;
+  return null;
+}
+
+function extractConversationIdPatchFromHostContext(ctx) {
+  if (!ctx || typeof ctx !== 'object') return { present: false, value: null };
+  const directKeys = [
+    'conversationId',
+    'conversation_id',
+    'com.google.antigravity/conversationId',
+    'antigravity/conversationId',
+  ];
+  let sawExplicitNull = false;
+  for (const k of directKeys) {
+    if (!Object.hasOwn(ctx, k)) continue;
+    const raw = ctx[k];
+    if (typeof raw === 'string' && raw.trim()) {
+      return { present: true, value: raw.trim() };
+    }
+    if (raw === null || raw === '') {
+      sawExplicitNull = true;
+    }
+  }
+  if (Object.hasOwn(ctx, 'com.google.antigravity/context')) {
+    const sub = ctx['com.google.antigravity/context'];
+    if (sub && typeof sub === 'object' && Object.hasOwn(sub, 'conversationId')) {
+      const raw = sub.conversationId;
+      if (typeof raw === 'string' && raw.trim()) {
+        return { present: true, value: raw.trim() };
+      }
+      if (raw === null || raw === '') sawExplicitNull = true;
+    } else if (sub === null) {
+      sawExplicitNull = true;
+    }
+  }
+  if (Object.hasOwn(ctx, 'com.google.antigravity/conversation')) {
+    const sub = ctx['com.google.antigravity/conversation'];
+    if (sub && typeof sub === 'object' && Object.hasOwn(sub, 'id')) {
+      const raw = sub.id;
+      if (typeof raw === 'string' && raw.trim()) {
+        return { present: true, value: raw.trim() };
+      }
+      if (raw === null || raw === '') sawExplicitNull = true;
+    } else if (sub === null) {
+      sawExplicitNull = true;
+    }
+  }
+  if (sawExplicitNull) return { present: true, value: null };
+  return { present: false, value: null };
+}
+
+function extractConversationIdFromHostContext(ctx) {
+  return extractConversationIdPatchFromHostContext(ctx).value;
+}
+
+function applySurfaceState(nextSurface) {
+  const s = nextSurface === 'global' ? 'global' : 'aux_pane';
+  state.surface = s;
+  state.isGlobalView = s === 'global';
+  document.body.classList.toggle('is-global-view', s === 'global');
+  document.body.classList.toggle('is-aux-pane', s === 'aux_pane');
+}
+
+function shortConversationId(cid) {
+  const s = String(cid || '').trim();
+  if (!s) return '';
+  return s.length <= 12 ? s : `${s.slice(0, 8)}…`;
+}
+
+function getGlobalSettings() {
+  return state.dashboard?.globalSettings || state.dashboard?.settings || {};
+}
+
+function getEffectiveSettings() {
+  return state.dashboard?.effectiveSettings || state.dashboard?.settings || {};
+}
+
+function isConversationSettingsScope() {
+  return (
+    state.surface === 'aux_pane' &&
+    Boolean(state.boundConversationId) &&
+    state.settingsScope === 'conversation'
+  );
+}
+
+function getDisplayedSettings() {
+  const sc = state.dashboard;
+  if (!sc) return {};
+  if (state.surface === 'aux_pane' && state.boundConversationId) {
+    return state.settingsScope === 'conversation'
+      ? sc.effectiveSettings || sc.settings || {}
+      : sc.globalSettings || sc.settings || {};
+  }
+  return sc.globalSettings || sc.settings || {};
+}
+
+function isUncPath(p) {
+  return /^\\\\[^\\]+[\\/][^\\]+/.test(p) || /^\/\/[^/]+\/[^/]+/.test(p);
 }
 
 function resolveFileFullPath(rawPath, baseDir = '') {
@@ -95,7 +218,7 @@ function resolveFileFullPath(rawPath, baseDir = '') {
   if (/^file:\/\//i.test(trimmed)) return trimmed;
   const isWinAbs = /^[a-zA-Z]:[\\/]/.test(trimmed);
   const isPosixAbs = trimmed.startsWith('/');
-  if (isWinAbs || isPosixAbs || !baseDir) return trimmed;
+  if (isWinAbs || isUncPath(trimmed) || isPosixAbs || !baseDir) return trimmed;
   const cleanBase = String(baseDir).replace(/[\\/]+$/, '');
   const sep = cleanBase.includes('\\') ? '\\' : '/';
   const rel = trimmed.replace(/^(?:\.[\\/])+/, '').replace(/^[\\/]+/, '');
@@ -106,6 +229,14 @@ function toFileUri(fullPath) {
   const trimmed = String(fullPath || '').trim();
   if (!trimmed) return '';
   if (/^file:\/\//i.test(trimmed)) return trimmed;
+  if (isUncPath(trimmed)) {
+    const uncBody = trimmed.replace(/^[\\/]{2}/, '').replace(/\\/g, '/');
+    const encodedUnc = uncBody
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    return `file://${encodedUnc}`;
+  }
   const posix = trimmed.replace(/\\/g, '/');
   const encoded = posix
     .split('/')
@@ -155,6 +286,7 @@ async function openFileInAuxPaneOrCopy(rawPath, baseDir = '') {
 
   const isAbs =
     /^[a-zA-Z]:[\\/]/.test(fullPath) ||
+    isUncPath(fullPath) ||
     fullPath.startsWith('/') ||
     /^file:\/\//i.test(fullPath);
 
@@ -482,13 +614,14 @@ function findCatalogModelBySlug(slug) {
   return all.find((m) => m.slug === slug) || null;
 }
 
-function getEffectiveAgentAllowedSet() {
+function getEffectiveAgentAllowedSet(settingsObj = null) {
+  const s = settingsObj || getEffectiveSettings();
   const allModels = state.dashboard?.catalog?.allModels || [];
   const allGroups = state.dashboard?.catalog?.groups || [];
   const visibleModels = allGroups.find((g) => !g.hidden)?.models || [];
   const allSlugSet = new Set(allModels.map((m) => m.slug));
-  const saved = Array.isArray(state.dashboard?.settings?.agentAllowedModels)
-    ? state.dashboard.settings.agentAllowedModels.filter((x) => allSlugSet.has(x))
+  const saved = Array.isArray(s?.agentAllowedModels)
+    ? s.agentAllowedModels.filter((x) => allSlugSet.has(x))
     : [];
 
   let slugs;
@@ -499,6 +632,102 @@ function getEffectiveAgentAllowedSet() {
     slugs = (visibleModels.length ? visibleModels : allModels).map((m) => m.slug);
   }
   return { slugs, set: new Set(slugs), visibleCount: visibleModels.length };
+}
+
+function syncCardMounts() {
+  if (!state.mounted) return;
+  const showInConsole =
+    state.screen === 'home' &&
+    state.surface === 'global' &&
+    state.globalRoute === 'console';
+
+  if (showInConsole) {
+    if (dom.cardCodexStatus.parentElement !== dom.globalConsoleQuotaSlot) {
+      dom.globalConsoleQuotaSlot.appendChild(dom.cardCodexStatus);
+    }
+    const policyCards = [dom.cardApproval, dom.cardModels, dom.cardReclaim];
+    const needsPolicyMove = policyCards.some(
+      (c) => c.parentElement !== dom.globalConsolePolicySlot,
+    );
+    if (needsPolicyMove) {
+      for (const card of policyCards) {
+        dom.globalConsolePolicySlot.appendChild(card);
+      }
+    }
+  } else {
+    const allCards = [
+      dom.cardCodexStatus,
+      dom.cardApproval,
+      dom.cardModels,
+      dom.cardReclaim,
+    ];
+    const needsRestore = allCards.some(
+      (c) => c.parentElement !== dom.settingsCardsHost,
+    );
+    if (needsRestore) {
+      for (const card of allCards) {
+        dom.settingsCardsHost.appendChild(card);
+      }
+    }
+  }
+}
+
+function clearTransientMonitorContext({ clearActivePlan = true, clearReclaim = true } = {}) {
+  state.stopAllArmed = false;
+  state.stopSingleArmed = null;
+  if (clearReclaim) state.reclaimPending = null;
+  state.expandedMembers.clear();
+  if (clearActivePlan && state.dashboard) {
+    state.dashboard = {
+      ...state.dashboard,
+      activePlan: null,
+      workerStates: [],
+      requestedPlanMissing: false,
+    };
+    if (state.mounted) {
+      dom.boardFooter.dataset.composerKey = '';
+      dom.boardFooter.dataset.draftKey = '';
+      dom.boardFooter.dataset.sig = '';
+      dom.boardFooter.innerHTML = '';
+      dom.boardWindowHeader.dataset.sig = '';
+      dom.boardWindowHeader.innerHTML = '';
+      dom.stopAllArea.dataset.sig = '';
+      dom.stopAllArea.innerHTML = '';
+      patchMonitorViews();
+      if (state.screen === 'settings') {
+        patchSettingsScopeBar();
+      }
+    }
+  } else if (clearReclaim && state.mounted && state.dashboard) {
+    patchReclaimSettings();
+  }
+}
+
+function openGlobalPlanDetail(planId) {
+  if (!planId) return;
+  state.selectedPlanId = planId;
+  state.selectedGlobalPlanId = planId;
+  state.boundPlanId = planId;
+  state.globalRoute = 'detail';
+  state.boardFilter = 'all';
+  state.switchingContext = true;
+  clearTransientMonitorContext();
+  if (state.screen !== 'home') setScreen('home');
+  syncCardMounts();
+  loadState(false);
+}
+
+function backToGlobalConsole() {
+  state.selectedPlanId = null;
+  state.selectedGlobalPlanId = null;
+  state.boundPlanId = null;
+  state.globalRoute = 'console';
+  state.boardFilter = 'all';
+  state.switchingContext = true;
+  clearTransientMonitorContext();
+  if (state.screen !== 'home') setScreen('home');
+  syncCardMounts();
+  loadState(false);
 }
 
 function syncTabIndicator() {
@@ -518,12 +747,27 @@ function setScreen(nextScreen) {
   }
   const changed = state.screen !== nextScreen;
   state.screen = nextScreen;
+  if (changed) {
+    state.reclaimPending = null;
+  }
+  if (changed && nextScreen === 'settings') {
+    state.settingsScopeUserPicked = false;
+    state.settingsScope =
+      state.surface === 'aux_pane' &&
+      state.boundConversationId &&
+      Boolean(state.dashboard?.overrideActive)
+        ? 'conversation'
+        : 'global';
+  }
+  syncCardMounts();
   dom.screenHome.hidden = nextScreen !== 'home';
   dom.screenSettings.hidden = nextScreen !== 'settings';
   if (changed) {
     playEnter(nextScreen === 'home' ? dom.screenHome : dom.screenSettings);
   }
   if (nextScreen === 'home') {
+    patchSettingsView(false);
+    patchMonitorViews();
     requestAnimationFrame(() => {
       syncTabIndicator();
       if (state.swarmSubView === 'graph') patchGraphSubView(false);
@@ -618,10 +862,28 @@ function mountShellOnce() {
             </div>
           </div>
 
+          <!-- Global Detail Drill-Down Bar (global + detail route ONLY) -->
+          <div id="global-detail-bar" class="global-detail-bar" hidden>
+            <button type="button" id="btn-back-global-console" class="dala-ghost-pill dala-trans global-back-btn">
+              <span aria-hidden="true">←</span>
+              <span id="lbl-back-global-console"></span>
+            </button>
+            <div id="global-detail-meta" class="global-detail-meta">
+              <span id="global-detail-session-badge" class="gc-session-badge mono"></span>
+              <button type="button" id="global-detail-cwd" class="gc-cwd-btn mono truncate" hidden></button>
+            </div>
+          </div>
+
           <div id="global-picker-bar" class="global-picker-bar" hidden>
-            <span class="tiny" id="lbl-global-picker" style="white-space:nowrap;"></span>
+            <label class="tiny" id="lbl-global-picker" for="global-plan-select" style="white-space:nowrap;"></label>
             <select id="global-plan-select" class="global-picker-select"></select>
             <span class="tiny mono" id="global-picker-count" style="white-space:nowrap;"></span>
+          </div>
+
+          <!-- Aux Pane Multi-turn Session Memory Switcher (aux_pane ONLY, >=2 turns) -->
+          <div id="conv-plan-bar" class="conv-plan-bar" hidden>
+            <label class="conv-plan-label" id="lbl-conv-plan-picker" for="conv-plan-select"></label>
+            <select id="conv-plan-select" class="global-picker-select conv-plan-select"></select>
           </div>
 
           <div id="home-tab-bar" class="tab-rail-bar">
@@ -646,12 +908,63 @@ function mountShellOnce() {
           </div>
         </header>
 
+        <!-- Global Console Main View (left sidebar global surface, route='console') -->
+        <div id="global-console" class="global-console-stack" hidden>
+          <!-- Section 1: Codex Device & Live Quota Card (single #card-codex-status mounted here) -->
+          <div id="global-console-quota-slot" class="global-console-slot"></div>
+
+          <!-- Section 2: Cross-Session Active & Recent Plans Overview -->
+          <section id="global-console-plans-card" class="dala-surface settings-card gc-plans-card">
+            <div class="gc-section-head">
+              <div>
+                <div class="eyebrow" id="lbl-gc-plans-title"></div>
+                <div class="settings-card-desc" id="lbl-gc-plans-sub"></div>
+              </div>
+              <span class="chip mono" id="gc-plans-count"></span>
+            </div>
+            <div id="global-console-plans" class="gc-plans-list"></div>
+          </section>
+
+          <!-- Section 3: Global Default Policy, Model Pool & Resource Reclaim Center -->
+          <div id="global-console-policy-section" class="gc-policy-section">
+            <div class="gc-policy-head">
+              <div>
+                <div class="eyebrow" id="lbl-gc-policy-title"></div>
+                <div class="settings-card-desc" id="lbl-gc-policy-sub"></div>
+              </div>
+              <button type="button" id="btn-console-locale" class="dala-ghost-pill dala-trans" style="padding:5px 12px;" data-busy-lock="1"></button>
+            </div>
+            <div id="global-console-policy-slot" class="global-console-slot"></div>
+          </div>
+        </div>
+
+        <!-- Cold-Opened Unbound Aux Pane Guidance Card -->
+        <section id="aux-unbound-card" class="dala-surface aux-unbound-card" hidden>
+          <div class="aux-unbound-hero">
+            ${renderAvatarBadge(COORDINATOR_BEE_CFG, 48, 'coordinator')}
+            <div class="aux-unbound-copy">
+              <div class="monitor-empty-title" id="aux-unbound-title"></div>
+              <div class="aux-unbound-desc" id="aux-unbound-desc"></div>
+            </div>
+          </div>
+          <div class="aux-unbound-sessions-wrap">
+            <div class="eyebrow" id="aux-unbound-sessions-head"></div>
+            <div id="aux-unbound-sessions" class="aux-unbound-sessions-list"></div>
+          </div>
+          <div class="aux-unbound-footer">
+            <button type="button" id="btn-unbound-settings" class="dala-ghost-pill dala-trans" style="padding:6px 14px;"></button>
+          </div>
+        </section>
+
         <!-- Home Empty State -->
         <section id="home-empty" class="dala-surface monitor-empty-card" hidden>
           ${renderAvatarBadge(COORDINATOR_BEE_CFG, 54, 'coordinator')}
           <div class="monitor-empty-title" id="home-empty-title"></div>
           <div class="monitor-empty-hint" id="home-empty-hint"></div>
-          <button type="button" id="btn-empty-settings" class="dala-pill-cta dala-trans" style="padding:7px 16px;margin-top:4px;"></button>
+          <div class="monitor-empty-actions">
+            <button type="button" id="btn-empty-switch-latest" class="dala-pill-cta dala-trans" style="padding:7px 16px;" hidden></button>
+            <button type="button" id="btn-empty-settings" class="dala-pill-cta dala-trans" style="padding:7px 16px;"></button>
+          </div>
         </section>
 
         <!-- Active Plan Content -->
@@ -745,14 +1058,38 @@ function mountShellOnce() {
               <div class="settings-sub" id="lbl-settings-sub"></div>
             </div>
           </div>
-          <button type="button" id="btn-locale" class="dala-ghost-pill dala-trans" style="padding:5px 12px;" data-busy-lock="1"></button>
+          <div class="settings-header-right">
+            <span id="tag-scope-locale" class="scope-tag is-global" hidden></span>
+            <button type="button" id="btn-locale" class="dala-ghost-pill dala-trans" style="padding:5px 12px;" data-busy-lock="1"></button>
+          </div>
         </header>
 
+        <!-- Bound aux_pane Settings Scope Toggle Bar -->
+        <section id="settings-scope-bar" class="dala-surface settings-scope-bar" hidden>
+          <div class="settings-scope-top">
+            <div class="settings-scope-left">
+              <span class="eyebrow" id="lbl-settings-scope-title"></span>
+              <span id="settings-scope-badge" class="settings-scope-badge"></span>
+            </div>
+            <div class="settings-scope-controls">
+              <div class="pill-seg" role="radiogroup">
+                <button type="button" class="pill-seg-btn dala-trans" data-settings-scope="global" data-busy-lock="1" id="btn-scope-global"></button>
+                <button type="button" class="pill-seg-btn dala-trans" data-settings-scope="conversation" data-busy-lock="1" id="btn-scope-conversation"></button>
+              </div>
+              <button type="button" id="btn-reset-conv-overrides" class="dala-ghost-pill dala-trans settings-reset-btn" data-busy-lock="1" hidden></button>
+            </div>
+          </div>
+          <div class="settings-scope-hint" id="settings-scope-hint"></div>
+        </section>
+
+        <!-- Single-Instance Settings Cards Host (reparented into Global Console when surface='global' & route='console') -->
+        <div id="settings-cards-host" class="settings-cards-host">
         <!-- Card 1 (Top): Codex Device & Quota Status -->
         <section id="card-codex-status" class="dala-surface settings-card codex-status-card">
           <div class="codex-card-head">
             <div class="codex-head-left">
               <div class="eyebrow" id="lbl-codex-card-title"></div>
+              <span id="tag-scope-codex" class="scope-tag is-global" hidden></span>
               <span class="codex-source-badge" id="codex-source-badge"></span>
             </div>
             <button type="button" id="btn-refresh-codex" class="dala-ghost-pill dala-trans" style="padding:4px 12px;font-size:11.5px;"></button>
@@ -764,10 +1101,13 @@ function mountShellOnce() {
         </section>
 
         <!-- Card 2: Launch Approval -->
-        <section class="dala-surface settings-card">
+        <section id="card-policy-approval" class="dala-surface settings-card">
           <div class="settings-card-row">
             <div>
-              <div class="eyebrow" id="lbl-approval-mode"></div>
+              <div class="card-eyebrow-row">
+                <div class="eyebrow" id="lbl-approval-mode"></div>
+                <span id="tag-scope-approval" class="scope-tag" hidden></span>
+              </div>
               <div class="settings-card-desc" id="lbl-approval-desc"></div>
             </div>
             <div class="pill-seg" role="radiogroup">
@@ -777,11 +1117,14 @@ function mountShellOnce() {
           </div>
         </section>
 
-        <!-- Card 2: Coupled Model Strategy & Model List -->
-        <section class="dala-surface models-card">
+        <!-- Card 3: Coupled Model Strategy & Model List -->
+        <section id="card-policy-models" class="dala-surface models-card">
           <div class="models-card-head">
             <div>
-              <div class="eyebrow" id="lbl-strategy-models"></div>
+              <div class="card-eyebrow-row">
+                <div class="eyebrow" id="lbl-strategy-models"></div>
+                <span id="tag-scope-models" class="scope-tag" hidden></span>
+              </div>
               <div class="settings-card-desc" id="lbl-strategy-models-desc"></div>
             </div>
             <div class="pill-seg" role="radiogroup">
@@ -805,11 +1148,14 @@ function mountShellOnce() {
           </div>
         </section>
 
-        <!-- Card 3: History & Reclaim -->
-        <section class="dala-surface settings-card reclaim-stack">
+        <!-- Card 4: History & Reclaim -->
+        <section id="card-reclaim" class="dala-surface settings-card reclaim-stack">
           <div class="settings-card-row">
             <div>
-              <div class="eyebrow" id="lbl-reclaim-title"></div>
+              <div class="card-eyebrow-row">
+                <div class="eyebrow" id="lbl-reclaim-title"></div>
+                <span id="tag-scope-reclaim" class="scope-tag is-global" hidden></span>
+              </div>
               <div class="settings-card-desc" id="lbl-reclaim-desc"></div>
             </div>
             <span class="tiny mono" id="rc-last"></span>
@@ -860,6 +1206,7 @@ function mountShellOnce() {
             </div>
           </div>
         </section>
+        </div>
       </div>
 
     </div>
@@ -882,10 +1229,38 @@ function mountShellOnce() {
   dom.lblSettingsBtn = document.getElementById('lbl-settings-btn');
   dom.settingsDirtyDot = document.getElementById('settings-dirty-dot');
 
+  dom.globalDetailBar = document.getElementById('global-detail-bar');
+  dom.btnBackGlobalConsole = document.getElementById('btn-back-global-console');
+  dom.lblBackGlobalConsole = document.getElementById('lbl-back-global-console');
+  dom.globalDetailSessionBadge = document.getElementById('global-detail-session-badge');
+  dom.globalDetailCwd = document.getElementById('global-detail-cwd');
+
   dom.globalPickerBar = document.getElementById('global-picker-bar');
   dom.lblGlobalPicker = document.getElementById('lbl-global-picker');
   dom.globalPlanSelect = document.getElementById('global-plan-select');
   dom.globalPickerCount = document.getElementById('global-picker-count');
+
+  dom.convPlanBar = document.getElementById('conv-plan-bar');
+  dom.lblConvPlanPicker = document.getElementById('lbl-conv-plan-picker');
+  dom.convPlanSelect = document.getElementById('conv-plan-select');
+
+  dom.globalConsole = document.getElementById('global-console');
+  dom.globalConsoleQuotaSlot = document.getElementById('global-console-quota-slot');
+  dom.lblGcPlansTitle = document.getElementById('lbl-gc-plans-title');
+  dom.lblGcPlansSub = document.getElementById('lbl-gc-plans-sub');
+  dom.gcPlansCount = document.getElementById('gc-plans-count');
+  dom.globalConsolePlans = document.getElementById('global-console-plans');
+  dom.lblGcPolicyTitle = document.getElementById('lbl-gc-policy-title');
+  dom.lblGcPolicySub = document.getElementById('lbl-gc-policy-sub');
+  dom.btnConsoleLocale = document.getElementById('btn-console-locale');
+  dom.globalConsolePolicySlot = document.getElementById('global-console-policy-slot');
+
+  dom.auxUnboundCard = document.getElementById('aux-unbound-card');
+  dom.auxUnboundTitle = document.getElementById('aux-unbound-title');
+  dom.auxUnboundDesc = document.getElementById('aux-unbound-desc');
+  dom.auxUnboundSessionsHead = document.getElementById('aux-unbound-sessions-head');
+  dom.auxUnboundSessions = document.getElementById('aux-unbound-sessions');
+  dom.btnUnboundSettings = document.getElementById('btn-unbound-settings');
 
   dom.homeTabBar = document.getElementById('home-tab-bar');
   dom.homeTabRail = document.getElementById('home-tab-rail');
@@ -901,6 +1276,7 @@ function mountShellOnce() {
   dom.homeEmpty = document.getElementById('home-empty');
   dom.homeEmptyTitle = document.getElementById('home-empty-title');
   dom.homeEmptyHint = document.getElementById('home-empty-hint');
+  dom.btnEmptySwitchLatest = document.getElementById('btn-empty-switch-latest');
   dom.btnEmptySettings = document.getElementById('btn-empty-settings');
   dom.homeBoard = document.getElementById('home-board');
 
@@ -942,8 +1318,24 @@ function mountShellOnce() {
   dom.lblBackHome = document.getElementById('lbl-back-home');
   dom.lblSettingsTitle = document.getElementById('lbl-settings-title');
   dom.lblSettingsSub = document.getElementById('lbl-settings-sub');
+  dom.tagScopeLocale = document.getElementById('tag-scope-locale');
   dom.btnLocale = document.getElementById('btn-locale');
+  dom.settingsScopeBar = document.getElementById('settings-scope-bar');
+  dom.lblSettingsScopeTitle = document.getElementById('lbl-settings-scope-title');
+  dom.settingsScopeBadge = document.getElementById('settings-scope-badge');
+  dom.btnScopeGlobal = document.getElementById('btn-scope-global');
+  dom.btnScopeConversation = document.getElementById('btn-scope-conversation');
+  dom.btnResetConvOverrides = document.getElementById('btn-reset-conv-overrides');
+  dom.settingsScopeHint = document.getElementById('settings-scope-hint');
+  dom.settingsCardsHost = document.getElementById('settings-cards-host');
   dom.cardCodexStatus = document.getElementById('card-codex-status');
+  dom.tagScopeCodex = document.getElementById('tag-scope-codex');
+  dom.cardApproval = document.getElementById('card-policy-approval');
+  dom.tagScopeApproval = document.getElementById('tag-scope-approval');
+  dom.cardModels = document.getElementById('card-policy-models');
+  dom.tagScopeModels = document.getElementById('tag-scope-models');
+  dom.cardReclaim = document.getElementById('card-reclaim');
+  dom.tagScopeReclaim = document.getElementById('tag-scope-reclaim');
   dom.lblCodexCardTitle = document.getElementById('lbl-codex-card-title');
   dom.codexSourceBadge = document.getElementById('codex-source-badge');
   dom.btnRefreshCodex = document.getElementById('btn-refresh-codex');
@@ -1003,8 +1395,14 @@ function bindEventsOnce() {
     setScreen('settings');
   });
   dom.homeQuotaPill.addEventListener('click', () => {
-    state.userPickedScreen = true;
-    setScreen('settings');
+    const alreadyInConsole =
+      state.screen === 'home' &&
+      state.surface === 'global' &&
+      state.globalRoute === 'console';
+    if (!alreadyInConsole) {
+      state.userPickedScreen = true;
+      setScreen('settings');
+    }
     if (dom.cardCodexStatus) {
       dom.cardCodexStatus.classList.add('is-highlighted');
       dom.cardCodexStatus.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1014,13 +1412,41 @@ function bindEventsOnce() {
   dom.btnRefreshCodex.addEventListener('click', () => {
     refreshCodexStatusAction(true);
   });
+  dom.btnEmptySwitchLatest.addEventListener('click', () => {
+    const targetPlanId = String(dom.btnEmptySwitchLatest.dataset.targetPlanId || '').trim();
+    if (!targetPlanId) return;
+    state.selectedPlanId = targetPlanId;
+    state.boundPlanId = targetPlanId;
+    state.boardFilter = 'all';
+    state.switchingContext = true;
+    clearTransientMonitorContext();
+    loadState(false);
+  });
   dom.btnEmptySettings.addEventListener('click', () => {
+    state.userPickedScreen = true;
+    setScreen('settings');
+  });
+  dom.btnUnboundSettings.addEventListener('click', () => {
     state.userPickedScreen = true;
     setScreen('settings');
   });
   dom.btnBackHome.addEventListener('click', () => {
     state.userPickedScreen = true;
     setScreen('home');
+  });
+  dom.btnBackGlobalConsole.addEventListener('click', () => {
+    backToGlobalConsole();
+  });
+  dom.globalDetailCwd.addEventListener('click', () => {
+    const cwd = dom.globalDetailCwd.dataset.cwd;
+    if (!cwd) return;
+    const loc = getLocale();
+    copyTextToClipboard(cwd).then((ok) => {
+      showToast(
+        ok ? t(loc, 'toastCwdCopied', { path: cwd }) : t(loc, 'toastCopyFailed'),
+        ok ? 'info' : 'warn',
+      );
+    });
   });
 
   dom.btnRefresh.addEventListener('click', () => {
@@ -1031,9 +1457,25 @@ function bindEventsOnce() {
     refreshCodexStatusAction(false);
   });
 
-  dom.btnLocale.addEventListener('click', () => {
+  const handleLocaleToggle = () => {
     const nextLocale = getLocale() === 'en' ? 'zh-CN' : 'en';
     saveSettingsPatch({ locale: nextLocale }, () => t(nextLocale, 'toastLocaleSaved'));
+  };
+  dom.btnLocale.addEventListener('click', handleLocaleToggle);
+  dom.btnConsoleLocale.addEventListener('click', handleLocaleToggle);
+
+  // Settings scope toggle & reset (bound aux_pane)
+  [dom.btnScopeGlobal, dom.btnScopeConversation].forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextScope = btn.dataset.settingsScope === 'conversation' ? 'conversation' : 'global';
+      if (state.settingsScope === nextScope && state.settingsScopeUserPicked) return;
+      state.settingsScope = nextScope;
+      state.settingsScopeUserPicked = true;
+      patchSettingsView(true);
+    });
+  });
+  dom.btnResetConvOverrides.addEventListener('click', () => {
+    resetConversationOverridesAction();
   });
 
   // Tab rail clicks
@@ -1044,16 +1486,92 @@ function bindEventsOnce() {
     });
   });
 
-  // Global plan selector
+  // Global plan selector (in global detail view)
   dom.globalPlanSelect.addEventListener('change', () => {
     const picked = dom.globalPlanSelect.value;
     if (!picked || picked === (state.selectedPlanId || state.selectedGlobalPlanId)) return;
+    openGlobalPlanDetail(picked);
+  });
+
+  // Aux pane multi-turn session history selector
+  dom.convPlanSelect.addEventListener('change', () => {
+    const picked = dom.convPlanSelect.value;
+    if (!picked || picked === state.selectedPlanId) return;
     state.selectedPlanId = picked;
-    state.selectedGlobalPlanId = picked;
+    state.boundPlanId = picked;
     state.boardFilter = 'all';
-    state.stopAllArmed = false;
-    state.stopSingleArmed = null;
-    state.expandedMembers.clear();
+    state.switchingContext = true;
+    clearTransientMonitorContext();
+    loadState(false);
+  });
+
+  // Global Console cross-session plans interactions (inline accordion, stop, detail)
+  const toggleGlobalPlanRow = (pid, restoreFocus = false) => {
+    if (!pid) return;
+    if (state.expandedGlobalPlanIds.has(pid)) state.expandedGlobalPlanIds.delete(pid);
+    else state.expandedGlobalPlanIds.add(pid);
+    patchGlobalConsole();
+    if (restoreFocus) {
+      const esc =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(pid) : pid;
+      dom.globalConsolePlans
+        .querySelector(`[data-toggle-global-plan="${esc}"]`)
+        ?.focus({ preventScroll: true });
+    }
+  };
+  dom.globalConsolePlans.addEventListener('click', (e) => {
+    const stopBtn = e.target.closest('button[data-stop-plan]');
+    if (stopBtn) {
+      e.stopPropagation();
+      const pid = stopBtn.dataset.stopPlan;
+      if (pid) {
+        stopWorkerAction(pid, null, {
+          fromGlobalConsole: true,
+          expectedSurface: 'global',
+        });
+      }
+      return;
+    }
+    const detailBtn = e.target.closest('button[data-open-detail]');
+    if (detailBtn) {
+      e.stopPropagation();
+      const pid = detailBtn.dataset.openDetail;
+      if (pid) openGlobalPlanDetail(pid);
+      return;
+    }
+    const toggleRow = e.target.closest('[data-toggle-global-plan]');
+    if (toggleRow) {
+      const pid = toggleRow.dataset.toggleGlobalPlan;
+      const hadFocus = document.activeElement === toggleRow;
+      toggleGlobalPlanRow(pid, hadFocus);
+    }
+  });
+  dom.globalConsolePlans.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target.closest('button')) return;
+    const toggleRow = e.target.closest('[data-toggle-global-plan]');
+    if (toggleRow && e.target === toggleRow) {
+      e.preventDefault();
+      toggleGlobalPlanRow(toggleRow.dataset.toggleGlobalPlan, true);
+    }
+  });
+
+  // Aux pane cold-opened unbound session binding
+  dom.auxUnboundSessions.addEventListener('click', (e) => {
+    const bindBtn = e.target.closest('button[data-bind-session]');
+    if (!bindBtn) return;
+    const cid = String(bindBtn.dataset.bindSession || '').trim();
+    if (!cid) return;
+    activeSaveToken++;
+    setBusy(false);
+    state.boundConversationId = cid;
+    state.selectedPlanId = null;
+    state.boundPlanId = null;
+    state.boardFilter = 'all';
+    state.settingsScopeUserPicked = false;
+    state.switchingContext = true;
+    clearTransientMonitorContext();
+    showToast(t(getLocale(), 'toastSessionBound', { id: shortConversationId(cid) }), 'info');
     loadState(false);
   });
 
@@ -1100,17 +1618,33 @@ function bindEventsOnce() {
     const workedBtn = e.target.closest('button[data-toggle-worked]');
     if (workedBtn) {
       const id = workedBtn.dataset.toggleWorked;
+      const hadFocus = document.activeElement === workedBtn;
       if (state.expandedWorked.has(id)) state.expandedWorked.delete(id);
       else state.expandedWorked.add(id);
       patchFeedStreamOnly(false);
+      if (hadFocus && id) {
+        const esc =
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(id) : id;
+        dom.boardStream
+          .querySelector(`button[data-toggle-worked="${esc}"]`)
+          ?.focus({ preventScroll: true });
+      }
       return;
     }
     const thoughtBtn = e.target.closest('button[data-toggle-thought]');
     if (thoughtBtn) {
       const id = thoughtBtn.dataset.toggleThought;
+      const hadFocus = document.activeElement === thoughtBtn;
       if (state.expandedThoughts.has(id)) state.expandedThoughts.delete(id);
       else state.expandedThoughts.add(id);
       patchFeedStreamOnly(false);
+      if (hadFocus && id) {
+        const esc =
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(id) : id;
+        dom.boardStream
+          .querySelector(`button[data-toggle-thought="${esc}"]`)
+          ?.focus({ preventScroll: true });
+      }
       return;
     }
     const openSingleBtn = e.target.closest('button[data-open-single]');
@@ -1132,7 +1666,20 @@ function bindEventsOnce() {
     }
   });
 
-  // Members delegated clicks
+  // Members delegated clicks & keyboard accordion toggle
+  const toggleMemberAccordion = (name, restoreFocus = false) => {
+    if (!name) return;
+    if (state.expandedMembers.has(name)) state.expandedMembers.delete(name);
+    else state.expandedMembers.add(name);
+    patchMembersSubView();
+    if (restoreFocus) {
+      const esc =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(name) : name;
+      dom.paneMembers
+        .querySelector(`[data-toggle-member="${esc}"]`)
+        ?.focus({ preventScroll: true });
+    }
+  };
   dom.paneMembers.addEventListener('click', (e) => {
     const winBtn = e.target.closest('button[data-open-win]');
     if (winBtn) {
@@ -1148,10 +1695,17 @@ function bindEventsOnce() {
     }
     const head = e.target.closest('[data-toggle-member]');
     if (head) {
-      const name = head.dataset.toggleMember;
-      if (state.expandedMembers.has(name)) state.expandedMembers.delete(name);
-      else state.expandedMembers.add(name);
-      patchMembersSubView();
+      const hadFocus = document.activeElement === head;
+      toggleMemberAccordion(head.dataset.toggleMember, hadFocus);
+    }
+  });
+  dom.paneMembers.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target.closest('button')) return;
+    const head = e.target.closest('[data-toggle-member]');
+    if (head && e.target === head) {
+      e.preventDefault();
+      toggleMemberAccordion(head.dataset.toggleMember, true);
     }
   });
 
@@ -1162,7 +1716,7 @@ function bindEventsOnce() {
   });
 
   // Settings: Approval mode
-  dom.screenSettings.querySelectorAll('[data-approval]').forEach((btn) => {
+  dom.cardApproval.querySelectorAll('[data-approval]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const mode = btn.dataset.approval;
       saveSettingsPatch({ defaultApprovalMode: mode }, (loc) =>
@@ -1172,7 +1726,7 @@ function bindEventsOnce() {
   });
 
   // Settings: Selection strategy (coupled to models list)
-  dom.screenSettings.querySelectorAll('[data-selection]').forEach((btn) => {
+  dom.cardModels.querySelectorAll('[data-selection]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const mode = btn.dataset.selection;
       saveSettingsPatch(
@@ -1200,7 +1754,7 @@ function bindEventsOnce() {
     if (!row || state.busy || !state.dashboard) return;
     const slug = row.dataset.modelSlug;
     if (!slug) return;
-    const s = state.dashboard.settings || {};
+    const s = getDisplayedSettings();
     const selectionMode = s.modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
 
     if (selectionMode === 'global_fixed') {
@@ -1221,7 +1775,7 @@ function bindEventsOnce() {
       return;
     }
 
-    const { slugs: currentSlugs } = getEffectiveAgentAllowedSet();
+    const { slugs: currentSlugs } = getEffectiveAgentAllowedSet(s);
     const currentSet = new Set(currentSlugs);
     if (currentSet.has(slug)) {
       if (currentSlugs.length <= 1) {
@@ -1258,6 +1812,7 @@ function bindEventsOnce() {
         if (wrap) {
           wrap.classList.toggle('is-open', isOpen);
           wrap.setAttribute('aria-hidden', isOpen ? 'false' : 'true');
+          wrap.inert = !isOpen;
         }
       }
       return;
@@ -1268,7 +1823,7 @@ function bindEventsOnce() {
       e.stopPropagation();
       const slug = effBtn.dataset.slug;
       const effort = effBtn.dataset.effort;
-      const s = state.dashboard?.settings || {};
+      const s = getDisplayedSettings();
       const isAgent = s.modelSelectionMode === 'agent_auto';
       if (isAgent) {
         const entry = findCatalogModelBySlug(slug);
@@ -1299,8 +1854,8 @@ function bindEventsOnce() {
     }
   });
 
-  // Settings: Reclaim controls
-  dom.screenSettings.querySelectorAll('[data-reclaim-auto]').forEach((btn) => {
+  // Settings: Reclaim controls (always global)
+  dom.cardReclaim.querySelectorAll('[data-reclaim-auto]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const enabled = btn.dataset.reclaimAuto === 'on';
       saveSettingsPatch({ autoReclaimEnabled: enabled }, (loc) =>
@@ -1309,7 +1864,7 @@ function bindEventsOnce() {
     });
   });
 
-  dom.screenSettings.querySelectorAll('[data-reclaim-ttl]').forEach((btn) => {
+  dom.cardReclaim.querySelectorAll('[data-reclaim-ttl]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const ttl = Number(btn.dataset.reclaimTtl);
       const ttlKey =
@@ -1328,7 +1883,7 @@ function bindEventsOnce() {
 
   const toggleSkipDirty = () => {
     if (state.busy || !state.dashboard) return;
-    const cur = state.dashboard.settings?.reclaimSkipDirtyWorktrees !== false;
+    const cur = getGlobalSettings().reclaimSkipDirtyWorktrees !== false;
     const next = !cur;
     saveSettingsPatch({ reclaimSkipDirtyWorktrees: next }, (loc) =>
       t(loc, next ? 'toastReclaimSkipDirtyOn' : 'toastReclaimSkipDirtyOff'),
@@ -1370,9 +1925,28 @@ function patchStaticI18n() {
   document.documentElement.lang = loc;
 
   dom.btnRefresh.title = t(loc, 'refreshTitle');
+  dom.btnRefresh.setAttribute('aria-label', t(loc, 'refreshTitle'));
   dom.lblSettingsBtn.textContent = t(loc, 'settingsBtn');
   dom.btnOpenSettings.title = t(loc, 'settingsBtnTitle');
+  dom.lblBackGlobalConsole.textContent = t(loc, 'globalBackToConsole');
   dom.lblGlobalPicker.textContent = t(loc, 'globalPlanPickerLabel');
+  dom.globalPlanSelect.setAttribute('aria-label', t(loc, 'globalPlanPickerLabel'));
+  dom.convPlanSelect.setAttribute('aria-label', t(loc, 'convPlanPickerAria'));
+
+  dom.lblGcPlansTitle.textContent = t(loc, 'globalConsolePlansTitle');
+  dom.lblGcPlansSub.textContent = t(loc, 'globalConsolePlansSub');
+  dom.lblGcPolicyTitle.textContent = t(loc, 'globalConsolePolicyTitle');
+  dom.lblGcPolicySub.textContent = t(loc, 'globalConsolePolicySub');
+  dom.btnConsoleLocale.textContent = t(loc, 'langSwitchText');
+  dom.btnConsoleLocale.title = t(loc, 'langSwitchTitle');
+
+  dom.auxUnboundTitle.textContent = t(loc, 'auxUnboundTitle');
+  dom.auxUnboundDesc.textContent = t(loc, 'auxUnboundDesc');
+  dom.btnUnboundSettings.textContent = t(loc, 'openSettingsCta');
+
+  dom.lblSettingsScopeTitle.textContent = t(loc, 'settingsScopeTitle');
+  dom.btnResetConvOverrides.textContent = t(loc, 'settingsResetConvBtn');
+  dom.btnResetConvOverrides.title = t(loc, 'settingsResetConvTitle');
 
   dom.lblTabOverview.textContent = t(loc, 'subviewOverview');
   dom.lblTabFeed.textContent = t(loc, 'subviewFeed');
@@ -1401,7 +1975,12 @@ function patchStaticI18n() {
   dom.lblGraphHoverHint.textContent = t(loc, 'graphHoverHint');
 
   // Settings
-  dom.lblBackHome.textContent = t(loc, 'settingsBackBtn');
+  dom.lblBackHome.textContent = t(
+    loc,
+    state.surface === 'global' && state.globalRoute === 'console'
+      ? 'globalBackToConsole'
+      : 'settingsBackBtn',
+  );
   dom.lblSettingsTitle.textContent = t(loc, 'settingsTitle');
   dom.lblSettingsSub.textContent = t(loc, 'settingsSub');
   dom.btnLocale.textContent = t(loc, 'langSwitchText');
@@ -1432,13 +2011,79 @@ function patchStaticI18n() {
 // =========================================================================
 // HOME HEADER, GLOBAL PICKER & MONITOR VIEWS
 // =========================================================================
+function getGlobalConsolePlans(sc) {
+  if (Array.isArray(sc?.recentPlans) && sc.recentPlans.length > 0) {
+    return sc.recentPlans;
+  }
+  if (Array.isArray(sc?.globalSessions) && sc.globalSessions.length > 0) {
+    const flat = [];
+    for (const g of sc.globalSessions) {
+      if (Array.isArray(g?.plans)) flat.push(...g.plans);
+    }
+    return flat;
+  }
+  return [];
+}
+
+function patchGlobalDetailBar() {
+  if (!state.mounted || !state.dashboard) return;
+  const loc = getLocale();
+  const showDetailBar = state.surface === 'global' && state.globalRoute === 'detail';
+  dom.globalDetailBar.hidden = !showDetailBar;
+  if (!showDetailBar) return;
+
+  const plan = state.dashboard.activePlan;
+  const cid = plan?.conversationId || '';
+  dom.globalDetailSessionBadge.textContent = cid
+    ? t(loc, 'globalSessionBadge', { id: shortConversationId(cid) })
+    : t(loc, 'globalUnboundTag');
+  dom.globalDetailSessionBadge.title = cid || t(loc, 'globalUnboundTag');
+
+  const cwd = plan?.cwd || '';
+  dom.globalDetailCwd.hidden = !cwd;
+  if (cwd) {
+    dom.globalDetailCwd.textContent = cwd;
+    dom.globalDetailCwd.dataset.cwd = cwd;
+    dom.globalDetailCwd.title = t(loc, 'globalDetailCwdTitle', { cwd });
+  } else {
+    dom.globalDetailCwd.dataset.cwd = '';
+  }
+}
+
+function planSummaryStatus(plan, activeMetrics) {
+  if (activeMetrics?.running > 0) {
+    return activeMetrics.stopping === activeMetrics.running ? 'stopping' : 'running';
+  }
+  if ((plan.runningCount || 0) > 0) {
+    return (plan.stoppingCount || 0) >= plan.runningCount ? 'stopping' : 'running';
+  }
+  if ((plan.stoppingCount || 0) > 0) return 'stopping';
+  if ((plan.failedCount || 0) > 0) return 'failed';
+  if ((plan.workerCount || 0) > 0 && (plan.completedCount || 0) >= plan.workerCount) {
+    return 'completed';
+  }
+  if (
+    Array.isArray(plan.workersSummary) &&
+    plan.workersSummary.length > 0 &&
+    plan.workersSummary.length >= Number(plan.workerCount || 0) &&
+    plan.workersSummary.every(
+      (w) => w.status === 'cancelled' || w.status === 'interrupted' || w.status === 'completed',
+    ) &&
+    plan.workersSummary.some((w) => w.status === 'cancelled' || w.status === 'interrupted')
+  ) {
+    return 'interrupted';
+  }
+  return plan.status;
+}
+
 function patchGlobalPlanPicker() {
   if (!state.mounted || !state.dashboard) return;
   const loc = getLocale();
-  const recentPlans = Array.isArray(state.dashboard.recentPlans)
-    ? state.dashboard.recentPlans
-    : [];
-  const showPicker = state.isGlobalView && recentPlans.length > 0;
+  const recentPlans = getGlobalConsolePlans(state.dashboard);
+  const showPicker =
+    state.surface === 'global' &&
+    state.globalRoute === 'detail' &&
+    recentPlans.length > 0;
   dom.globalPickerBar.hidden = !showPicker;
   if (!showPicker) return;
 
@@ -1450,17 +2095,13 @@ function patchGlobalPlanPicker() {
   const activeMetrics = activePlan
     ? collectPlanMetrics(activePlan, state.dashboard.workerStates || [])
     : null;
-  const resolvePickerStatus = (p) => {
-    if (activePlan && p.id === activePlan.id && activeMetrics && activeMetrics.running > 0) {
-      return activeMetrics.stopping === activeMetrics.running ? 'stopping' : 'running';
-    }
-    return p.runningCount > 0 ? 'running' : p.status;
-  };
+  const resolvePickerStatus = (p) =>
+    planSummaryStatus(p, p.id === activePlan?.id ? activeMetrics : null);
 
   const sig = recentPlans
     .map(
       (p) =>
-        `${p.id}|${resolvePickerStatus(p)}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.swarmTitle}|${loc}`,
+        `${p.id}|${resolvePickerStatus(p)}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.stoppingCount || 0}|${p.swarmTitle}|${p.updatedAt || p.createdAt || ''}|${loc}`,
     )
     .join(';;');
 
@@ -1488,14 +2129,271 @@ function patchGlobalPlanPicker() {
   }
 }
 
+function patchConvPlanPicker() {
+  if (!state.mounted || !state.dashboard) return;
+  const loc = getLocale();
+  const sc = state.dashboard;
+  const hasBoundConv = Boolean(state.boundConversationId || sc.boundConversationId);
+  const convPlans = Array.isArray(sc.conversationPlans)
+    ? sc.conversationPlans
+    : hasBoundConv && Array.isArray(sc.recentPlans)
+      ? sc.recentPlans
+      : [];
+  const showConvPicker =
+    state.surface === 'aux_pane' &&
+    (hasBoundConv || Array.isArray(sc.conversationPlans)) &&
+    convPlans.length >= 2;
+  dom.convPlanBar.hidden = !showConvPicker;
+  if (!showConvPicker) return;
+
+  dom.lblConvPlanPicker.textContent = t(loc, 'convPlanPickerLabel', {
+    count: convPlans.length,
+  });
+
+  const activePlan = sc.activePlan;
+  const activeMetrics = activePlan
+    ? collectPlanMetrics(activePlan, sc.workerStates || [])
+    : null;
+  const resolveConvStatus = (p) =>
+    planSummaryStatus(p, p.id === activePlan?.id ? activeMetrics : null);
+
+  // Options are ordered by last activity, but editing an old round must preserve its creation-order turn number.
+  const creationOrder = [...convPlans].reverse().sort((a, b) => {
+    const aTime = Date.parse(a.createdAt);
+    const bTime = Date.parse(b.createdAt);
+    if (Number.isFinite(aTime) && Number.isFinite(bTime)) {
+      return aTime - bTime || a.id.localeCompare(b.id);
+    }
+    return (Number.isFinite(aTime) ? aTime : 0) - (Number.isFinite(bTime) ? bTime : 0);
+  });
+  const turnById = new Map(creationOrder.map((plan, index) => [plan.id, index + 1]));
+
+  const sig = convPlans
+    .map(
+      (p) =>
+        `${p.id}|${turnById.get(p.id)}|${resolveConvStatus(p)}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.stoppingCount || 0}|${p.swarmTitle || p.goal || p.id}|${p.updatedAt || p.createdAt || ''}|${loc}`,
+    )
+    .join(';;');
+
+  if (dom.convPlanSelect.dataset.sig !== sig) {
+    dom.convPlanSelect.dataset.sig = sig;
+    const frag = document.createDocumentFragment();
+    convPlans.forEach((p) => {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      const turnNum = turnById.get(p.id);
+      const turnPrefix = t(loc, 'convTurnOptionPrefix', { turn: turnNum });
+      const stTxt = statusLabel(resolveConvStatus(p), loc);
+      const timeStr = formatPlanTimeShort(p.updatedAt || p.createdAt);
+      opt.textContent = `${turnPrefix} · [${stTxt}] ${p.swarmTitle || p.goal || p.id} (${p.completedCount || 0}/${p.workerCount || 0})${timeStr ? ` · ${timeStr}` : ''}`;
+      frag.appendChild(opt);
+    });
+    dom.convPlanSelect.replaceChildren(frag);
+  }
+
+  const activeId = sc.activePlan?.id || state.selectedPlanId || convPlans[0]?.id;
+  if (activeId && dom.convPlanSelect.value !== activeId) {
+    dom.convPlanSelect.value = activeId;
+  }
+}
+
+function patchGlobalConsole() {
+  if (!state.mounted || !state.dashboard) return;
+  const loc = getLocale();
+  const sc = state.dashboard;
+  const plans = getGlobalConsolePlans(sc);
+  const sessions = Array.isArray(sc.globalSessions) ? sc.globalSessions : [];
+
+  dom.gcPlansCount.textContent =
+    sessions.length > 0
+      ? t(loc, 'globalConsoleSessionsCount', {
+          sessions: sessions.length,
+          plans: plans.length,
+        })
+      : t(loc, 'globalConsolePlansCount', { count: plans.length });
+
+  const sig = [
+    loc,
+    ...plans.map((p) => {
+      const wsSig = Array.isArray(p.workersSummary)
+        ? p.workersSummary
+            .map(
+              (w) =>
+                `${w.name}:${w.status}:${w.role || ''}:${w.modelDisplayName || w.model || ''}:${w.durationMs || 0}:${w.currentActivity || ''}:${w.error || ''}:${w.changedFilesCount || 0}`,
+            )
+            .join(',')
+        : '';
+      return `${p.id}|${p.swarmTitle || ''}|${p.goal || ''}|${p.status}|${p.runningCount || 0}|${p.stoppingCount || 0}|${p.completedCount || 0}/${p.workerCount || 0}|${p.failedCount || 0}|${p.conversationId || ''}|${p.cwd || ''}|${p.updatedAt || p.createdAt || ''}|${state.expandedGlobalPlanIds.has(p.id) ? 1 : 0}|${state.stoppingKeys.has(`${p.id}:__all__`) ? 1 : 0}|${wsSig}`;
+    }),
+  ].join(';;');
+
+  if (dom.globalConsolePlans.dataset.sig === sig) return;
+  dom.globalConsolePlans.dataset.sig = sig;
+
+  if (!plans.length) {
+    dom.globalConsolePlans.innerHTML = `
+      <div class="gc-empty-box">
+        <div class="gc-empty-title">${escapeHtml(t(loc, 'globalEmptyTitle'))}</div>
+        <div class="gc-empty-hint">${escapeHtml(t(loc, 'globalEmptyHint'))}</div>
+      </div>
+    `;
+    return;
+  }
+
+  const html = plans
+    .map((p) => {
+      const isOpen = state.expandedGlobalPlanIds.has(p.id);
+      const running = Number(p.runningCount || 0);
+      const stopping = Number(p.stoppingCount || 0);
+      const activeRunning = Math.max(0, running - stopping);
+      const failed = Number(p.failedCount || 0);
+      const done = Number(p.completedCount || 0);
+      const total = Number(p.workerCount || 0);
+      const hasAnyActive = running > 0 || stopping > 0;
+      const isStoppingPlan =
+        state.stoppingKeys.has(`${p.id}:__all__`) ||
+        (hasAnyActive && activeRunning === 0);
+      const effStatus =
+        hasAnyActive && isStoppingPlan ? 'stopping' : planSummaryStatus(p) || 'completed';
+      const pal = statusPalette(effStatus);
+      const cid = p.conversationId || '';
+      const cidText = cid
+        ? t(loc, 'globalSessionBadge', { id: shortConversationId(cid) })
+        : t(loc, 'globalUnboundTag');
+      const timeStr = formatPlanTimeShort(p.updatedAt || p.createdAt);
+      const workersSummary = Array.isArray(p.workersSummary) ? p.workersSummary : [];
+
+      const workersHtml = workersSummary.length
+        ? workersSummary
+            .map((w) => {
+              const wPal = statusPalette(w.status);
+              const metaStr = [w.role, w.modelDisplayName || w.model].filter(Boolean).join(' · ');
+              const durStr = w.durationMs > 0 ? formatDurationMs(w.durationMs) : '';
+              const hasErr = Boolean(w.error);
+              const snippet = hasErr
+                ? stripMarkdownInline(w.error, 140)
+                : cleanActivityLine(w.currentActivity || '') || t(loc, 'overviewNoActivity');
+              return `
+                <div class="gc-worker-line">
+                  <span class="gc-worker-status" style="color:${wPal.text};background:${wPal.bg};border-color:${wPal.border};">${escapeHtml(statusLabel(w.status, loc))}</span>
+                  <span class="gc-worker-name mono">@${escapeHtml(w.name)}</span>
+                  ${metaStr ? `<span class="gc-worker-meta mono">${escapeHtml(metaStr)}</span>` : ''}
+                  ${durStr ? `<span class="gc-worker-dur mono">${escapeHtml(durStr)}</span>` : ''}
+                  <span class="gc-worker-snippet truncate${hasErr ? ' is-error' : ''}" title="${escapeHtml(snippet)}">${escapeHtml(snippet)}</span>
+                  ${w.changedFilesCount > 0 ? `<span class="meta-pill mono">${escapeHtml(t(loc, 'workerFiles', { count: w.changedFilesCount }))}</span>` : ''}
+                </div>
+              `;
+            })
+            .join('')
+        : `<div class="gc-workers-empty tiny">${escapeHtml(
+            p.goal
+              ? stripMarkdownInline(p.goal, 160)
+              : t(loc, 'globalPlanNoWorkers', { count: total }),
+          )}</div>`;
+
+      return `
+        <div class="gc-plan-item${isOpen ? ' is-open' : ''}" data-plan-id="${escapeHtml(p.id)}">
+          <div class="gc-plan-row dala-trans" data-toggle-global-plan="${escapeHtml(p.id)}" role="button" tabindex="0" aria-expanded="${isOpen ? 'true' : 'false'}">
+            <div class="gc-plan-main">
+              <div class="gc-plan-top">
+                <span class="gc-caret" aria-hidden="true">▸</span>
+                <span class="gc-status-pill" style="color:${pal.text};background:${pal.bg};border-color:${pal.border};">${escapeHtml(statusLabel(effStatus, loc))}</span>
+                <span class="gc-plan-title truncate" title="${escapeHtml(p.swarmTitle || p.goal || p.id)}">${escapeHtml(p.swarmTitle || p.goal || p.id)}</span>
+                <span class="gc-session-badge mono" title="${escapeHtml(cid || t(loc, 'globalUnboundTag'))}">${escapeHtml(cidText)}</span>
+              </div>
+              <div class="gc-plan-meta">
+                ${p.cwd ? `<span class="gc-cwd mono truncate" title="${escapeHtml(p.cwd)}">${escapeHtml(p.cwd)}</span>` : ''}
+                <span class="gc-stat-chip mono">${escapeHtml(t(loc, 'globalPlanCounts', { done, total }))}</span>
+                ${activeRunning > 0 ? `<span class="gc-stat-chip is-running mono">${escapeHtml(t(loc, 'globalPlanRunningTag', { count: activeRunning }))}</span>` : ''}
+                ${stopping > 0 ? `<span class="gc-stat-chip is-stopping mono">${escapeHtml(t(loc, 'globalPlanStoppingTag', { count: stopping }))}</span>` : ''}
+                ${failed > 0 ? `<span class="gc-stat-chip is-danger mono">${escapeHtml(t(loc, 'globalPlanFailedTag', { count: failed }))}</span>` : ''}
+                ${timeStr ? `<span class="tiny mono">${escapeHtml(timeStr)}</span>` : ''}
+              </div>
+            </div>
+            <div class="gc-plan-actions">
+              ${
+                hasAnyActive
+                  ? `<button type="button" class="dala-danger-pill dala-trans gc-stop-btn" data-stop-plan="${escapeHtml(p.id)}" ${isStoppingPlan ? 'disabled' : ''} title="${escapeHtml(t(loc, 'globalEmergencyStopTitle'))}">${escapeHtml(isStoppingPlan ? t(loc, 'statusStopping') : t(loc, 'globalEmergencyStopBtn'))}</button>`
+                  : ''
+              }
+              <button type="button" class="dala-ghost-pill dala-trans gc-detail-btn" data-open-detail="${escapeHtml(p.id)}">${escapeHtml(t(loc, 'globalOpenDetailBtn'))}</button>
+            </div>
+          </div>
+          <div class="acc-wrap gc-workers-acc${isOpen ? ' is-open' : ''}" aria-hidden="${isOpen ? 'false' : 'true'}"${isOpen ? '' : ' inert'}>
+            <div class="acc-inner">
+              <div class="gc-workers-list">${workersHtml}</div>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  dom.globalConsolePlans.innerHTML = html;
+}
+
+function patchAuxUnboundCard() {
+  if (!state.mounted || !state.dashboard) return;
+  const loc = getLocale();
+  const sessions = Array.isArray(state.dashboard.availableSessions)
+    ? state.dashboard.availableSessions
+    : [];
+  dom.auxUnboundSessionsHead.textContent = t(loc, 'auxUnboundSessionsTitle', {
+    count: sessions.length,
+  });
+
+  const sig = [
+    loc,
+    ...sessions.map(
+      (s) =>
+        `${s.conversationId}|${s.planCount || 0}|${s.activeCount || 0}|${s.latestTitle || ''}|${s.latestCwd || ''}|${s.updatedAt || ''}`,
+    ),
+  ].join(';;');
+
+  if (dom.auxUnboundSessions.dataset.sig === sig) return;
+  dom.auxUnboundSessions.dataset.sig = sig;
+
+  if (!sessions.length) {
+    dom.auxUnboundSessions.innerHTML = `<div class="gc-empty-hint">${escapeHtml(t(loc, 'auxUnboundNoSessions'))}</div>`;
+    return;
+  }
+
+  dom.auxUnboundSessions.innerHTML = sessions
+    .map((s) => {
+      const title = s.latestTitle || s.latestGoal || shortConversationId(s.conversationId);
+      const timeStr = formatPlanTimeShort(s.updatedAt);
+      const turnsText = t(loc, 'auxUnboundTurns', { count: s.planCount || 1 });
+      const activeCount = Number(s.activeCount || 0);
+      return `
+        <div class="aux-session-row dala-trans">
+          <div class="aux-session-info">
+            <div class="aux-session-top">
+              <span class="aux-session-title truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+              <span class="gc-session-badge mono" title="${escapeHtml(s.conversationId)}">${escapeHtml(shortConversationId(s.conversationId))}</span>
+              ${activeCount > 0 ? `<span class="gc-stat-chip is-running mono">${escapeHtml(t(loc, 'globalPlanRunningTag', { count: activeCount }))}</span>` : ''}
+            </div>
+            <div class="aux-session-meta">
+              <span class="gc-stat-chip mono">${escapeHtml(turnsText)}</span>
+              ${s.latestCwd ? `<span class="gc-cwd mono truncate" title="${escapeHtml(s.latestCwd)}">${escapeHtml(s.latestCwd)}</span>` : ''}
+              ${timeStr ? `<span class="tiny mono">${escapeHtml(timeStr)}</span>` : ''}
+            </div>
+          </div>
+          <button type="button" class="dala-pill-cta dala-trans aux-bind-btn" data-bind-session="${escapeHtml(s.conversationId)}">${escapeHtml(t(loc, 'auxBindSessionBtn'))}</button>
+        </div>
+      `;
+    })
+    .join('');
+}
+
 function patchHomeHeader() {
   if (!state.mounted || !state.dashboard) return;
   const loc = getLocale();
-  const s = state.dashboard.settings || {};
+  const s = getEffectiveSettings();
   const stats = state.dashboard.reclaimStats || {};
   const codexStatus = state.dashboard.codexStatus || null;
   const plan = state.dashboard.activePlan;
   const workerStates = state.dashboard.workerStates || [];
+  const isConsole = state.surface === 'global' && state.globalRoute === 'console';
 
   const alerts = Array.isArray(codexStatus?.alerts) ? codexStatus.alerts : [];
   const hasDangerAlert = alerts.some((a) => a.severity === 'danger');
@@ -1506,19 +2404,55 @@ function patchHomeHeader() {
   patchHomeQuotaPill();
 
   // Policy summary hint in tab rail
+  const scopePrefix =
+    state.surface === 'aux_pane' && state.boundConversationId && state.dashboard.overrideActive
+      ? `${t(loc, 'policyScopeSessionTag')} · `
+      : '';
+  dom.homePolicyHint.classList.toggle(
+    'is-override',
+    Boolean(state.surface === 'aux_pane' && state.boundConversationId && state.dashboard.overrideActive),
+  );
   if (s.modelSelectionMode === 'agent_auto') {
-    const { slugs } = getEffectiveAgentAllowedSet();
-    dom.homePolicyHint.textContent = t(loc, 'readoutAgentAuto', { count: slugs.length });
+    const { slugs } = getEffectiveAgentAllowedSet(s);
+    dom.homePolicyHint.textContent = `${scopePrefix}${t(loc, 'readoutAgentAuto', { count: slugs.length })}`;
   } else {
     const mEntry = findCatalogModelBySlug(s.defaultCodexModel);
-    dom.homePolicyHint.textContent = t(loc, 'readoutGlobalFixed', {
+    dom.homePolicyHint.textContent = `${scopePrefix}${t(loc, 'readoutGlobalFixed', {
       model: mEntry?.displayName || s.defaultCodexModel || 'gpt-6.2-sol',
-    });
+    })}`;
+  }
+
+  if (isConsole) {
+    dom.homeTitle.textContent = t(loc, 'globalConsoleTitle');
+    dom.homeTitle.title = t(loc, 'globalConsoleTitle');
+    dom.stopAllArea.innerHTML = '';
+    dom.stopAllArea.dataset.sig = '';
+    const plans = getGlobalConsolePlans(state.dashboard);
+    const runningPlansCount = plans.filter(
+      (p) => Math.max(0, Number(p.runningCount || 0) - Number(p.stoppingCount || 0)) > 0,
+    ).length;
+    const stoppingOnlyPlansCount = plans.filter(
+      (p) =>
+        Math.max(0, Number(p.runningCount || 0) - Number(p.stoppingCount || 0)) === 0 &&
+        Number(p.stoppingCount || 0) > 0,
+    ).length;
+    const anyActive = runningPlansCount > 0 || stoppingOnlyPlansCount > 0;
+    dom.homeRunBadge.classList.toggle('is-running', anyActive);
+    dom.homeRunBadgeText.textContent =
+      runningPlansCount > 0 && stoppingOnlyPlansCount > 0
+        ? `${t(loc, 'globalConsoleActiveCount', { count: runningPlansCount })} · ${t(loc, 'globalConsoleStoppingCount', { count: stoppingOnlyPlansCount })}`
+        : runningPlansCount > 0
+          ? t(loc, 'globalConsoleActiveCount', { count: runningPlansCount })
+          : stoppingOnlyPlansCount > 0
+            ? t(loc, 'globalConsoleStoppingCount', { count: stoppingOnlyPlansCount })
+            : t(loc, 'globalConsoleBadge');
+    return;
   }
 
   if (!plan) {
-    dom.homeTitle.textContent = t(loc, 'brandTitle');
-    dom.homeTitle.title = t(loc, 'brandTitle');
+    dom.homeTitle.textContent =
+      state.surface === 'global' ? t(loc, 'globalConsoleTitle') : t(loc, 'brandTitle');
+    dom.homeTitle.title = dom.homeTitle.textContent;
     dom.stopAllArea.innerHTML = '';
     dom.stopAllArea.dataset.sig = '';
     dom.homeRunBadge.classList.remove('is-running');
@@ -1571,8 +2505,12 @@ function patchHomeHeader() {
       </span>
     `;
     document.getElementById('btn-stop-all-yes')?.addEventListener('click', () => {
+      if (!state.stopAllArmed) return;
       state.stopAllArmed = false;
-      stopWorkerAction(plan.id, null);
+      stopWorkerAction(plan.id, null, {
+        expectedConversationId: state.dashboard?.boundConversationId || null,
+        expectedSurface: state.surface,
+      });
     });
     document.getElementById('btn-stop-all-no')?.addEventListener('click', () => {
       state.stopAllArmed = false;
@@ -1583,13 +2521,74 @@ function patchHomeHeader() {
 
 function patchMonitorViews() {
   if (!state.mounted || !state.dashboard) return;
+  syncCardMounts();
+  patchGlobalDetailBar();
   patchGlobalPlanPicker();
+  patchConvPlanPicker();
   patchHomeHeader();
 
-  const plan = state.dashboard.activePlan;
-  const workerStates = state.dashboard.workerStates || [];
+  const sc = state.dashboard;
+  const plan = sc.activePlan;
+  const workerStates = sc.workerStates || [];
+
+  // Route 1: Left sidebar Global Console landing view
+  if (state.surface === 'global' && state.globalRoute === 'console') {
+    dom.globalConsole.hidden = false;
+    dom.auxUnboundCard.hidden = true;
+    dom.homeEmpty.hidden = true;
+    dom.homeBoard.hidden = true;
+    dom.homeTabBar.hidden = true;
+    patchGlobalConsole();
+    return;
+  }
+
+  dom.globalConsole.hidden = true;
+
+  // Route 2: Cold-opened unbound aux_pane (NEVER hides an already-present activePlan!)
+  const showAuxUnbound =
+    state.surface === 'aux_pane' &&
+    !state.boundConversationId &&
+    !plan &&
+    Boolean(sc.unboundSession);
+
+  if (showAuxUnbound) {
+    dom.auxUnboundCard.hidden = false;
+    dom.homeEmpty.hidden = true;
+    dom.homeBoard.hidden = true;
+    dom.homeTabBar.hidden = true;
+    patchAuxUnboundCard();
+    return;
+  }
+
+  dom.auxUnboundCard.hidden = true;
 
   if (!plan) {
+    const loc = getLocale();
+    const pinnedId = state.selectedPlanId || state.boundPlanId || null;
+    const remainingConvPlans =
+      state.surface === 'aux_pane' && sc.requestedPlanMissing && Array.isArray(sc.conversationPlans)
+        ? sc.conversationPlans.filter((p) => p?.id && p.id !== pinnedId)
+        : [];
+    if (remainingConvPlans.length > 0) {
+      dom.homeEmptyTitle.textContent = t(loc, 'auxMissingPlanTitle');
+      dom.homeEmptyHint.textContent = t(loc, 'auxMissingPlanHint', {
+        count: remainingConvPlans.length,
+      });
+      dom.btnEmptySwitchLatest.hidden = false;
+      dom.btnEmptySwitchLatest.textContent = t(loc, 'auxSwitchLatestPlanBtn');
+      dom.btnEmptySwitchLatest.dataset.targetPlanId = remainingConvPlans[0].id;
+    } else {
+      dom.homeEmptyTitle.textContent = t(
+        loc,
+        state.isGlobalView ? 'globalEmptyTitle' : 'workersEmptyTitle',
+      );
+      dom.homeEmptyHint.textContent = t(
+        loc,
+        state.isGlobalView ? 'globalEmptyHint' : 'workersEmptyHint',
+      );
+      dom.btnEmptySwitchLatest.hidden = true;
+      dom.btnEmptySwitchLatest.dataset.targetPlanId = '';
+    }
     dom.homeEmpty.hidden = false;
     dom.homeBoard.hidden = true;
     dom.homeTabBar.hidden = true;
@@ -1807,8 +2806,11 @@ function patchOverviewSubView(plan, workerStates) {
 // =========================================================================
 // TAB 2: LIVE FEED / AUTHENTIC NATIVE CONVERSATION WINDOW
 // =========================================================================
-function renderStepIcon(kind, ok, level) {
+function renderStepIcon(kind, ok, level, interrupted = false) {
   if (ok === null) return '<span class="spin-ring"></span>';
+  if (interrupted) {
+    return '<span class="step-icon-warn" style="color:var(--saffron);flex-shrink:0;">■</span>';
+  }
   if (kind === 'notice' || level === 'warn') {
     return '<span class="step-icon-warn" style="color:var(--saffron);flex-shrink:0;">⚠</span>';
   }
@@ -1899,7 +2901,8 @@ function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
                       turn.steps.length
                         ? turn.steps
                             .map((s) => {
-                              const isWarn = s.kind === 'notice' || s.level === 'warn';
+                              const isWarn =
+                                s.kind === 'notice' || s.level === 'warn' || Boolean(s.interrupted);
                               const isFail = !isWarn && s.ok === false;
                               const cardCls = isWarn ? ' is-warn' : isFail ? ' is-fail' : '';
                               const tsColor = isFail
@@ -1912,7 +2915,7 @@ function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
                           <div class="step-card${cardCls}">
                             <div class="step-card-top">
                               <div class="step-card-left">
-                                ${renderStepIcon(s.kind, s.ok, s.level)}
+                                ${renderStepIcon(s.kind, s.ok, s.level, Boolean(s.interrupted))}
                                 <span class="step-label" title="${escapeHtml(displayText)}">${escapeHtml(displayText)}</span>
                               </div>
                               <span class="tiny mono" style="flex-shrink:0;color:${tsColor};">${escapeHtml(formatShortTime(s.ts))}</span>
@@ -2077,14 +3080,16 @@ function patchFeedSubView(animateBody = false) {
     const eff = getWorkerEffectiveStatus(plan, activeSt);
     const isRun = normalizeAvatarStatus(eff) === 'running';
     const sc = statusPalette(eff);
-    const armed = state.stopSingleArmed === activeWorker.name;
+    const singleStopKey = `${plan.id}:${activeWorker.name}`;
+    const armed = state.stopSingleArmed === singleStopKey;
     const stopping =
-      state.stoppingKeys.has(`${plan.id}:${activeWorker.name}`) ||
+      state.stoppingKeys.has(singleStopKey) ||
       state.stoppingKeys.has(`${plan.id}:__all__`);
     const durTxt = activeSt?.lastDurationMs ? formatDurationMs(activeSt.lastDurationMs) : '';
     const tokTxt = formatWorkerTokens(activeSt, loc);
     const shortBranch = activeSt?.branch ? activeSt.branch.split('/').pop() : '';
-    const headSig = `single|${loc}|${plan.id}|${activeWorker.name}|${eff}|${armed}|${stopping}|${durTxt}|${tokTxt}|${Boolean(activeSt?.lastMessage)}`;
+    const lastMsg = activeSt?.lastMessage || '';
+    const headSig = `single|${loc}|${plan.id}|${activeWorker.name}|${eff}|${armed}|${stopping}|${durTxt}|${tokTxt}|${lastMsg.length}:${lastMsg.slice(-24)}`;
 
     if (dom.boardWindowHeader.dataset.sig !== headSig) {
       dom.boardWindowHeader.dataset.sig = headSig;
@@ -2106,7 +3111,7 @@ function patchFeedSubView(animateBody = false) {
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
             ${
-              activeSt?.lastMessage
+              lastMsg
                 ? `<button type="button" id="btn-single-copy" class="dala-ghost-pill dala-trans" style="padding:4px 10px;font-size:11.5px;">${escapeHtml(t(loc, 'detailCopyBtn'))}</button>`
                 : ''
             }
@@ -2128,13 +3133,20 @@ function patchFeedSubView(animateBody = false) {
       `;
 
       document.getElementById('btn-single-copy')?.addEventListener('click', () => {
-        if (!activeSt?.lastMessage) return;
-        copyTextToClipboard(activeSt.lastMessage).then((ok) => {
-          showToast(t(loc, ok ? 'toastOutputCopied' : 'toastCopyFailed'), ok ? 'info' : 'warn');
+        const freshSt = (state.dashboard?.workerStates || []).find(
+          (x) => x.workerName === activeWorker.name,
+        );
+        const textToCopy = freshSt?.lastMessage || '';
+        if (!textToCopy) return;
+        copyTextToClipboard(textToCopy).then((ok) => {
+          showToast(
+            t(getLocale(), ok ? 'toastOutputCopied' : 'toastCopyFailed'),
+            ok ? 'info' : 'warn',
+          );
         });
       });
       document.getElementById('btn-single-stop-arm')?.addEventListener('click', () => {
-        state.stopSingleArmed = activeWorker.name;
+        state.stopSingleArmed = singleStopKey;
         patchFeedSubView(false);
       });
       document.getElementById('btn-single-stop-no')?.addEventListener('click', () => {
@@ -2142,8 +3154,12 @@ function patchFeedSubView(animateBody = false) {
         patchFeedSubView(false);
       });
       document.getElementById('btn-single-stop-yes')?.addEventListener('click', () => {
+        if (state.stopSingleArmed !== singleStopKey) return;
         state.stopSingleArmed = null;
-        stopWorkerAction(plan.id, activeWorker.name);
+        stopWorkerAction(plan.id, activeWorker.name, {
+          expectedConversationId: state.dashboard?.boundConversationId || null,
+          expectedSurface: state.surface,
+        });
       });
     }
   }
@@ -2164,7 +3180,19 @@ function patchFeedStreamOnly(animateBody = false) {
   const streamSig = `${loc}|${plan.id}|${state.boardFilter}|${state.boardMode}|${[...state.expandedWorked].join(',')}|${[...state.expandedThoughts].join(',')}|${targetWorkers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
-      return `${w.name}:${st?.status || ''}:${st?.recentEvents?.length || 0}:${st?.turns?.length || 0}:${(st?.lastMessage || '').length}:${st?.currentActivity || ''}:${st?.error || st?.lastError || ''}`;
+      const evs = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
+      const firstEvTs = evs.length ? evs[0]?.ts || '' : '';
+      const lastEv = evs.length ? evs[evs.length - 1] : null;
+      const tailEvSig = lastEv
+        ? `${lastEv.ts || ''}|${lastEv.type || ''}|${lastEv.itemId || ''}|${String(lastEv.text || '').slice(-80)}`
+        : '';
+      const turns = Array.isArray(st?.turns) ? st.turns : [];
+      const lastTr = turns.length ? turns[turns.length - 1] : null;
+      const lastTrSig = lastTr
+        ? `${lastTr.turnIndex || turns.length}|${lastTr.status || ''}|${lastTr.completedAt || ''}|${(lastTr.response || '').length}|${lastTr.error || ''}`
+        : '';
+      const lastMsg = st?.lastMessage || '';
+      return `${w.name}:${st?.status || ''}:${evs.length}:${firstEvTs}:${tailEvSig}:${turns.length}:${lastTrSig}:${lastMsg.length}:${lastMsg.slice(-24)}:${st?.currentActivity || ''}:${st?.error || st?.lastError || ''}`;
     })
     .join('|')}`;
 
@@ -2235,17 +3263,20 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
       return effW === 'running' || effW === 'stopping';
     });
     const jumpW = failedW || runW || workers[0];
-    const footSig = `all|${loc}|${plan.id}|${jumpW?.name || ''}|${failedW ? 'f' : 'r'}`;
+    const jumpKind = failedW ? 'f' : runW ? 'r' : 'w';
+    const jumpKey = failedW ? 'feedJumpFailed' : runW ? 'feedJumpRunning' : 'feedJumpWorker';
+    const footSig = `all|${loc}|${plan.id}|${jumpW?.name || ''}|${jumpKind}`;
     if (dom.boardFooter.dataset.sig === footSig) return;
     dom.boardFooter.dataset.sig = footSig;
     dom.boardFooter.dataset.composerKey = '';
+    dom.boardFooter.dataset.draftKey = '';
     dom.boardFooter.innerHTML = `
       <div class="board-all-footer">
         <span>${escapeHtml(t(loc, 'feedAllFooterHint'))}</span>
         ${
           jumpW
             ? `<button type="button" id="btn-all-jump-worker" class="board-all-jump">${escapeHtml(
-                t(loc, failedW ? 'feedJumpFailed' : 'feedJumpRunning', { name: jumpW.name }),
+                t(loc, jumpKey, { name: jumpW.name }),
               )}</button>`
             : ''
         }
@@ -2259,7 +3290,23 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
 
   if (!activeWorker) return;
 
+  if (state.surface === 'global') {
+    const footSig = `global-ro|${loc}|${plan.id}|${activeWorker.name}`;
+    if (dom.boardFooter.dataset.sig === footSig) return;
+    dom.boardFooter.dataset.sig = footSig;
+    dom.boardFooter.dataset.composerKey = '';
+    dom.boardFooter.dataset.draftKey = '';
+    dom.boardFooter.innerHTML = `
+      <div class="board-all-footer">
+        <span>${escapeHtml(t(loc, 'globalDetailReadonlyHint', { name: activeWorker.name }))}</span>
+      </div>
+    `;
+    return;
+  }
+
   const key = `${plan.id}:${activeWorker.name}`;
+  const renderedCid = state.dashboard?.boundConversationId || null;
+  const composerKey = `${renderedCid || ''}:${key}`;
   const eff = getWorkerEffectiveStatus(plan, activeSt);
   const norm = normalizeAvatarStatus(eff);
   const isStopping = eff === 'stopping';
@@ -2303,8 +3350,9 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
         : t(loc, 'composerSendBtn');
 
   // Preserve mounted textarea in-place for the same worker so typing NEVER loses focus on 1.5s polls!
-  if (dom.boardFooter.dataset.composerKey !== key) {
-    dom.boardFooter.dataset.composerKey = key;
+  if (dom.boardFooter.dataset.composerKey !== composerKey) {
+    dom.boardFooter.dataset.composerKey = composerKey;
+    dom.boardFooter.dataset.draftKey = key;
     dom.boardFooter.dataset.sig = '';
     dom.boardFooter.innerHTML = `
       <div class="composer-wrap">
@@ -2334,13 +3382,13 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         if (sendBtn.dataset.canSend === '1' && ta.value.trim()) {
-          sendFollowupAction(plan.id, activeWorker.name);
+          sendFollowupAction(plan.id, activeWorker.name, renderedCid);
         }
       }
     });
     sendBtn.addEventListener('click', () => {
       if (sendBtn.dataset.canSend === '1' && ta.value.trim()) {
-        sendFollowupAction(plan.id, activeWorker.name);
+        sendFollowupAction(plan.id, activeWorker.name, renderedCid);
       }
     });
   }
@@ -2404,7 +3452,7 @@ function patchMembersSubView() {
 
       return `
         <div class="dala-surface member-card">
-          <div class="member-head dala-trans" data-toggle-member="${escapeHtml(w.name)}">
+          <div class="member-head dala-trans" data-toggle-member="${escapeHtml(w.name)}" role="button" tabindex="0" aria-expanded="${open ? 'true' : 'false'}">
             <div class="member-head-top">
               <div class="member-head-left">
                 <span class="caret-rot${open ? ' is-open' : ''}">›</span>
@@ -3103,13 +4151,75 @@ async function refreshCodexStatusAction(isManual = true) {
 // =========================================================================
 // SCREEN B: SETTINGS VIEW (Codex Status + Policy + Coupled Models + Reclaim)
 // =========================================================================
+function patchSettingsScopeBar() {
+  if (!state.mounted || !state.dashboard) return;
+  const loc = getLocale();
+  const sc = state.dashboard;
+  const showScopeBar =
+    state.screen === 'settings' &&
+    state.surface === 'aux_pane' &&
+    Boolean(state.boundConversationId);
+  dom.settingsScopeBar.hidden = !showScopeBar;
+
+  // Scope indicator pills on cards & locale (only shown in bound aux_pane Settings)
+  const scopeIsConv = isConversationSettingsScope();
+  const globalPillText = t(loc, 'scopePillGlobal');
+  const convPillText = t(loc, 'scopePillConv');
+
+  for (const el of [dom.tagScopeLocale, dom.tagScopeCodex, dom.tagScopeReclaim]) {
+    el.hidden = !showScopeBar;
+    if (showScopeBar) {
+      el.textContent = globalPillText;
+      el.className = 'scope-tag is-global';
+    }
+  }
+  for (const el of [dom.tagScopeApproval, dom.tagScopeModels]) {
+    el.hidden = !showScopeBar;
+    if (showScopeBar) {
+      el.textContent = scopeIsConv ? convPillText : globalPillText;
+      el.className = `scope-tag ${scopeIsConv ? 'is-conv' : 'is-global'}`;
+    }
+  }
+
+  if (!showScopeBar) return;
+
+  const overrideActive = Boolean(sc.overrideActive);
+  const overrideCount = Array.isArray(sc.overriddenKeys)
+    ? sc.overriddenKeys.length
+    : Object.keys(sc.settingsOverride || {}).length;
+
+  dom.settingsScopeBadge.className = `settings-scope-badge${overrideActive ? ' is-override' : ''}`;
+  dom.settingsScopeBadge.textContent = overrideActive
+    ? t(loc, 'settingsScopeOverrideBadge', { count: Math.max(1, overrideCount) })
+    : t(loc, 'settingsScopeInheritBadge');
+
+  const isGlobalTab = state.settingsScope !== 'conversation';
+  dom.btnScopeGlobal.className = `pill-seg-btn dala-trans${isGlobalTab ? ' active-iris' : ''}`;
+  dom.btnScopeGlobal.textContent = `${isGlobalTab ? '✓ ' : ''}${t(loc, 'settingsScopeGlobal')}`;
+  dom.btnScopeConversation.className = `pill-seg-btn dala-trans${!isGlobalTab ? ' active-iris' : ''}`;
+  dom.btnScopeConversation.textContent = `${!isGlobalTab ? '✓ ' : ''}${t(loc, 'settingsScopeConv')}`;
+
+  dom.btnResetConvOverrides.hidden = !overrideActive;
+  const renderedCid = sc.boundConversationId || null;
+  const canResetConv =
+    !state.switchingContext &&
+    Boolean(renderedCid) &&
+    renderedCid === state.boundConversationId;
+  dom.btnResetConvOverrides.dataset.lockedDisabled = canResetConv ? '0' : '1';
+  dom.btnResetConvOverrides.disabled = state.busy || !canResetConv;
+  dom.settingsScopeHint.textContent = isGlobalTab
+    ? t(loc, 'settingsScopeGlobalHint')
+    : t(loc, 'settingsScopeConvHint');
+}
+
 function patchSettingsView(animateModels = false) {
   if (!state.mounted || !state.dashboard) return;
   const loc = getLocale();
-  const s = state.dashboard.settings || {};
+  const s = getDisplayedSettings();
   const approval = s.defaultApprovalMode || 'confirm';
   const selection = s.modelSelectionMode || 'global_fixed';
 
+  patchSettingsScopeBar();
   patchCodexStatusCard();
 
   dom.btnApprovalConfirm.className = `pill-seg-btn dala-trans${approval === 'confirm' ? ' active-ok' : ''}`;
@@ -3137,7 +4247,7 @@ function patchModelsIncremental(animate = false) {
   }
 
   const allGroups = state.dashboard.catalog?.groups || [];
-  const s = state.dashboard.settings || {};
+  const s = getDisplayedSettings();
   if (!allGroups.length) {
     dom.modelsEmpty.textContent = t(loc, 'modelsEmpty');
     dom.modelsEmpty.hidden = false;
@@ -3152,7 +4262,7 @@ function patchModelsIncremental(animate = false) {
   const visibleGroup = allGroups.find((g) => !g.hidden);
   const hiddenGroup = allGroups.find((g) => g.hidden);
   const orderedGroups = [visibleGroup, hiddenGroup].filter(Boolean);
-  const { set: allowedSet, slugs: allowedSlugs, visibleCount } = getEffectiveAgentAllowedSet();
+  const { set: allowedSet, slugs: allowedSlugs, visibleCount } = getEffectiveAgentAllowedSet(s);
 
   const visibleModels = visibleGroup?.models || [];
   const hiddenModels = hiddenGroup?.models || [];
@@ -3204,13 +4314,21 @@ function patchModelsIncremental(animate = false) {
           </span>
           <span class="chip group-count-chip"></span>
         </button>
-        <div class="collapse-wrap${isOpen ? ' is-open' : ''}" aria-hidden="${isOpen ? 'false' : 'true'}">
+        <div class="collapse-wrap${isOpen ? ' is-open' : ''}" aria-hidden="${isOpen ? 'false' : 'true'}"${isOpen ? '' : ' inert'}>
           <div class="collapse-inner">
             <div class="group-rows"></div>
           </div>
         </div>
       `;
       dom.modelsGroupsList.appendChild(groupEl);
+    }
+
+    const groupOpen = state.openGroups.has(gKey);
+    const groupWrap = groupEl.querySelector('.collapse-wrap');
+    if (groupWrap) {
+      groupWrap.classList.toggle('is-open', groupOpen);
+      groupWrap.setAttribute('aria-hidden', groupOpen ? 'false' : 'true');
+      groupWrap.inert = !groupOpen;
     }
 
     groupEl.querySelector('.group-title-text').textContent = g.hidden
@@ -3327,7 +4445,7 @@ function patchModelsIncremental(animate = false) {
 function patchReclaimSettings() {
   if (!state.mounted || !state.dashboard) return;
   const loc = getLocale();
-  const s = state.dashboard.settings || {};
+  const s = getGlobalSettings();
   const stats = state.dashboard.reclaimStats || {
     reclaimableSessions: 0,
     reclaimableWorktrees: 0,
@@ -3361,7 +4479,7 @@ function patchReclaimSettings() {
   dom.btnRcAutoOff.className = `pill-seg-btn dala-trans${!autoOn ? ' active-iris' : ''}`;
 
   const ttlHours = Number(s.reclaimTtlHours) || 4;
-  dom.screenSettings.querySelectorAll('[data-reclaim-ttl]').forEach((btn) => {
+  dom.cardReclaim.querySelectorAll('[data-reclaim-ttl]').forEach((btn) => {
     const active = Number(btn.dataset.reclaimTtl) === ttlHours;
     btn.className = `pill-seg-btn dala-trans${active ? ' active-iris' : ''}`;
   });
@@ -3497,15 +4615,30 @@ async function runProactiveReclaim(mode = 'safe') {
   }
 }
 
-async function sendFollowupAction(planId, workerName) {
+async function sendFollowupAction(planId, workerName, expectedConversationId = undefined) {
+  if (!planId || !workerName || state.switchingContext || state.surface === 'global') return;
+  const sc = state.dashboard;
+  const activePlan = sc?.activePlan;
+  if (!activePlan || activePlan.id !== planId) return;
+  const renderedCid = sc.boundConversationId || null;
+  if (expectedConversationId !== undefined && renderedCid !== expectedConversationId) return;
+  if (state.boundConversationId && renderedCid && state.boundConversationId !== renderedCid) return;
+  if (
+    activePlan.conversationId &&
+    state.boundConversationId &&
+    activePlan.conversationId !== state.boundConversationId
+  ) {
+    return;
+  }
+  if (state.selectedPlanId && state.selectedPlanId !== planId) return;
+  const workers = Array.isArray(activePlan.workers) ? activePlan.workers : [];
+  if (!workers.some((w) => w.name === workerName)) return;
+
   const key = `${planId}:${workerName}`;
   if (state.sendingFollowups.has(key)) return;
-  const activePlan = state.dashboard?.activePlan;
-  if (activePlan?.id === planId) {
-    const curSt = (state.dashboard?.workerStates || []).find((x) => x.workerName === workerName);
-    const curEff = getWorkerEffectiveStatus(activePlan, curSt);
-    if (curEff === 'running' || curEff === 'stopping') return;
-  }
+  const curSt = (sc.workerStates || []).find((x) => x.workerName === workerName);
+  const curEff = getWorkerEffectiveStatus(activePlan, curSt);
+  if (curEff === 'running' || curEff === 'stopping') return;
   const draft = String(state.followupDrafts.get(key) || '').trim();
   if (!draft) return;
 
@@ -3520,7 +4653,7 @@ async function sendFollowupAction(planId, workerName) {
     if (res?.isError) throw new Error(res.content?.[0]?.text || 'Follow-up failed');
     state.followupDrafts.set(key, '');
     const ta = document.getElementById('native-composer-input');
-    if (ta && dom.boardFooter.dataset.composerKey === key) ta.value = '';
+    if (ta && dom.boardFooter.dataset.draftKey === key) ta.value = '';
     showToast(t(getLocale(), 'toastFollowupSent', { name: workerName }), 'success');
     await loadState(true);
   } catch (err) {
@@ -3531,7 +4664,36 @@ async function sendFollowupAction(planId, workerName) {
   }
 }
 
-async function stopWorkerAction(planId, workerName) {
+async function stopWorkerAction(planId, workerName, opts = {}) {
+  if (!planId || state.switchingContext) return;
+  const sc = state.dashboard;
+  if (!sc) return;
+  const { expectedConversationId, expectedSurface, fromGlobalConsole = false } = opts;
+  if (expectedSurface && state.surface !== expectedSurface) return;
+  if (fromGlobalConsole) {
+    if (state.surface !== 'global' || state.globalRoute !== 'console') return;
+    const plans = getGlobalConsolePlans(sc);
+    if (!plans.some((p) => p?.id === planId)) return;
+  } else {
+    const activePlan = sc.activePlan;
+    if (!activePlan || activePlan.id !== planId) return;
+    const renderedCid = sc.boundConversationId || null;
+    if (expectedConversationId !== undefined && renderedCid !== expectedConversationId) return;
+    if (state.boundConversationId && renderedCid && state.boundConversationId !== renderedCid) return;
+    if (
+      activePlan.conversationId &&
+      state.boundConversationId &&
+      activePlan.conversationId !== state.boundConversationId
+    ) {
+      return;
+    }
+    if (state.selectedPlanId && state.selectedPlanId !== planId) return;
+    if (workerName) {
+      const workers = Array.isArray(activePlan.workers) ? activePlan.workers : [];
+      if (!workers.some((w) => w.name === workerName)) return;
+    }
+  }
+
   const stopKey = `${planId}:${workerName || '__all__'}`;
   if (state.stoppingKeys.has(stopKey)) return;
   state.stoppingKeys.add(stopKey);
@@ -3546,8 +4708,15 @@ async function stopWorkerAction(planId, workerName) {
     });
     if (res?.isError) throw new Error(res.content?.[0]?.text || 'Stop failed');
     const loc = getLocale();
+    const hasPendingStop = Boolean(
+      res?.structuredContent?.stopped?.some((w) => w?.timedOut || w?.status === 'stopping'),
+    );
     showToast(
-      workerName ? t(loc, 'toastWorkerStopped', { name: workerName }) : t(loc, 'toastAllStopped'),
+      hasPendingStop
+        ? t(loc, 'statusStopping')
+        : workerName
+          ? t(loc, 'toastWorkerStopped', { name: workerName })
+          : t(loc, 'toastAllStopped'),
       'info',
     );
     await loadState(true);
@@ -3560,82 +4729,282 @@ async function stopWorkerAction(planId, workerName) {
 }
 
 async function saveSettingsPatch(patch, okMsgBuilder, animateModels = false) {
+  if (state.busy) return;
+  const patchKeys = Object.keys(patch || {});
+  const isConvPolicyPatch =
+    isConversationSettingsScope() &&
+    patchKeys.length > 0 &&
+    patchKeys.every((k) => CONVERSATION_OVERRIDABLE_KEYS.has(k));
+
+  const expectedSurface = state.surface;
+  const renderedCid = state.dashboard?.boundConversationId || null;
+  const expectedCid = isConvPolicyPatch ? renderedCid : state.boundConversationId || null;
+
+  if (isConvPolicyPatch) {
+    if (
+      state.switchingContext ||
+      expectedSurface !== 'aux_pane' ||
+      !renderedCid ||
+      renderedCid !== state.boundConversationId
+    ) {
+      return;
+    }
+  }
+
+  const saveToken = ++activeSaveToken;
+  setBusy(true);
+
+  // Preserve exact legacy payload (omit `scope`) whenever saving in Global scope or unbound!
+  const args = isConvPolicyPatch
+    ? {
+        scope: 'conversation',
+        conversationId: renderedCid,
+        ...patch,
+      }
+    : patch;
+
+  try {
+    const res = await app.callServerTool({
+      name: 'codex_set_settings',
+      arguments: args,
+    });
+    if (res?.isError) throw new Error(res.content?.[0]?.text || 'Save failed');
+
+    // Guard against cross-session / cross-surface stale save responses & suppress stale toasts
+    const currentCid = state.boundConversationId || null;
+    if (state.surface !== expectedSurface || currentCid !== expectedCid) {
+      return;
+    }
+
+    // Immediately invalidate any earlier in-flight loadState so it can never revert the new settings
+    dashboardRequestId++;
+
+    const refreshBoundSession =
+      !isConvPolicyPatch && state.surface === 'aux_pane' && Boolean(currentCid);
+
+    if (refreshBoundSession) {
+      await loadState(true);
+      if (state.surface !== expectedSurface || (state.boundConversationId || null) !== expectedCid) {
+        return;
+      }
+    } else {
+      const sc = res?.structuredContent;
+      if (sc && state.dashboard) {
+        if (sc.settings) state.dashboard.settings = sc.settings;
+        if (sc.effectiveSettings) {
+          state.dashboard.effectiveSettings = sc.effectiveSettings;
+        } else if (sc.settings && (isConvPolicyPatch || !state.dashboard.overrideActive)) {
+          state.dashboard.effectiveSettings = sc.settings;
+        }
+        if (sc.globalSettings) {
+          state.dashboard.globalSettings = sc.globalSettings;
+        } else if (!isConvPolicyPatch && sc.settings) {
+          state.dashboard.globalSettings = sc.settings;
+        }
+        if (Object.hasOwn(sc, 'settingsOverride')) {
+          state.dashboard.settingsOverride = sc.settingsOverride || {};
+        }
+        if (Object.hasOwn(sc, 'overrideActive')) {
+          state.dashboard.overrideActive = Boolean(sc.overrideActive);
+        }
+        if (Array.isArray(sc.overriddenKeys)) {
+          state.dashboard.overriddenKeys = sc.overriddenKeys;
+        }
+        if (sc.effectiveAgentAllowedModels) {
+          state.dashboard.effectiveAgentAllowedModels = sc.effectiveAgentAllowedModels;
+        }
+        patchStaticI18n();
+        patchSettingsView(animateModels);
+        patchMonitorViews();
+      }
+      loadState(true);
+    }
+
+    const loc = getLocale();
+    const baseMsg = typeof okMsgBuilder === 'function' ? okMsgBuilder(loc) : okMsgBuilder;
+    if (baseMsg) {
+      const msg = isConvPolicyPatch ? `${baseMsg}${t(loc, 'toastConvSavedSuffix')}` : baseMsg;
+      showToast(msg, 'success');
+    }
+  } catch (err) {
+    const currentCid = state.boundConversationId || null;
+    if (state.surface === expectedSurface && currentCid === expectedCid) {
+      showToast(t(getLocale(), 'toastSaveFailed', { error: err?.message || err }), 'error');
+    }
+  } finally {
+    if (saveToken === activeSaveToken) setBusy(false);
+  }
+}
+
+async function resetConversationOverridesAction() {
+  const expectedSurface = state.surface;
+  const renderedCid = state.dashboard?.boundConversationId || null;
+  if (
+    state.busy ||
+    state.switchingContext ||
+    expectedSurface !== 'aux_pane' ||
+    !renderedCid ||
+    renderedCid !== state.boundConversationId
+  ) {
+    return;
+  }
+  const saveToken = ++activeSaveToken;
   setBusy(true);
   try {
     const res = await app.callServerTool({
       name: 'codex_set_settings',
-      arguments: patch,
+      arguments: {
+        scope: 'conversation',
+        conversationId: renderedCid,
+        resetConversationOverrides: true,
+      },
     });
-    if (res?.isError) throw new Error(res.content?.[0]?.text || 'Save failed');
-    if (res?.structuredContent?.settings && state.dashboard) {
-      state.dashboard.settings = res.structuredContent.settings;
-      if (res.structuredContent.effectiveAgentAllowedModels) {
-        state.dashboard.effectiveAgentAllowedModels =
-          res.structuredContent.effectiveAgentAllowedModels;
-      }
-      patchStaticI18n();
-      patchSettingsView(animateModels);
-      patchMonitorViews();
+    if (res?.isError) throw new Error(res.content?.[0]?.text || 'Reset failed');
+
+    if (state.surface !== expectedSurface || (state.boundConversationId || null) !== renderedCid) {
+      return;
     }
-    const loc = getLocale();
-    const msg = typeof okMsgBuilder === 'function' ? okMsgBuilder(loc) : okMsgBuilder;
-    if (msg) showToast(msg, 'success');
+
+    // Immediately invalidate any earlier in-flight loadState so it can never revert the reset
+    dashboardRequestId++;
+
+    const sc = res?.structuredContent;
+    if (sc && state.dashboard) {
+      const nextEff = sc.effectiveSettings || sc.settings || state.dashboard.globalSettings;
+      if (nextEff) {
+        state.dashboard.settings = nextEff;
+        state.dashboard.effectiveSettings = nextEff;
+      }
+      if (sc.globalSettings) state.dashboard.globalSettings = sc.globalSettings;
+      state.dashboard.settingsOverride = sc.settingsOverride || {};
+      state.dashboard.overrideActive = Boolean(sc.overrideActive);
+      state.dashboard.overriddenKeys = Array.isArray(sc.overriddenKeys)
+        ? sc.overriddenKeys
+        : [];
+    }
+    state.settingsScope = 'global';
+    state.settingsScopeUserPicked = false;
+    patchStaticI18n();
+    patchSettingsView(true);
+    patchMonitorViews();
+    loadState(true);
+    showToast(t(getLocale(), 'toastConvOverridesReset'), 'success');
   } catch (err) {
-    showToast(t(getLocale(), 'toastSaveFailed', { error: err?.message || err }), 'error');
+    if (state.surface === expectedSurface && (state.boundConversationId || null) === renderedCid) {
+      showToast(t(getLocale(), 'toastSaveFailed', { error: err?.message || err }), 'error');
+    }
   } finally {
-    setBusy(false);
+    if (saveToken === activeSaveToken) setBusy(false);
   }
 }
 
 function patchAll() {
   mountShellOnce();
+  syncCardMounts();
   patchStaticI18n();
   patchSettingsView(false);
   patchMonitorViews();
 }
 
-function hasActiveRunningWork(sc) {
-  if (!sc?.activePlan) return false;
-  const workerStates = sc.workerStates || [];
+function isPlanSummaryActive(p) {
+  if (!p) return false;
   if (
-    workerStates.some(
-      (w) => w.status === 'running' || w.status === 'pending' || w.status === 'stopping',
-    )
+    Number(p.runningCount || 0) > 0 ||
+    Number(p.stoppingCount || 0) > 0 ||
+    Number(p.pendingCount || 0) > 0
   ) {
     return true;
   }
-  const workers = Array.isArray(sc.activePlan.workers) ? sc.activePlan.workers : [];
-  return workers.some((w) => {
-    const st = workerStates.find((x) => x.workerName === w.name);
-    const eff = getWorkerEffectiveStatus(sc.activePlan, st);
-    return eff === 'running' || eff === 'pending' || eff === 'stopping';
-  });
+  if (Array.isArray(p.workersSummary) && p.workersSummary.length > 0) {
+    if (
+      p.workersSummary.some(
+        (w) => w?.status === 'running' || w?.status === 'stopping' || w?.status === 'pending',
+      )
+    ) {
+      return true;
+    }
+    if (p.workersSummary.length >= Number(p.workerCount || 0)) {
+      return false;
+    }
+  }
+  if (p.status === 'launched') {
+    const total = Number(p.workerCount || 0);
+    const terminal =
+      Number(p.completedCount || 0) +
+      Number(p.failedCount || 0) +
+      Number(p.cancelledCount || 0) +
+      Number(p.interruptedCount || 0);
+    if (total > 0 && terminal < total) {
+      return true;
+    }
+  }
+  return false;
 }
 
-function scheduleSmartPoll() {
+function hasActiveRunningWork(sc) {
+  if (!sc) return false;
+  if (state.surface === 'global' && state.globalRoute === 'console') {
+    const plans = getGlobalConsolePlans(sc);
+    return plans.some(isPlanSummaryActive);
+  }
+  if (sc.activePlan) {
+    const workerStates = sc.workerStates || [];
+    if (
+      workerStates.some(
+        (w) => w.status === 'running' || w.status === 'pending' || w.status === 'stopping',
+      )
+    ) {
+      return true;
+    }
+    const workers = Array.isArray(sc.activePlan.workers) ? sc.activePlan.workers : [];
+    if (
+      workers.some((w) => {
+        const st = workerStates.find((x) => x.workerName === w.name);
+        const eff = getWorkerEffectiveStatus(sc.activePlan, st);
+        return eff === 'running' || eff === 'pending' || eff === 'stopping';
+      })
+    ) {
+      return true;
+    }
+  }
+  if (state.surface === 'aux_pane' && Array.isArray(sc.conversationPlans)) {
+    return sc.conversationPlans.some(isPlanSummaryActive);
+  }
+  return false;
+}
+
+function scheduleSmartPoll(delayMs = 1500) {
   if (state.pollTimer) {
     clearTimeout(state.pollTimer);
     state.pollTimer = null;
   }
-  // ZERO polling when idle! Only poll while workers in the displayed plan are actively running.
+  // ZERO polling when idle! Only poll while workers in the displayed view are actively running/stopping/pending.
   if (hasActiveRunningWork(state.dashboard)) {
-    state.pollTimer = setTimeout(() => loadState(true), 1500);
+    state.pollTimer = setTimeout(() => loadState(true), delayMs);
   }
 }
 
 function buildScopedArgs() {
-  const selectedPlanId =
-    state.selectedPlanId || (state.isGlobalView ? state.selectedGlobalPlanId : null);
+  if (state.surface === 'global') {
+    if (state.globalRoute === 'console') {
+      return { surface: 'global' };
+    }
+    const planId =
+      state.selectedPlanId || state.selectedGlobalPlanId || state.boundPlanId || null;
+    return planId ? { surface: 'global', planId } : { surface: 'global' };
+  }
+
+  const args = { surface: 'aux_pane' };
   if (state.boundConversationId) {
-    return selectedPlanId
-      ? { conversationId: state.boundConversationId, planId: selectedPlanId }
-      : { conversationId: state.boundConversationId };
+    args.conversationId = state.boundConversationId;
+    if (state.selectedPlanId) args.planId = state.selectedPlanId;
+    return args;
   }
+  const selectedPlanId = state.selectedPlanId || state.boundPlanId || null;
   if (selectedPlanId) {
-    return { planId: selectedPlanId };
+    args.planId = selectedPlanId;
   }
-  if (state.boundPlanId) return { planId: state.boundPlanId };
-  return {};
+  return args;
 }
 
 let dashboardRequestId = 0;
@@ -3646,24 +5015,50 @@ async function loadState(isSilent = false, isMissingFallback = false) {
       name: 'app_get_dashboard_state',
       arguments: buildScopedArgs(),
     });
+    if (requestId !== dashboardRequestId) return;
+    if (res?.isError) {
+      throw new Error(res.content?.[0]?.text || 'Dashboard sync failed');
+    }
     const sc = res?.structuredContent;
-    if (requestId !== dashboardRequestId || !sc) return;
+    if (!sc) {
+      throw new Error('Empty dashboard state response');
+    }
 
+    state.switchingContext = false;
+    state.consecutivePollErrors = 0;
     state.dashboard = sc;
-    if (!state.isGlobalView && sc.boundConversationId && !state.boundConversationId) {
+    if (state.surface === 'aux_pane' && sc.boundConversationId && !state.boundConversationId) {
       state.boundConversationId = sc.boundConversationId;
     }
+    if (!state.settingsScopeUserPicked) {
+      state.settingsScope =
+        state.surface === 'aux_pane' &&
+        state.boundConversationId &&
+        Boolean(sc.overrideActive)
+          ? 'conversation'
+          : 'global';
+    }
     if (sc.activePlan?.id) {
-      state.boundPlanId = sc.activePlan.id;
-      if (state.isGlobalView) {
-        state.selectedGlobalPlanId = sc.activePlan.id;
-        state.selectedPlanId = sc.activePlan.id;
+      if (state.surface === 'global') {
+        if (state.globalRoute === 'detail') {
+          state.boundPlanId = sc.activePlan.id;
+          state.selectedGlobalPlanId = sc.activePlan.id;
+          state.selectedPlanId = sc.activePlan.id;
+        }
+      } else {
+        state.boundPlanId = sc.activePlan.id;
       }
     }
 
-    // In left-sidebar Global View ONLY (strictly never aux_pane), recover cleanly when the
-    // selected plan was reclaimed by switching to the most recent remaining plan (with loop guard).
-    if (state.isGlobalView && sc.requestedPlanMissing && !sc.activePlan) {
+    // In left-sidebar Global Detail route ONLY (strictly never aux_pane), recover cleanly when the
+    // selected plan was reclaimed by switching to the most recent remaining plan (with loop guard),
+    // or returning cleanly to Global Console when no plans remain.
+    if (
+      state.surface === 'global' &&
+      state.globalRoute === 'detail' &&
+      sc.requestedPlanMissing &&
+      !sc.activePlan
+    ) {
       const stalePlanId =
         state.selectedPlanId || state.selectedGlobalPlanId || state.boundPlanId || null;
       state.selectedPlanId = null;
@@ -3673,13 +5068,10 @@ async function loadState(isSilent = false, isMissingFallback = false) {
       state.stopAllArmed = false;
       state.stopSingleArmed = null;
       state.expandedMembers.clear();
-      if (
-        !isMissingFallback &&
-        Array.isArray(sc.recentPlans) &&
-        sc.recentPlans.length > 0
-      ) {
+      const remaining = getGlobalConsolePlans(sc);
+      if (!isMissingFallback && remaining.length > 0) {
         const fallbackPlan =
-          sc.recentPlans.find((p) => p?.id && p.id !== stalePlanId) || null;
+          remaining.find((p) => p?.id && p.id !== stalePlanId) || null;
         if (fallbackPlan?.id) {
           state.selectedGlobalPlanId = fallbackPlan.id;
           state.selectedPlanId = fallbackPlan.id;
@@ -3687,21 +5079,9 @@ async function loadState(isSilent = false, isMissingFallback = false) {
           return;
         }
       }
-    }
-
-    // In left-sidebar global view, auto-select the most recent mission (unless an explicit plan was missing)
-    if (
-      state.isGlobalView &&
-      !sc.activePlan &&
-      !sc.requestedPlanMissing &&
-      Array.isArray(sc.recentPlans) &&
-      sc.recentPlans.length > 0 &&
-      sc.recentPlans[0].id !== state.selectedPlanId
-    ) {
-      state.selectedGlobalPlanId = sc.recentPlans[0].id;
-      state.selectedPlanId = sc.recentPlans[0].id;
-      await loadState(true, isMissingFallback);
-      return;
+      if (remaining.length === 0) {
+        state.globalRoute = 'console';
+      }
     }
 
     patchAll();
@@ -3718,8 +5098,16 @@ async function loadState(isSilent = false, isMissingFallback = false) {
       refreshCodexStatusAction(false);
     }
   } catch (err) {
-    if (requestId === dashboardRequestId && !isSilent) {
-      showToast(t(getLocale(), 'toastSyncFailed', { error: err?.message || err }), 'error');
+    if (requestId === dashboardRequestId) {
+      state.switchingContext = false;
+      if (!isSilent) {
+        showToast(t(getLocale(), 'toastSyncFailed', { error: err?.message || err }), 'error');
+      }
+      if (hasActiveRunningWork(state.dashboard)) {
+        state.consecutivePollErrors = Math.min(state.consecutivePollErrors + 1, 5);
+        const retryDelayMs = Math.min(10000, 1500 * Math.pow(2, state.consecutivePollErrors - 1));
+        scheduleSmartPoll(retryDelayMs);
+      }
     }
   }
 }
@@ -3733,21 +5121,62 @@ document.addEventListener('visibilitychange', () => {
 app.ontoolinput = ({ arguments: args }) => {
   state.sawToolInput = true;
   state.toolInputHadPlanId = Boolean(args?.planId);
-  if (args?.conversationId) {
-    if (state.boundConversationId && state.boundConversationId !== args.conversationId) {
-      state.selectedPlanId = null;
-      state.boundPlanId = null;
+  let contextChanged = false;
+
+  if (args && Object.hasOwn(args, 'conversationId')) {
+    const rawCid = args.conversationId;
+    const cleanCid = typeof rawCid === 'string' ? rawCid.trim() : '';
+    if (rawCid === null || rawCid === '') {
+      if (
+        state.hostDeclaredSurface !== 'global' &&
+        (state.boundConversationId !== null || state.selectedPlanId !== null || state.boundPlanId !== null)
+      ) {
+        activeSaveToken++;
+        setBusy(false);
+        state.boundConversationId = null;
+        state.selectedPlanId = null;
+        state.boundPlanId = null;
+        state.boardFilter = 'all';
+        state.settingsScopeUserPicked = false;
+        state.settingsScope = 'global';
+        contextChanged = true;
+      }
+    } else if (cleanCid && state.hostDeclaredSurface !== 'global') {
+      if (state.boundConversationId !== cleanCid) {
+        activeSaveToken++;
+        setBusy(false);
+        state.selectedPlanId = null;
+        state.boundPlanId = null;
+        state.boardFilter = 'all';
+        state.settingsScopeUserPicked = false;
+        contextChanged = true;
+      }
+      state.boundConversationId = cleanCid;
+      applySurfaceState('aux_pane');
     }
-    state.boundConversationId = args.conversationId;
-    state.isGlobalView = false;
-    document.body.classList.remove('is-global-view');
   }
+
   if (args?.planId) {
+    if (state.selectedPlanId !== args.planId || state.boundPlanId !== args.planId) {
+      state.boardFilter = 'all';
+      contextChanged = true;
+    }
     state.selectedPlanId = args.planId;
     state.boundPlanId = args.planId;
-  } else if (args?.conversationId) {
+    if (state.surface === 'global') {
+      state.selectedGlobalPlanId = args.planId;
+      state.globalRoute = 'detail';
+    }
+  } else if (args?.conversationId && state.hostDeclaredSurface !== 'global') {
+    if (state.selectedPlanId !== null) contextChanged = true;
     state.selectedPlanId = null;
   }
+
+  if (contextChanged) {
+    state.switchingContext = true;
+    clearTransientMonitorContext();
+  }
+
   state.requestedTab = args?.tab || null;
   if (args?.tab === 'models') {
     state.userPickedScreen = true;
@@ -3760,21 +5189,64 @@ app.ontoolinput = ({ arguments: args }) => {
 
 app.ontoolresult = (result) => {
   const sc = result?.structuredContent;
-  if (sc?.conversationId) {
-    if (state.boundConversationId && state.boundConversationId !== sc.conversationId) {
-      if (!state.toolInputHadPlanId) state.selectedPlanId = null;
-      state.boundPlanId = null;
+  let contextChanged = false;
+
+  if (sc && Object.hasOwn(sc, 'conversationId')) {
+    const rawCid = sc.conversationId;
+    const cleanCid = typeof rawCid === 'string' ? rawCid.trim() : '';
+    if (rawCid === null || rawCid === '') {
+      if (
+        state.hostDeclaredSurface !== 'global' &&
+        (state.boundConversationId !== null || state.selectedPlanId !== null || state.boundPlanId !== null)
+      ) {
+        activeSaveToken++;
+        setBusy(false);
+        state.boundConversationId = null;
+        state.selectedPlanId = null;
+        state.boundPlanId = null;
+        state.boardFilter = 'all';
+        state.settingsScopeUserPicked = false;
+        state.settingsScope = 'global';
+        contextChanged = true;
+      }
+    } else if (cleanCid && state.hostDeclaredSurface !== 'global') {
+      if (state.boundConversationId !== cleanCid) {
+        activeSaveToken++;
+        setBusy(false);
+        if (!state.toolInputHadPlanId) state.selectedPlanId = null;
+        state.boundPlanId = null;
+        state.boardFilter = 'all';
+        state.settingsScopeUserPicked = false;
+        contextChanged = true;
+      }
+      state.boundConversationId = cleanCid;
+      applySurfaceState('aux_pane');
     }
-    state.boundConversationId = sc.conversationId;
-    state.isGlobalView = false;
-    document.body.classList.remove('is-global-view');
   }
+
   if (sc?.planId) {
+    if (state.boundPlanId !== sc.planId) {
+      contextChanged = true;
+    }
     state.boundPlanId = sc.planId;
     if (!state.sawToolInput || state.toolInputHadPlanId) {
+      if (state.selectedPlanId !== sc.planId) {
+        state.boardFilter = 'all';
+        contextChanged = true;
+      }
       state.selectedPlanId = sc.planId;
+      if (state.surface === 'global') {
+        state.selectedGlobalPlanId = sc.planId;
+        state.globalRoute = 'detail';
+      }
     }
   }
+
+  if (contextChanged) {
+    state.switchingContext = true;
+    clearTransientMonitorContext();
+  }
+
   state.sawToolInput = false;
   state.toolInputHadPlanId = false;
   // Only jump to Settings when the caller EXPLICITLY requested tab="models"
@@ -3796,6 +5268,80 @@ app.onhostcontextchanged = (ctx) => {
     applyThemeToDocument(ctx.theme);
   }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+
+  const explicitSurface = normalizeSurface(ctx?.surface || ctx?.entrypoint);
+  const hostCidPatch = extractConversationIdPatchFromHostContext(ctx);
+  let shouldReload = false;
+  let contextChanged = false;
+
+  if (explicitSurface) {
+    state.hostDeclaredSurface = explicitSurface;
+    if (explicitSurface !== state.surface) {
+      activeSaveToken++;
+      setBusy(false);
+      applySurfaceState(explicitSurface);
+      state.selectedPlanId = null;
+      state.selectedGlobalPlanId = null;
+      state.boundPlanId = null;
+      state.boardFilter = 'all';
+      state.settingsScopeUserPicked = false;
+      state.settingsScope = 'global';
+      if (explicitSurface === 'global') {
+        state.boundConversationId = null;
+        state.globalRoute = 'console';
+      }
+      contextChanged = true;
+      shouldReload = true;
+    }
+  }
+
+  const lockedToGlobal =
+    explicitSurface === 'global' || state.hostDeclaredSurface === 'global';
+
+  if (!lockedToGlobal && hostCidPatch.present) {
+    if (hostCidPatch.value === null) {
+      // Explicit conversationId: null -> unbind & clear stale plan/activePlan
+      if (
+        state.boundConversationId !== null ||
+        state.selectedPlanId !== null ||
+        state.boundPlanId !== null ||
+        state.dashboard?.activePlan
+      ) {
+        activeSaveToken++;
+        setBusy(false);
+        state.boundConversationId = null;
+        state.selectedPlanId = null;
+        state.selectedGlobalPlanId = null;
+        state.boundPlanId = null;
+        state.boardFilter = 'all';
+        state.settingsScopeUserPicked = false;
+        state.settingsScope = 'global';
+        contextChanged = true;
+        shouldReload = true;
+      }
+    } else if (hostCidPatch.value !== state.boundConversationId || state.surface !== 'aux_pane') {
+      activeSaveToken++;
+      setBusy(false);
+      state.boundConversationId = hostCidPatch.value;
+      state.selectedPlanId = null;
+      state.selectedGlobalPlanId = null;
+      state.boundPlanId = null;
+      state.boardFilter = 'all';
+      state.settingsScopeUserPicked = false;
+      applySurfaceState('aux_pane');
+      contextChanged = true;
+      shouldReload = true;
+    }
+  }
+
+  if (contextChanged) {
+    state.switchingContext = true;
+    clearTransientMonitorContext();
+  }
+
+  if (shouldReload && state.mounted) {
+    loadState(true);
+  }
 };
 
 async function init() {
@@ -3809,9 +5355,30 @@ async function init() {
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
   const caps = app.getHostCapabilities() || {};
-  state.isGlobalView =
-    !state.boundConversationId && !caps.message && !caps.updateModelContext;
-  document.body.classList.toggle('is-global-view', state.isGlobalView);
+  const explicitSurface = normalizeSurface(ctx?.surface || ctx?.entrypoint);
+  if (explicitSurface) {
+    state.hostDeclaredSurface = explicitSurface;
+  }
+  const hostCidPatch = extractConversationIdPatchFromHostContext(ctx);
+  if (explicitSurface === 'global') {
+    state.boundConversationId = null;
+  } else if (hostCidPatch.present) {
+    if (hostCidPatch.value === null) {
+      state.boundConversationId = null;
+    } else if (!state.boundConversationId) {
+      state.boundConversationId = hostCidPatch.value;
+    }
+  }
+
+  const detectedSurface =
+    explicitSurface ||
+    (Boolean(state.boundConversationId || caps.message || caps.updateModelContext)
+      ? 'aux_pane'
+      : 'global');
+  applySurfaceState(detectedSurface);
+  if (state.surface === 'global') {
+    state.globalRoute = state.selectedPlanId || state.boundPlanId ? 'detail' : 'console';
+  }
 
   await loadState(false);
 }

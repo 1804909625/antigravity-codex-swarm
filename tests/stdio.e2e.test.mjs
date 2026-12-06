@@ -238,7 +238,7 @@ test('browser + stdio: card approval starts the real SDK, then panel Ctrl+Enter 
     await card.frame.locator('#btn-approve-launch').click();
     await card.frame.locator('.inline-dialog.readonly').waitFor();
     assert.deepEqual(card.calls.filter(c => c.name === 'codex_plan_approve').map(c => c.arguments),
-      [{ planId: roster.id, decision: 'approve', actor: 'user', launch: true }]);
+      [{ planId: roster.id, decision: 'approve', actor: 'user', launch: true, expectedUpdatedAt: roster.updatedAt }]);
     assert.equal((await wait(roster.id)).status, 'completed');
     const { app: panel } = await mountResult('open_codex_swarm_panel', { conversationId: cid, planId: roster.id, tab: 'swarm' });
     await panel.frame.getByText('Validate UI to worker', { exact: true }).waitFor();

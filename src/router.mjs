@@ -89,6 +89,48 @@ function getRoleOverrideEffort(override, modelEntry, catalog = null) {
   return pickNearestEffort(modelEntry, rawEff);
 }
 
+/**
+ * Summarize configured roleOverrides normalized against the active catalog so
+ * codex_list_models displays the exact same effort-lock precedence as router.mjs
+ * (roleOverrides > agentModelEfforts > requested/role default when role/model matches).
+ */
+export function summarizeRoleOverrides(settings = DEFAULT_SETTINGS, catalog = null) {
+  const raw = settings?.roleOverrides;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  const entries = [];
+  for (const [rawRole, ov] of Object.entries(raw)) {
+    if (!ov || typeof ov !== 'object' || Array.isArray(ov)) continue;
+    const role = String(rawRole || '').trim().toLowerCase();
+    if (!role) continue;
+    const modelEntry = ov.model && catalog ? findCodexModel(catalog, ov.model) : null;
+    const model = modelEntry ? modelEntry.slug : ov.model ? String(ov.model).trim() : null;
+    const rawEff = String(ov.reasoningEffort || '').trim().toLowerCase();
+    const reasoningEffort =
+      rawEff && rawEff !== AUTO_EFFORT
+        ? modelEntry
+          ? pickNearestEffort(modelEntry, rawEff)
+          : rawEff
+        : null;
+    const serviceTier = ov.serviceTier
+      ? String(ov.serviceTier).trim().toLowerCase()
+      : null;
+    if (!model && !reasoningEffort && !serviceTier) continue;
+    entries.push({
+      role,
+      model,
+      reasoningEffort,
+      serviceTier,
+      matchesModel(targetModelEntry) {
+        return roleOverrideMatchesModel(ov, targetModelEntry, catalog);
+      },
+      resolveEffortForModel(targetModelEntry) {
+        return getRoleOverrideEffort(ov, targetModelEntry, catalog);
+      },
+    });
+  }
+  return entries;
+}
+
 export function resolveEffortForAgentModel(
   modelEntry,
   {
@@ -737,8 +779,8 @@ export function resolveWorkerDraft(
       rationale:
         effortSource === 'role_override'
           ? draft.rationale || autoPicked.rationale
-          : effortLocked
-            ? `${draft.rationale || autoPicked.rationale} (fixed effort=${finalEffort})`
+          : effortLocked && draft.rationale
+            ? `${draft.rationale} (fixed effort=${finalEffort})`
             : draft.rationale || autoPicked.rationale,
     },
     warnings: [],

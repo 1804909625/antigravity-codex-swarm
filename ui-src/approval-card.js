@@ -12,7 +12,7 @@ import {
   renderRosterEditorRows,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm Approval', version: '2.5.1' }, {});
+const app = new App({ name: 'Codex Swarm Approval', version: '2.6.0' }, {});
 
 const state = {
   planId: null,
@@ -32,10 +32,12 @@ const state = {
   savePromise: null,
   queuedSave: false,
   lastRenderedStatus: null,
+  renderedUpdatedAt: null,
   rejectOpen: false,
   rejectDraft: '',
   submitting: null, // null | 'approve' | 'reject'
   actionError: '',
+  loadError: '',
 };
 
 function getLocale() {
@@ -120,6 +122,7 @@ function syncDraft(plan) {
     ...w,
     ownedPaths: Array.isArray(w.ownedPaths) ? [...w.ownedPaths] : [],
   }));
+  state.renderedUpdatedAt = plan?.updatedAt || null;
 }
 
 function updateSyncNoteDom() {
@@ -176,6 +179,8 @@ async function persistDraftNow() {
       if (res?.structuredContent?.plan && state.dashboard) {
         if (!state.planId || res.structuredContent.plan.id === state.planId) {
           state.dashboard.activePlan = res.structuredContent.plan;
+          state.renderedUpdatedAt =
+            res.structuredContent.plan.updatedAt || state.renderedUpdatedAt;
         }
       }
       state.syncStatus = 'saved';
@@ -242,16 +247,42 @@ async function pollPlanStatus() {
       arguments: { planId: state.planId },
     });
     const sc = res?.structuredContent;
-    if (sc && (sc.status === null || sc.missing === true || (sc.status && sc.status !== 'awaiting_approval'))) {
+    if (
+      sc &&
+      (sc.status === null ||
+        sc.missing === true ||
+        sc.requestedPlanMissing === true ||
+        (sc.status && sc.status !== 'awaiting_approval'))
+    ) {
       await refresh(state.planId, false);
       return;
     }
-    if (
-      sc?.locale &&
-      normalizeLocale(sc.locale) !== normalizeLocale(state.dashboard?.settings?.locale)
-    ) {
+    const remoteUpdatedAt = sc?.updatedAt || null;
+    const revisionChanged = Boolean(
+      remoteUpdatedAt &&
+        state.renderedUpdatedAt &&
+        remoteUpdatedAt !== state.renderedUpdatedAt,
+    );
+    const remoteLocale = sc?.locale ? normalizeLocale(sc.locale) : null;
+    const curDashLocale = state.dashboard?.settings?.locale
+      ? normalizeLocale(state.dashboard.settings.locale)
+      : null;
+    const localeChanged = Boolean(remoteLocale && remoteLocale !== curDashLocale);
+
+    if (revisionChanged && !state.dirty && !state.saveInFlight && !state.debounceTimer) {
       await refresh(state.planId, true);
       return;
+    }
+    if (localeChanged) {
+      if (state.dashboard) {
+        state.dashboard = {
+          ...state.dashboard,
+          settings: { ...(state.dashboard.settings || {}), locale: remoteLocale },
+        };
+      }
+      state.lastDashboardLocale = remoteLocale;
+      state.localeOverride = null;
+      rerenderPreservingFocus();
     }
   } catch {
     // Transient error: retry on next tick
@@ -268,13 +299,21 @@ async function refresh(planId = state.planId, isBackground = false) {
       name: 'app_get_dashboard_state',
       arguments: { planId },
     });
+    if (requestId !== refreshRequestId) return;
+    if (res?.isError) {
+      throw new Error(res.content?.[0]?.text || 'Failed to load plan');
+    }
     const sc = res?.structuredContent;
-    if (requestId !== refreshRequestId || !sc) return;
+    if (!sc) {
+      throw new Error('Empty dashboard response');
+    }
     if (state.planId && planId !== state.planId) return;
 
+    state.loadError = '';
     const prevEffectiveLocale = getLocale();
     const prevStatus = state.dashboard?.activePlan?.status;
     const prevUnavailable = state.planUnavailable;
+    const prevUpdatedAt = state.renderedUpdatedAt;
 
     const nextDashLocale = sc.settings?.locale ? normalizeLocale(sc.settings.locale) : null;
     if (nextDashLocale && state.lastDashboardLocale && nextDashLocale !== state.lastDashboardLocale) {
@@ -290,21 +329,25 @@ async function refresh(planId = state.planId, isBackground = false) {
     );
     const unavailable = Boolean(sc.requestedPlanMissing || !rawNextPlan || planMismatch);
     const nextPlan = unavailable ? null : rawNextPlan;
+    const nextUpdatedAt = nextPlan?.updatedAt || null;
 
     const statusChanged = prevStatus !== nextPlan?.status || prevUnavailable !== unavailable;
+    const revisionChanged = Boolean(
+      !unavailable && nextUpdatedAt && prevUpdatedAt && nextUpdatedAt !== prevUpdatedAt,
+    );
     const nextEffectiveLocale = state.localeOverride
       ? normalizeLocale(state.localeOverride)
       : nextDashLocale || state.hostLocale || normalizeLocale(null);
     const localeChanged = prevEffectiveLocale !== nextEffectiveLocale;
 
-    // Never disrupt active typing or open reject drawer during background poll unless status settled or locale changed
+    // Never disrupt active typing or open reject drawer during background poll unless status settled, roster revised (when clean), or locale changed
     const activeEl = document.activeElement;
     const isEditing =
       isBackground &&
       (state.rejectOpen ||
         (activeEl && ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl.tagName)));
 
-    if (isBackground && !statusChanged && !localeChanged) {
+    if (isBackground && !statusChanged && !localeChanged && !revisionChanged) {
       scheduleStatusPoll();
       return;
     }
@@ -319,13 +362,14 @@ async function refresh(planId = state.planId, isBackground = false) {
         clearTimeout(state.debounceTimer);
         state.debounceTimer = null;
       }
+      state.renderedUpdatedAt = null;
       state.rejectOpen = false;
       state.submitting = null;
       render();
       return;
     }
 
-    if (!isBackground || statusChanged) {
+    if (!isBackground || statusChanged || revisionChanged) {
       if (!state.dirty && !state.saveInFlight && !state.debounceTimer) {
         syncDraft(nextPlan);
       }
@@ -336,14 +380,19 @@ async function refresh(planId = state.planId, isBackground = false) {
 
     if (statusChanged) {
       render();
-    } else if (localeChanged) {
+    } else if (revisionChanged || localeChanged) {
       rerenderPreservingFocus();
     } else if (!isEditing) {
       render();
     }
     scheduleStatusPoll();
-  } catch {
-    if (requestId === refreshRequestId && !isBackground) render();
+  } catch (err) {
+    if (requestId === refreshRequestId && !isBackground) {
+      if (!getMatchedPlan() && !isPinnedPlanUnavailable()) {
+        state.loadError = err?.message || String(err);
+      }
+      render();
+    }
     scheduleStatusPoll();
   }
 }
@@ -385,22 +434,45 @@ async function handleApproveAndLaunch() {
     }
 
     // 2. Approve and immediately launch all Codex workers (<1s non-blocking)
+    const approveArgs = {
+      planId: plan.id,
+      decision: 'approve',
+      actor: 'user',
+      launch: true,
+    };
+    if (state.renderedUpdatedAt) {
+      approveArgs.expectedUpdatedAt = state.renderedUpdatedAt;
+    }
     const res = await app.callServerTool({
       name: 'codex_plan_approve',
-      arguments: {
-        planId: plan.id,
-        decision: 'approve',
-        actor: 'user',
-        launch: true,
-      },
+      arguments: approveArgs,
     });
     if (res?.structuredContent?.requestedPlanMissing) {
       state.submitting = null;
       await refresh(state.planId, false);
       return;
     }
+    const errText = String(res?.content?.[0]?.text || '');
+    const isRevisionConflict =
+      res?.structuredContent?.errorCode === 'PLAN_REVISION_CONFLICT' ||
+      res?.structuredContent?.code === 'PLAN_REVISION_CONFLICT' ||
+      errText.includes('PLAN_REVISION_CONFLICT');
+    if (isRevisionConflict) {
+      state.submitting = null;
+      state.dirty = false;
+      if (state.debounceTimer) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
+      await refresh(state.planId, false);
+      if (getMatchedPlan()?.status === 'awaiting_approval') {
+        state.actionError = t(getLocale(), 'cardRevisionConflict');
+        render();
+      }
+      return;
+    }
     if (res?.isError) {
-      throw new Error(res.content?.[0]?.text || 'Approve & launch failed');
+      throw new Error(errText || 'Approve & launch failed');
     }
 
     const returnedPlan = res?.structuredContent?.plan;
@@ -418,6 +490,7 @@ async function handleApproveAndLaunch() {
 
     const updatedPlan = returnedPlan || { ...plan, status: 'launched' };
     if (state.dashboard) state.dashboard.activePlan = updatedPlan;
+    state.renderedUpdatedAt = updatedPlan.updatedAt || state.renderedUpdatedAt;
     state.rejectOpen = false;
     state.submitting = null;
     render();
@@ -632,6 +705,29 @@ function render() {
 
   const plan = getMatchedPlan();
   if (!plan) {
+    if (state.loadError) {
+      root.innerHTML = `
+        <div class="inline-shell">
+          <div class="done-strip" role="alert">
+            <span class="sync-note error">${escapeHtml(t(loc, 'cardLoadError', { error: state.loadError }))}</span>
+            <button type="button" id="btn-card-retry" class="dala-ghost-pill dala-trans" style="padding:4px 12px;">${escapeHtml(t(loc, 'cardRetryBtn'))}</button>
+          </div>
+        </div>
+      `;
+      document.getElementById('btn-card-retry')?.addEventListener('click', () => {
+        state.loadError = '';
+        render();
+        if (state.planId) {
+          refresh(state.planId, false);
+        } else {
+          init().catch((err) => {
+            state.loadError = err?.message || String(err);
+            render();
+          });
+        }
+      });
+      return;
+    }
     root.innerHTML = `<div class="inline-shell"><div class="done-strip"><span class="tiny">${escapeHtml(t(loc, 'cardLoading'))}</span></div></div>`;
     return;
   }
@@ -855,10 +951,12 @@ app.ontoolresult = (result) => {
   if (incomingPlanId) {
     state.planId = incomingPlanId;
     state.planUnavailable = false;
+    state.loadError = '';
     if (plan) {
       syncDraft(plan);
     } else {
       state.draftWorkers = [];
+      state.renderedUpdatedAt = null;
     }
     refresh(incomingPlanId, false);
   }
@@ -903,4 +1001,7 @@ async function init() {
   if (state.planId) await refresh(state.planId, false);
 }
 
-init().catch(() => {});
+init().catch((err) => {
+  state.loadError = err?.message || String(err);
+  render();
+});

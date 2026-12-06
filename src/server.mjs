@@ -21,9 +21,16 @@ import {
   normalizeSlugList,
   resolveAgentAllowedPool,
   resolveWorkerDraft,
+  summarizeRoleOverrides,
   validateWorkerName,
 } from './router.mjs';
-import { CodexSwarmStore, normalizeConversationId } from './store.mjs';
+import {
+  CodexSwarmStore,
+  CONVERSATION_OVERRIDABLE_KEYS,
+  normalizeConversationId,
+} from './store.mjs';
+
+const CONVERSATION_OVERRIDABLE_SET = new Set(CONVERSATION_OVERRIDABLE_KEYS);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,25 +64,81 @@ export function extractConversationId(args, extra) {
     extra?.requestInfo?.headers && typeof extra.requestInfo.headers === 'object'
       ? extra.requestInfo.headers
       : {};
-  // Trusted host metadata ALWAYS takes precedence over caller-supplied args.conversationId
-  const trustedCandidates = [
+  const agyContext =
+    meta['com.google.antigravity/context'] &&
+    typeof meta['com.google.antigravity/context'] === 'object'
+      ? meta['com.google.antigravity/context']
+      : null;
+  const agyConversation =
+    meta['com.google.antigravity/conversation'] &&
+    typeof meta['com.google.antigravity/conversation'] === 'object'
+      ? meta['com.google.antigravity/conversation']
+      : null;
+  // Explicit trusted host conversation metadata has highest priority,
+  // followed by explicit caller-supplied args.conversationId.
+  // Generic transport/host sessionId fallbacks are only consulted when neither
+  // an explicit conversationId nor a surface-scoped dashboard request is present
+  // (preventing shared sessionId from overriding explicit conversationId or mis-binding cold aux_pane).
+  const trustedExplicitCandidates = [
     meta.conversationId,
+    meta.conversation_id,
     meta['com.google.antigravity/conversationId'],
+    meta['com.google.antigravity/conversation_id'],
     meta['antigravity/conversationId'],
-    meta.sessionId,
+    agyContext?.conversationId,
+    agyConversation?.id,
+    agyConversation?.conversationId,
     headers.conversationId,
     headers['com.google.antigravity/conversationId'],
     headers['antigravity/conversationId'],
     headers['x-conversation-id'],
     headers['X-Conversation-Id'],
-    headers.sessionId,
-    extra?.sessionId,
   ];
-  for (const c of trustedCandidates) {
+  for (const c of trustedExplicitCandidates) {
     const clean = normalizeConversationId(c);
     if (clean) return clean;
   }
-  return normalizeConversationId(args?.conversationId);
+  const explicitArg = normalizeConversationId(args?.conversationId);
+  if (explicitArg) return explicitArg;
+
+  if (args?.surface === 'aux_pane' || args?.surface === 'global') {
+    return '';
+  }
+
+  const sessionFallbackCandidates = [
+    meta.sessionId,
+    headers.sessionId,
+    extra?.sessionId,
+  ];
+  for (const c of sessionFallbackCandidates) {
+    const clean = normalizeConversationId(c);
+    if (clean) return clean;
+  }
+  return '';
+}
+
+function compactInlineText(text, maxLen = 140) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, Math.max(0, maxLen - 1))}…`;
+}
+
+function computeWorkerDurationMs(st) {
+  if (!st) return null;
+  if (Number.isFinite(Number(st.lastDurationMs)) && Number(st.lastDurationMs) >= 0) {
+    return Math.round(Number(st.lastDurationMs));
+  }
+  const startRaw = st.startedAt || st.createdAt;
+  const startMs = startRaw ? Date.parse(startRaw) : NaN;
+  if (!Number.isFinite(startMs)) return null;
+  if (st.status === 'running' || st.status === 'stopping') {
+    return Math.max(0, Date.now() - startMs);
+  }
+  const endRaw = st.finishedAt || st.updatedAt;
+  const endMs = endRaw ? Date.parse(endRaw) : NaN;
+  if (!Number.isFinite(endMs)) return null;
+  return Math.max(0, endMs - startMs);
 }
 
 export function formatPlanMarkdownTable(plan) {
@@ -223,7 +286,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '2.5.1',
+    version: '2.6.0',
   });
 
   function getCatalog(includeHidden) {
@@ -340,16 +403,36 @@ export function createCodexSwarmServer({
 
   function summarizeRecentPlan(p) {
     const states = store.listWorkerStates(p.id);
+    const stateByName = new Map(states.map((x) => [x.workerName, x]));
     const workers = Array.isArray(p.workers) ? p.workers : [];
     let completedCount = 0;
     let runningCount = 0;
+    let stoppingCount = 0;
     let failedCount = 0;
+    const workersSummary = [];
     for (const w of workers) {
-      const st = states.find((x) => x.workerName === w.name);
+      const st = stateByName.get(w.name) || null;
       const effStatus = st?.status || (p.status === 'launched' ? 'pending' : p.status);
       if (effStatus === 'completed') completedCount++;
       else if (effStatus === 'running') runningCount++;
-      else if (effStatus === 'failed' || effStatus === 'interrupted') failedCount++;
+      else if (effStatus === 'stopping') {
+        runningCount++;
+        stoppingCount++;
+      } else if (effStatus === 'failed' || effStatus === 'interrupted') {
+        failedCount++;
+      }
+      workersSummary.push({
+        name: w.name,
+        role: w.role || 'coder',
+        model: st?.model || w.model || '',
+        modelDisplayName:
+          st?.modelDisplayName || w.modelDisplayName || st?.model || w.model || '',
+        status: effStatus,
+        durationMs: computeWorkerDurationMs(st),
+        currentActivity: compactInlineText(st?.currentActivity || '', 140),
+        error: st?.error ? compactInlineText(st.error, 200) : null,
+        changedFilesCount: Array.isArray(st?.changedFiles) ? st.changedFiles.length : 0,
+      });
     }
     return {
       id: p.id,
@@ -362,54 +445,286 @@ export function createCodexSwarmServer({
       workerCount: workers.length,
       completedCount,
       runningCount,
+      stoppingCount,
       failedCount,
+      workersSummary,
       createdAt: p.createdAt || null,
       updatedAt: p.updatedAt || null,
     };
   }
 
-  function buildDashboardState({ planId, conversationId } = {}) {
-    const settings = store.getSettings();
+  function buildGlobalSessions(summarizedPlans) {
+    const groups = new Map();
+    for (const sp of summarizedPlans || []) {
+      const realCid = normalizeConversationId(sp.conversationId);
+      const key = realCid || '__unbound__';
+      let group = groups.get(key);
+      if (!group) {
+        group = {
+          conversationId: key,
+          realCid,
+          planCount: 0,
+          activeCount: 0,
+          latestUpdatedAt: null,
+          latestTitle: '',
+          latestCwd: '',
+          plans: [],
+        };
+        groups.set(key, group);
+      }
+      group.plans.push(sp);
+      group.planCount++;
+      group.activeCount += Number(sp.runningCount || 0);
+      const ts = sp.updatedAt || sp.createdAt || null;
+      const isNewer =
+        ts &&
+        (!group.latestUpdatedAt ||
+          String(ts).localeCompare(String(group.latestUpdatedAt)) > 0);
+      if (isNewer) {
+        group.latestUpdatedAt = ts;
+        if (sp.swarmTitle) group.latestTitle = sp.swarmTitle;
+        if (sp.cwd) group.latestCwd = sp.cwd;
+      } else {
+        if (!group.latestTitle && sp.swarmTitle) {
+          group.latestTitle = sp.swarmTitle;
+        }
+        if (!group.latestCwd && sp.cwd) {
+          group.latestCwd = sp.cwd;
+        }
+      }
+    }
+
+    const sessions = [];
+    for (const group of groups.values()) {
+      const overrideActive = group.realCid
+        ? Boolean(store.getEffectiveSettings(group.realCid).overrideActive)
+        : false;
+      sessions.push({
+        conversationId: group.conversationId,
+        planCount: group.planCount,
+        activeCount: group.activeCount,
+        latestUpdatedAt: group.latestUpdatedAt,
+        latestTitle: group.latestTitle || 'Codex Swarm Task',
+        latestCwd: group.latestCwd || '',
+        overrideActive,
+        plans: group.plans,
+      });
+    }
+
+    sessions.sort((a, b) =>
+      String(b.latestUpdatedAt || '').localeCompare(String(a.latestUpdatedAt || '')),
+    );
+    return sessions;
+  }
+
+  function buildDashboardState({ planId, conversationId, surface } = {}) {
+    const normalizedSurface =
+      surface === 'global' || surface === 'aux_pane' ? surface : null;
+    const requestCid = normalizeConversationId(conversationId);
+    const cleanPlanId = String(planId || '').trim();
+    const globalSettings = store.getSettings();
     const catalog = loadCodexCatalog({
       cachePath: modelsCachePath,
       includeHidden: true,
-    });
-    const effectiveAgentPool = resolveAgentAllowedPool(catalog, settings);
-    const requestCid = normalizeConversationId(conversationId);
-    const { activePlan, boundConversationId, requestedPlanMissing } = resolveScopedPlan({
-      planId,
-      conversationId: requestCid,
-    });
-    const workerStates = activePlan ? store.listWorkerStates(activePlan.id) : [];
-    // Cross-conversation recentPlans are returned ONLY for global view (no bound request conversationId).
-    // When scoped to a conversationId (aux_pane), strictly filter to that conversation so no other
-    // conversation's goals or working directories leak.
-    const recentPlans = (
-      requestCid
-        ? store
-            .listAllPlans()
-            .filter((p) => normalizeConversationId(p.conversationId) === requestCid)
-            .slice(0, 10)
-        : store.listPlans(10)
-    ).map(summarizeRecentPlan);
-    const reclaimStats = reclaimer.getReclaimStats({
-      protectedPlanIds: activePlan ? [activePlan.id] : [],
     });
     const codexStatus = statusService.getCachedOrSnapshot({
       triggerBackgroundRefresh: !disableScheduler,
     });
 
+    if (normalizedSurface === 'global') {
+      const effectiveAgentPool = resolveAgentAllowedPool(catalog, globalSettings);
+      const allSummarizedPlans = store.listAllPlans().map(summarizeRecentPlan);
+      const recentPlans = allSummarizedPlans.slice(0, 20);
+      const globalSessions = buildGlobalSessions(allSummarizedPlans);
+
+      let activePlan = null;
+      let requestedPlanMissing = false;
+      let workerStates = [];
+      if (cleanPlanId) {
+        const scoped = resolveScopedPlan({ planId: cleanPlanId, conversationId: '' });
+        activePlan = scoped.activePlan;
+        requestedPlanMissing = Boolean(scoped.requestedPlanMissing);
+        workerStates = activePlan ? store.listWorkerStates(activePlan.id) : [];
+      }
+
+      const reclaimStats = reclaimer.getReclaimStats({
+        protectedPlanIds: activePlan ? [activePlan.id] : [],
+      });
+
+      return {
+        surface: 'global',
+        boundConversationId: null,
+        unboundSession: false,
+        settings: globalSettings,
+        effectiveSettings: globalSettings,
+        globalSettings,
+        settingsOverride: {},
+        overrideActive: false,
+        overriddenKeys: [],
+        catalog,
+        effectiveAgentAllowedModels: effectiveAgentPool.slugs,
+        activePlan,
+        requestedPlanMissing,
+        workerStates,
+        recentPlans,
+        globalSessions,
+        conversationPlans: [],
+        reclaimStats,
+        codexStatus,
+        pluginRoot,
+        dataDir: store.dataDir,
+      };
+    }
+
+    const scoped = resolveScopedPlan({
+      planId: cleanPlanId,
+      conversationId: requestCid,
+    });
+    const effectiveCid = scoped.boundConversationId || requestCid || '';
+
+    if (normalizedSurface === 'aux_pane') {
+      if (effectiveCid) {
+        const eff = store.getEffectiveSettings(effectiveCid);
+        const effectiveAgentPool = resolveAgentAllowedPool(catalog, eff.settings);
+        const conversationPlans = store
+          .listPlansForConversation(effectiveCid, 20)
+          .map(summarizeRecentPlan);
+        const workerStates = scoped.activePlan
+          ? store.listWorkerStates(scoped.activePlan.id)
+          : [];
+        const rawMemory = store.getConversationMemory(effectiveCid, { limit: 5 });
+        const conversationMemory = Array.isArray(rawMemory) ? rawMemory : [];
+        const reclaimStats = reclaimer.getReclaimStats({
+          protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
+        });
+
+        return {
+          surface: 'aux_pane',
+          boundConversationId: effectiveCid,
+          unboundSession: false,
+          settings: eff.settings,
+          effectiveSettings: eff.settings,
+          globalSettings: eff.globalSettings,
+          settingsOverride: eff.settingsOverride,
+          overrideActive: eff.overrideActive,
+          overriddenKeys: eff.overriddenKeys,
+          catalog,
+          effectiveAgentAllowedModels: effectiveAgentPool.slugs,
+          activePlan: scoped.activePlan,
+          requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
+          workerStates,
+          conversationPlans,
+          recentPlans: conversationPlans,
+          conversationMemory,
+          reclaimStats,
+          codexStatus,
+          pluginRoot,
+          dataDir: store.dataDir,
+        };
+      }
+
+      const effectiveAgentPool = resolveAgentAllowedPool(catalog, globalSettings);
+      if (cleanPlanId) {
+        const workerStates = scoped.activePlan
+          ? store.listWorkerStates(scoped.activePlan.id)
+          : [];
+        const reclaimStats = reclaimer.getReclaimStats({
+          protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
+        });
+        return {
+          surface: 'aux_pane',
+          boundConversationId: null,
+          unboundSession: false,
+          settings: globalSettings,
+          effectiveSettings: globalSettings,
+          globalSettings,
+          settingsOverride: {},
+          overrideActive: false,
+          overriddenKeys: [],
+          catalog,
+          effectiveAgentAllowedModels: effectiveAgentPool.slugs,
+          activePlan: scoped.activePlan,
+          requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
+          workerStates,
+          conversationPlans: scoped.activePlan
+            ? [summarizeRecentPlan(scoped.activePlan)]
+            : [],
+          recentPlans: [],
+          conversationMemory: [],
+          reclaimStats,
+          codexStatus,
+          pluginRoot,
+          dataDir: store.dataDir,
+        };
+      }
+
+      const reclaimStats = reclaimer.getReclaimStats({ protectedPlanIds: [] });
+      const availableSessions = store.listAvailableSessions(15);
+      return {
+        surface: 'aux_pane',
+        boundConversationId: null,
+        unboundSession: true,
+        settings: globalSettings,
+        effectiveSettings: globalSettings,
+        globalSettings,
+        settingsOverride: {},
+        overrideActive: false,
+        overriddenKeys: [],
+        catalog,
+        effectiveAgentAllowedModels: effectiveAgentPool.slugs,
+        activePlan: null,
+        requestedPlanMissing: false,
+        workerStates: [],
+        recentPlans: [],
+        conversationPlans: [],
+        availableSessions,
+        conversationMemory: [],
+        reclaimStats,
+        codexStatus,
+        pluginRoot,
+        dataDir: store.dataDir,
+      };
+    }
+
+    // Legacy surface-omitted behavior (preserves existing P1-9 cross-conversation tests when unbound)
+    const eff = store.getEffectiveSettings(effectiveCid);
+    const effectiveAgentPool = resolveAgentAllowedPool(catalog, eff.settings);
+    const workerStates = scoped.activePlan
+      ? store.listWorkerStates(scoped.activePlan.id)
+      : [];
+    const conversationPlans = effectiveCid
+      ? store.listPlansForConversation(effectiveCid, 20).map(summarizeRecentPlan)
+      : [];
+    const recentPlans = requestCid
+      ? store.listPlansForConversation(requestCid, 10).map(summarizeRecentPlan)
+      : store.listPlans(10).map(summarizeRecentPlan);
+    const rawMemory = effectiveCid
+      ? store.getConversationMemory(effectiveCid, { limit: 5 })
+      : [];
+    const conversationMemory = Array.isArray(rawMemory) ? rawMemory : [];
+    const reclaimStats = reclaimer.getReclaimStats({
+      protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
+    });
+
     return {
-      settings,
+      boundConversationId: scoped.boundConversationId,
+      unboundSession: false,
+      settings: eff.settings,
+      effectiveSettings: eff.settings,
+      globalSettings: eff.globalSettings,
+      settingsOverride: eff.settingsOverride,
+      overrideActive: eff.overrideActive,
+      overriddenKeys: eff.overriddenKeys,
       catalog,
       effectiveAgentAllowedModels: effectiveAgentPool.slugs,
-      activePlan,
-      requestedPlanMissing: Boolean(requestedPlanMissing),
+      activePlan: scoped.activePlan,
+      requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
       workerStates,
       recentPlans,
+      conversationPlans,
+      conversationMemory,
       reclaimStats,
       codexStatus,
-      boundConversationId,
       pluginRoot,
       dataDir: store.dataDir,
     };
@@ -493,13 +808,15 @@ export function createCodexSwarmServer({
       },
     },
     async (args = {}, extra) => {
-      const settings = store.getSettings();
-      const catalog = getCatalog(settings.showHiddenModels);
       const cid = extractConversationId(args, extra);
       const { activePlan, boundConversationId, requestedPlanMissing } = resolveScopedPlan({
         planId: args.planId,
         conversationId: cid,
       });
+      const effectiveCid = boundConversationId || cid || '';
+      const eff = store.getEffectiveSettings(effectiveCid);
+      const settings = eff.settings;
+      const catalog = getCatalog(settings.showHiddenModels);
 
       const requestedTab = args.tab;
       const tab = requestedTab === 'models' ? 'models' : 'swarm';
@@ -508,7 +825,7 @@ export function createCodexSwarmServer({
         content: [
           {
             type: 'text',
-            text: `Codex Swarm panel bound (tab=${tab}, approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, locale=${settings.locale}${boundConversationId ? `, conversation=${boundConversationId}` : ''}${activePlan ? `, activePlan=${activePlan.id} [${activePlan.status}]` : ', activePlan=none'}).`,
+            text: `Codex Swarm panel bound (tab=${tab}, approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, locale=${settings.locale}${eff.overrideActive ? ', scope=conversation_override' : ''}${boundConversationId ? `, conversation=${boundConversationId}` : ''}${activePlan ? `, activePlan=${activePlan.id} [${activePlan.status}]` : ', activePlan=none'}).`,
           },
         ],
         structuredContent: {
@@ -522,6 +839,8 @@ export function createCodexSwarmServer({
           defaultCodexModel: settings.defaultCodexModel,
           defaultCodexEffort: settings.defaultCodexEffort,
           locale: settings.locale,
+          overrideActive: eff.overrideActive,
+          overriddenKeys: eff.overriddenKeys,
           visibleCodexModels: catalog.counts?.visible ?? 0,
         },
       };
@@ -534,16 +853,24 @@ export function createCodexSwarmServer({
     {
       title: 'List Local Codex Models',
       description:
-        'Read local ~/.codex/models_cache.json and return all available Codex models in a single unified newest-to-oldest list with supported reasoning efforts, service tiers, and current plugin settings.',
+        'Read local ~/.codex/models_cache.json and return all available Codex models in a single unified newest-to-oldest list with supported reasoning efforts, service tiers, conversation-scoped effective settings, and prior conversation turn memory. Always pass conversationId from <user_information>.',
       inputSchema: {
+        conversationId: z
+          .string()
+          .optional()
+          .describe('Current main conversation ID for conversation-scoped effective settings and prior turn memory'),
         includeHidden: z
           .boolean()
           .optional()
           .describe('Include hidden/special models (visibility="hide")'),
       },
     },
-    async (args = {}) => {
-      const settings = store.getSettings();
+    async (args = {}, extra) => {
+      const cid = extractConversationId(args, extra);
+      const eff = store.getEffectiveSettings(cid);
+      const settings = eff.settings;
+      const rawMemory = cid ? store.getConversationMemory(cid, { limit: 5 }) : [];
+      const conversationMemory = Array.isArray(rawMemory) ? rawMemory : [];
       const catalog = getCatalog(args.includeHidden);
       if (!catalog.ok) {
         return {
@@ -555,9 +882,22 @@ export function createCodexSwarmServer({
         cachePath: modelsCachePath,
         includeHidden: true,
       });
+      const activeCatalogForRouting = fullCatalog.ok ? fullCatalog : catalog;
       const effectiveAllowed = resolveAgentAllowedPool(
-        fullCatalog.ok ? fullCatalog : catalog,
+        activeCatalogForRouting,
         settings,
+      );
+      const roleOverrideEntries = summarizeRoleOverrides(
+        settings,
+        activeCatalogForRouting,
+      );
+      const effectiveRoleOverrides = roleOverrideEntries.map(
+        ({ role, model, reasoningEffort, serviceTier }) => ({
+          role,
+          ...(model ? { model } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(serviceTier ? { serviceTier } : {}),
+        }),
       );
 
       const effectiveAgentModelEfforts = Object.fromEntries(
@@ -566,23 +906,87 @@ export function createCodexSwarmServer({
           settings.agentModelEfforts?.[slug] || AUTO_EFFORT,
         ]),
       );
-      const poolSummary = effectiveAllowed.slugs
-        .map((slug) => {
-          const eff = effectiveAgentModelEfforts[slug];
-          return eff && eff !== AUTO_EFFORT ? `${slug} [fixed: ${eff}]` : `${slug} [auto]`;
+      const poolSummary = effectiveAllowed.models
+        .map((modelEntry) => {
+          const slug = modelEntry.slug;
+          const effVal = effectiveAgentModelEfforts[slug];
+          const baseTag =
+            effVal && effVal !== AUTO_EFFORT ? `fixed: ${effVal}` : 'auto';
+          const matchingRoleEfforts = roleOverrideEntries
+            .map((ov) => {
+              const roleEff = ov.resolveEffortForModel(modelEntry);
+              return roleEff ? `${ov.role}=${roleEff}` : null;
+            })
+            .filter(Boolean);
+          return matchingRoleEfforts.length > 0
+            ? `${slug} [${baseTag}; role overrides: ${matchingRoleEfforts.join(', ')}]`
+            : `${slug} [${baseTag}]`;
         })
         .join(', ');
 
+      const policyScopeLabel = eff.overrideActive
+        ? `conversation override (${cid}; overridden: ${eff.overriddenKeys.join(', ')})`
+        : cid
+          ? `global default (conversation=${cid})`
+          : 'global default';
+
       const lines = [
         `Local Codex models (client=${catalog.clientVersion || 'unknown'}, visible=${catalog.counts.visible}, hidden=${catalog.counts.hidden}):`,
+        `Policy Scope: ${policyScopeLabel}`,
         `Settings: approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, codex=${settings.defaultCodexModel} (effort=${settings.defaultCodexEffort}), locale=${settings.locale}`,
         `Agent Allowed Pool (${effectiveAllowed.isCustom ? 'custom whitelist' : 'default: all visible'}): ${poolSummary}`,
       ];
-      if (settings.modelSelectionMode === 'agent_auto') {
+      if (effectiveRoleOverrides.length > 0) {
+        const roDesc = effectiveRoleOverrides
+          .map((ro) => {
+            const bits = [];
+            if (ro.model) bits.push(`model=${ro.model}`);
+            if (ro.reasoningEffort) bits.push(`effort=${ro.reasoningEffort}`);
+            if (ro.serviceTier) bits.push(`tier=${ro.serviceTier}`);
+            return `${ro.role} (${bits.join(', ')})`;
+          })
+          .join('; ');
         lines.push(
-          `Active Mode = agent_auto: you MUST ONLY select Codex worker models from [${effectiveAllowed.slugs.join(', ')}]. Models tagged [fixed: <effort>] have server-locked effort; models tagged [auto] let you pick concrete effort by task difficulty.`,
+          `Role Overrides (highest effort precedence over agentModelEfforts when role/model matches): ${roDesc}`,
         );
       }
+      if (settings.modelSelectionMode === 'agent_auto') {
+        lines.push(
+          `Active Mode = agent_auto: you MUST ONLY select Codex worker models from [${effectiveAllowed.slugs.join(', ')}]. Models tagged [fixed: <effort>] have server-locked effort; models tagged [auto] let you pick concrete effort by task difficulty.${effectiveRoleOverrides.length > 0 ? ' Matching roleOverrides take precedence over per-model effort locks.' : ''}`,
+        );
+      }
+
+      if (conversationMemory.length > 0) {
+        lines.push('');
+        lines.push(
+          `## Conversation Memory (${conversationMemory.length} prior turn(s) in \`${cid}\`)`,
+        );
+        for (const mem of conversationMemory) {
+          const filesNote =
+            Array.isArray(mem.changedFiles) && mem.changedFiles.length > 0
+              ? ` | files: ${mem.changedFiles.slice(0, 6).join(', ')}${mem.changedFiles.length > 6 ? ` (+${mem.changedFiles.length - 6})` : ''}`
+              : '';
+          lines.push(
+            `- \`${mem.planId}\` [${mem.status}] "${mem.swarmTitle || 'Codex Swarm Task'}" — goal: ${compactInlineText(mem.goal, 140)}${filesNote}`,
+          );
+          const memWorkers = Array.isArray(mem.workers) ? mem.workers : [];
+          for (const w of memWorkers) {
+            const threadNote =
+              w.resumable && w.threadId
+                ? `resumable threadId=${w.threadId}`
+                : w.threadId
+                  ? `not resumable (threadId=${w.threadId})`
+                  : 'no thread';
+            const summaryNote = w.lastSummary
+              ? ` — ${compactInlineText(w.lastSummary, 140)}`
+              : '';
+            lines.push(
+              `  - \`${w.name}\` (${w.role || 'coder'}, ${w.status || 'unknown'}, ${threadNote})${summaryNote}`,
+            );
+          }
+        }
+      }
+
       lines.push('');
 
       const listedSlugs = new Set();
@@ -619,8 +1023,16 @@ export function createCodexSwarmServer({
         structuredContent: {
           catalog,
           settings,
+          effectiveSettings: settings,
+          globalSettings: eff.globalSettings,
+          settingsOverride: eff.settingsOverride,
+          overrideActive: eff.overrideActive,
+          overriddenKeys: eff.overriddenKeys,
+          conversationId: cid || null,
+          conversationMemory,
           effectiveAgentAllowedModels: effectiveAllowed.slugs,
           effectiveAgentModelEfforts,
+          effectiveRoleOverrides,
         },
       };
     },
@@ -632,14 +1044,28 @@ export function createCodexSwarmServer({
     {
       title: 'Get Codex Swarm Settings',
       description:
-        'Read persistent Codex Swarm settings (defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort including "auto", agentAllowedModels, agentModelEfforts, locale, showHiddenModels, roleOverrides).',
-      inputSchema: {},
+        'Read persistent Codex Swarm settings (effective settings for conversationId if supplied, plus globalSettings and override metadata).',
+      inputSchema: {
+        conversationId: z
+          .string()
+          .optional()
+          .describe('Optional conversation ID to resolve conversation-scoped effective settings'),
+      },
     },
-    async () => {
-      const settings = store.getSettings();
+    async (args = {}, extra) => {
+      const cid = extractConversationId(args, extra);
+      const eff = store.getEffectiveSettings(cid);
       return {
-        content: [{ type: 'text', text: JSON.stringify(settings, null, 2) }],
-        structuredContent: { settings },
+        content: [{ type: 'text', text: JSON.stringify(eff.settings, null, 2) }],
+        structuredContent: {
+          settings: eff.settings,
+          effectiveSettings: eff.settings,
+          globalSettings: eff.globalSettings,
+          settingsOverride: eff.settingsOverride,
+          overrideActive: eff.overrideActive,
+          overriddenKeys: eff.overriddenKeys,
+          conversationId: cid || null,
+        },
       };
     },
   );
@@ -649,8 +1075,11 @@ export function createCodexSwarmServer({
     {
       title: 'Update Codex Swarm Settings',
       description:
-        'Persist Codex Swarm settings including defaultApprovalMode ("confirm"|"auto"), modelSelectionMode ("global_fixed"|"agent_auto"), defaultCodexModel, defaultCodexEffort (concrete effort or "auto"), defaultCodexServiceTier, agentAllowedModels (non-empty Codex slug[] whitelist for agent_auto, or resetAgentAllowedModels: true), agentModelEfforts (per-model effort map in agent_auto: slug -> "auto" or concrete effort), locale ("zh-CN"|"en"), showHiddenModels, or roleOverrides.',
+        'Persist Codex Swarm settings globally (default scope="global") or per conversation (scope="conversation" with conversationId; supports resetConversationOverrides: true). Overridable policy keys: defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort, agentAllowedModels, agentModelEfforts. Global-only keys (locale, autoReclaimEnabled, reclaimTtlHours, reclaimSkipDirtyWorktrees, showHiddenModels, defaultCodexServiceTier, roleOverrides) always save to global settings.',
       inputSchema: {
+        scope: z.enum(['global', 'conversation']).optional(),
+        conversationId: z.string().optional(),
+        resetConversationOverrides: z.boolean().optional(),
         defaultApprovalMode: z.enum(['confirm', 'auto']).optional(),
         modelSelectionMode: z.enum(['global_fixed', 'agent_auto']).optional(),
         defaultCodexModel: z.string().optional(),
@@ -667,7 +1096,309 @@ export function createCodexSwarmServer({
         roleOverrides: z.record(z.string(), z.any()).optional(),
       },
     },
-    async (args = {}) => {
+    async (args = {}, extra) => {
+      const scope =
+        args.scope === 'conversation' || args.resetConversationOverrides === true
+          ? 'conversation'
+          : 'global';
+      const cid = extractConversationId(args, extra);
+
+      if (scope === 'conversation') {
+        if (!cid) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: 'conversationId is required when saving conversation-scoped settings (scope="conversation").',
+              },
+            ],
+          };
+        }
+
+        const globalPatch = {};
+        if (args.locale !== undefined) globalPatch.locale = args.locale;
+        if (args.autoReclaimEnabled !== undefined) {
+          globalPatch.autoReclaimEnabled = Boolean(args.autoReclaimEnabled);
+        }
+        if (args.reclaimTtlHours !== undefined) {
+          globalPatch.reclaimTtlHours = normalizeReclaimTtlHours(args.reclaimTtlHours, 4);
+        }
+        if (args.reclaimSkipDirtyWorktrees !== undefined) {
+          globalPatch.reclaimSkipDirtyWorktrees = Boolean(args.reclaimSkipDirtyWorktrees);
+        }
+        if (args.showHiddenModels !== undefined) {
+          globalPatch.showHiddenModels = Boolean(args.showHiddenModels);
+        }
+        if (args.roleOverrides !== undefined) {
+          globalPatch.roleOverrides = args.roleOverrides;
+        }
+
+        if (args.resetConversationOverrides === true) {
+          const resetCatalog = loadCodexCatalog({
+            cachePath: modelsCachePath,
+            includeHidden: true,
+          });
+          if (args.defaultCodexServiceTier !== undefined) {
+            const currentGlobal = store.getSettings();
+            const matchedGlobalModel = resetCatalog?.ok
+              ? findCodexModel(resetCatalog, currentGlobal.defaultCodexModel)
+              : null;
+            if (resetCatalog?.ok && matchedGlobalModel) {
+              const tierCheck = validateCodexSelection(resetCatalog, {
+                model: matchedGlobalModel.slug,
+                reasoningEffort: currentGlobal.defaultCodexEffort,
+                serviceTier: args.defaultCodexServiceTier,
+                allowAutoEffort: true,
+              });
+              if (!tierCheck.ok) {
+                return {
+                  isError: true,
+                  content: [{ type: 'text', text: tierCheck.errors.join('\n') }],
+                };
+              }
+              globalPatch.defaultCodexServiceTier = tierCheck.normalized.serviceTier;
+            } else {
+              const normTier = String(args.defaultCodexServiceTier || '')
+                .trim()
+                .toLowerCase();
+              globalPatch.defaultCodexServiceTier =
+                !normTier || normTier === 'standard' ? 'default' : normTier;
+            }
+          }
+          if (Object.keys(globalPatch).length > 0) {
+            store.updateSettings(globalPatch);
+          }
+          const eff = store.setConversationSettingsOverride(cid, null);
+          const effectiveAgentAllowedModels = resetCatalog.ok
+            ? resolveAgentAllowedPool(resetCatalog, eff.settings).slugs
+            : eff.settings.agentAllowedModels;
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Conversation overrides reset for ${cid}; inheriting global settings: approval=${eff.settings.defaultApprovalMode}, selection=${eff.settings.modelSelectionMode}, codex=${eff.settings.defaultCodexModel} (${eff.settings.defaultCodexEffort}), agentPool=${eff.settings.agentAllowedModels.length ? eff.settings.agentAllowedModels.join(',') : 'all-visible'}, locale=${eff.settings.locale}.`,
+              },
+            ],
+            structuredContent: {
+              settings: eff.settings,
+              effectiveSettings: eff.settings,
+              globalSettings: eff.globalSettings,
+              settingsOverride: eff.settingsOverride,
+              overrideActive: eff.overrideActive,
+              overriddenKeys: eff.overriddenKeys,
+              scope: 'conversation',
+              conversationId: cid,
+              effectiveAgentAllowedModels,
+            },
+          };
+        }
+
+        const currentEff = store.getEffectiveSettings(cid);
+        const current = currentEff.settings;
+        const currentGlobal = currentEff.globalSettings;
+        const convPatch = {};
+
+        if (args.defaultApprovalMode !== undefined) {
+          convPatch.defaultApprovalMode = args.defaultApprovalMode;
+        }
+        if (args.modelSelectionMode !== undefined) {
+          convPatch.modelSelectionMode = args.modelSelectionMode;
+        }
+
+        const needsFullCatalog =
+          args.defaultCodexModel !== undefined ||
+          args.defaultCodexEffort !== undefined ||
+          args.defaultCodexServiceTier !== undefined ||
+          args.agentAllowedModels !== undefined ||
+          args.agentModelEfforts !== undefined;
+        const fullCatalog = needsFullCatalog
+          ? loadCodexCatalog({
+              cachePath: modelsCachePath,
+              includeHidden: true,
+            })
+          : null;
+
+        if (args.agentModelEfforts !== undefined) {
+          const incoming = normalizeAgentModelEfforts(args.agentModelEfforts);
+          const mergedEfforts =
+            Object.keys(args.agentModelEfforts).length === 0
+              ? {}
+              : { ...(current.agentModelEfforts || {}) };
+          const errors = [];
+          for (const [rawModel, rawEff] of Object.entries(incoming)) {
+            if (fullCatalog?.ok) {
+              const check = validateCodexSelection(fullCatalog, {
+                model: rawModel,
+                reasoningEffort: rawEff,
+                allowAutoEffort: true,
+              });
+              if (!check.ok) {
+                errors.push(...check.errors);
+                continue;
+              }
+              mergedEfforts[check.normalized.model] =
+                check.normalized.reasoningEffort;
+            } else {
+              mergedEfforts[rawModel] = rawEff;
+            }
+          }
+          if (errors.length > 0) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: errors.join('\n') }],
+            };
+          }
+          convPatch.agentModelEfforts = mergedEfforts;
+        }
+
+        if (
+          args.resetAgentAllowedModels === true ||
+          (Array.isArray(args.agentAllowedModels) &&
+            args.agentAllowedModels.length === 0)
+        ) {
+          convPatch.agentAllowedModels = [];
+        } else if (args.agentAllowedModels !== undefined) {
+          const dedupedRaw = normalizeSlugList(args.agentAllowedModels);
+          if (dedupedRaw.length === 0) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text: 'agentAllowedModels must contain at least 1 valid Codex model (pass [] or resetAgentAllowedModels: true to inherit all visible models).',
+                },
+              ],
+            };
+          }
+          if (fullCatalog?.ok) {
+            const invalid = [];
+            const canonical = [];
+            const seenSlug = new Set();
+            for (const raw of dedupedRaw) {
+              const entry = findCodexModel(fullCatalog, raw);
+              if (!entry) {
+                invalid.push(raw);
+              } else if (!seenSlug.has(entry.slug)) {
+                seenSlug.add(entry.slug);
+                canonical.push(entry.slug);
+              }
+            }
+            if (invalid.length > 0) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: 'text',
+                    text: `Unknown Codex model(s) in agentAllowedModels: ${invalid.join(', ')}`,
+                  },
+                ],
+              };
+            }
+            if (canonical.length === 0) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: 'text',
+                    text: 'agentAllowedModels must contain at least 1 valid Codex model.',
+                  },
+                ],
+              };
+            }
+            convPatch.agentAllowedModels = canonical;
+          } else {
+            convPatch.agentAllowedModels = dedupedRaw;
+          }
+        }
+
+        if (
+          args.defaultCodexModel !== undefined ||
+          args.defaultCodexEffort !== undefined ||
+          args.defaultCodexServiceTier !== undefined
+        ) {
+          if (fullCatalog?.ok) {
+            const check = validateCodexSelection(fullCatalog, {
+              model: args.defaultCodexModel || current.defaultCodexModel,
+              reasoningEffort:
+                args.defaultCodexEffort !== undefined
+                  ? args.defaultCodexEffort
+                  : current.defaultCodexEffort,
+              serviceTier:
+                args.defaultCodexServiceTier || currentGlobal.defaultCodexServiceTier,
+              allowAutoEffort: true,
+            });
+            if (!check.ok) {
+              return {
+                isError: true,
+                content: [{ type: 'text', text: check.errors.join('\n') }],
+              };
+            }
+            if (args.defaultCodexModel !== undefined) {
+              convPatch.defaultCodexModel = check.normalized.model;
+            }
+            if (args.defaultCodexEffort !== undefined) {
+              convPatch.defaultCodexEffort = check.normalized.reasoningEffort;
+            }
+            if (args.defaultCodexServiceTier !== undefined) {
+              globalPatch.defaultCodexServiceTier = check.normalized.serviceTier;
+            }
+          } else {
+            if (args.defaultCodexModel !== undefined) {
+              convPatch.defaultCodexModel = args.defaultCodexModel;
+            }
+            if (args.defaultCodexEffort !== undefined) {
+              convPatch.defaultCodexEffort = args.defaultCodexEffort;
+            }
+            if (args.defaultCodexServiceTier !== undefined) {
+              globalPatch.defaultCodexServiceTier = args.defaultCodexServiceTier;
+            }
+          }
+        }
+
+        if (Object.keys(globalPatch).length > 0) {
+          store.updateSettings(globalPatch);
+        }
+
+        const safeConvPatch = {};
+        for (const [k, v] of Object.entries(convPatch)) {
+          if (CONVERSATION_OVERRIDABLE_SET.has(k) && v !== undefined) {
+            safeConvPatch[k] = v;
+          }
+        }
+
+        const eff =
+          Object.keys(safeConvPatch).length > 0
+            ? store.setConversationSettingsOverride(cid, safeConvPatch)
+            : store.getEffectiveSettings(cid);
+        const effectiveCatalog =
+          fullCatalog ||
+          loadCodexCatalog({ cachePath: modelsCachePath, includeHidden: true });
+        const effectiveAgentAllowedModels = effectiveCatalog.ok
+          ? resolveAgentAllowedPool(effectiveCatalog, eff.settings).slugs
+          : eff.settings.agentAllowedModels;
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Conversation settings updated (${cid}): approval=${eff.settings.defaultApprovalMode}, selection=${eff.settings.modelSelectionMode}, codex=${eff.settings.defaultCodexModel} (${eff.settings.defaultCodexEffort}), agentPool=${eff.settings.agentAllowedModels.length ? eff.settings.agentAllowedModels.join(',') : 'all-visible'}, locale=${eff.settings.locale}.`,
+            },
+          ],
+          structuredContent: {
+            settings: eff.settings,
+            effectiveSettings: eff.settings,
+            globalSettings: eff.globalSettings,
+            settingsOverride: eff.settingsOverride,
+            overrideActive: eff.overrideActive,
+            overriddenKeys: eff.overriddenKeys,
+            scope: 'conversation',
+            conversationId: cid,
+            effectiveAgentAllowedModels,
+          },
+        };
+      }
+
       const current = store.getSettings();
       const patch = {};
       if (args.defaultApprovalMode !== undefined) {
@@ -710,7 +1441,10 @@ export function createCodexSwarmServer({
 
       if (args.agentModelEfforts !== undefined) {
         const incoming = normalizeAgentModelEfforts(args.agentModelEfforts);
-        const mergedEfforts = { ...(current.agentModelEfforts || {}) };
+        const mergedEfforts =
+          Object.keys(args.agentModelEfforts).length === 0
+            ? {}
+            : { ...(current.agentModelEfforts || {}) };
         const errors = [];
         for (const [rawModel, rawEff] of Object.entries(incoming)) {
           if (fullCatalog?.ok) {
@@ -829,12 +1563,14 @@ export function createCodexSwarmServer({
       }
 
       const updated = store.updateSettings(patch);
+      const eff = cid ? store.getEffectiveSettings(cid) : null;
+      const effectiveSettings = eff ? eff.settings : updated;
       const effectiveCatalog =
         fullCatalog ||
         loadCodexCatalog({ cachePath: modelsCachePath, includeHidden: true });
       const effectiveAgentAllowedModels = effectiveCatalog.ok
-        ? resolveAgentAllowedPool(effectiveCatalog, updated).slugs
-        : updated.agentAllowedModels;
+        ? resolveAgentAllowedPool(effectiveCatalog, effectiveSettings).slugs
+        : effectiveSettings.agentAllowedModels;
       return {
         content: [
           {
@@ -844,6 +1580,13 @@ export function createCodexSwarmServer({
         ],
         structuredContent: {
           settings: updated,
+          effectiveSettings,
+          globalSettings: updated,
+          settingsOverride: eff ? eff.settingsOverride : {},
+          overrideActive: eff ? eff.overrideActive : false,
+          overriddenKeys: eff ? eff.overriddenKeys : [],
+          scope: 'global',
+          conversationId: cid || null,
           effectiveAgentAllowedModels,
         },
       };
@@ -893,7 +1636,9 @@ export function createCodexSwarmServer({
       },
     },
     async (args, extra) => {
-      const settings = store.getSettings();
+      const cid = extractConversationId(args, extra);
+      const eff = store.getEffectiveSettings(cid);
+      const settings = eff.settings;
       const catalog = loadCodexCatalog({
         cachePath: modelsCachePath,
         includeHidden: true,
@@ -906,7 +1651,6 @@ export function createCodexSwarmServer({
       }
 
       const approvalMode = args.approvalMode || settings.defaultApprovalMode || 'confirm';
-      const cid = extractConversationId(args, extra);
 
       const resolved = uniqueWorkers(args.workers, catalog, settings, {
         respectManualOverride: false,
@@ -998,7 +1742,7 @@ export function createCodexSwarmServer({
         };
       }
 
-      const settings = store.getSettings();
+      const settings = store.getEffectiveSettings(plan.conversationId || cid).settings;
       const catalog = loadCodexCatalog({
         cachePath: modelsCachePath,
         includeHidden: true,
@@ -1056,6 +1800,12 @@ export function createCodexSwarmServer({
           .describe(
             'When true and decision="approve", immediately launch all workers via @openai/codex-sdk in the background and return in <1s.',
           ),
+        expectedUpdatedAt: z
+          .string()
+          .optional()
+          .describe(
+            'Optional optimistic revision guard matching plan.updatedAt; if provided on decision="approve" while awaiting_approval and the plan changed remotely, rejects with PLAN_REVISION_CONFLICT without mutating or launching.',
+          ),
         workers: z.array(workerInputSchema).min(1).optional(),
       },
     },
@@ -1072,9 +1822,40 @@ export function createCodexSwarmServer({
         };
       }
 
+      const expectedUpdatedAt =
+        args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== null
+          ? String(args.expectedUpdatedAt).trim()
+          : '';
+      if (
+        expectedUpdatedAt &&
+        args.decision === 'approve' &&
+        existing.status === 'awaiting_approval' &&
+        existing.updatedAt &&
+        existing.updatedAt !== expectedUpdatedAt
+      ) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `PLAN_REVISION_CONFLICT: Plan "${args.planId}" was updated remotely (expected updatedAt=${expectedUpdatedAt}, current updatedAt=${existing.updatedAt}). Reload the latest roster before approving.`,
+            },
+          ],
+          structuredContent: {
+            errorCode: 'PLAN_REVISION_CONFLICT',
+            planId: existing.id,
+            expectedUpdatedAt,
+            currentUpdatedAt: existing.updatedAt,
+            plan: existing,
+          },
+        };
+      }
+
       // B3: ONLY apply/save args.workers while plan is still awaiting_approval
       if (args.workers && existing.status === 'awaiting_approval') {
-        const settings = store.getSettings();
+        const settings = store.getEffectiveSettings(
+          existing.conversationId || cid,
+        ).settings;
         const catalog = loadCodexCatalog({
           cachePath: modelsCachePath,
           includeHidden: true,
@@ -1253,11 +2034,17 @@ export function createCodexSwarmServer({
         };
       }
 
+      const activeList =
+        Array.isArray(result.activeWorkers) && result.activeWorkers.length > 0
+          ? result.activeWorkers.join(', ')
+          : 'none';
       const header = result.settled
         ? `Plan \`${result.planId}\` settled (all workers finished).`
         : result.timedOut
-          ? `Wait timed out after ${Math.min(45, Math.max(1, Number(args.timeoutSec) || 45))}s; still running: ${result.activeWorkers.join(', ')}. Call \`codex_swarm_wait\` again to continue waiting.`
-          : `Worker \`${result.triggeredBy}\` settled (${result.triggeredStatus}); still running: ${result.activeWorkers.join(', ')}.`;
+          ? `Wait timed out after ${Math.min(45, Math.max(1, Number(args.timeoutSec) || 45))}s; still running: ${activeList}. Call \`codex_swarm_wait\` again to continue waiting.`
+          : result.triggeredBy
+            ? `Worker \`${result.triggeredBy}\` settled (${result.triggeredStatus}); still running: ${activeList}.`
+            : `Plan \`${result.planId}\` is not settled (planStatus=${result.planStatus}); active workers: ${activeList}.`;
 
       return {
         content: [
@@ -1377,6 +2164,12 @@ export function createCodexSwarmServer({
         };
       }
 
+      const pending = res.stopped.filter(
+        (s) => s.timedOut || s.status === 'stopping',
+      ).length;
+      const stopSummary = pending
+        ? `Stop still pending for ${pending} of ${res.stopped.length} worker(s)`
+        : `Stopped ${res.stopped.length} worker(s)`;
       const lines = res.stopped.map(
         (s) =>
           `- \`${s.workerName}\`: status=${s.status} (wasRunning=${s.wasRunning}${s.cleanup ? `, worktreeRemoved=${s.cleanup.worktreeRemoved}, branchDeleted=${s.cleanup.branchDeleted}${s.cleanup.skippedDirty ? ', skippedDirty=true' : ''}` : ''})`,
@@ -1385,7 +2178,7 @@ export function createCodexSwarmServer({
         content: [
           {
             type: 'text',
-            text: `Stopped ${res.stopped.length} worker(s) in plan \`${res.planId}\`:\n${lines.join('\n')}`,
+            text: `${stopSummary} in plan \`${res.planId}\`:\n${lines.join('\n')}`,
           },
         ],
         structuredContent: res,
@@ -1532,16 +2325,17 @@ export function createCodexSwarmServer({
     },
   );
 
-  // 12. App-only state loader for MCP App UI (strict per-conversation isolation)
+  // 12. App-only state loader for MCP App UI (strict per-conversation isolation & dual-surface protocol)
   server.registerTool(
     'app_get_dashboard_state',
     {
       title: 'Load Dashboard State',
       description:
-        'Internal app-only tool returning single-group models, settings, and strictly scoped activePlan/workerStates (never leaks other conversations).',
+        'Internal app-only tool returning single-group models, effective/global settings, and strictly surface-scoped dashboard state (never leaks other conversations in aux_pane).',
       inputSchema: {
         conversationId: z.string().optional(),
         planId: z.string().optional(),
+        surface: z.enum(['global', 'aux_pane']).optional(),
       },
       _meta: {
         ui: { visibility: ['app'] },
@@ -1552,6 +2346,7 @@ export function createCodexSwarmServer({
       const state = buildDashboardState({
         planId: args.planId,
         conversationId: cid,
+        surface: args.surface,
       });
       return {
         content: [{ type: 'text', text: 'Dashboard state loaded.' }],
@@ -1566,7 +2361,7 @@ export function createCodexSwarmServer({
     {
       title: 'Get Lightweight Plan Status',
       description:
-        'Ultra-fast app-only status check reading a single plan JSON file to return { id, status, approvalMode, approvedBy, updatedAt } without scanning model caches or history.',
+        'Ultra-fast app-only status check reading a single plan JSON file to return { id, status, approvalMode, approvedBy, updatedAt, locale } without scanning model caches or history.',
       inputSchema: {
         conversationId: z.string().optional(),
         planId: z.string(),
@@ -1581,6 +2376,7 @@ export function createCodexSwarmServer({
         planId: args.planId,
         conversationId: cid,
       });
+      const locale = store.getSettings().locale;
       if (!plan) {
         return {
           content: [{ type: 'text', text: 'Plan not found.' }],
@@ -1590,6 +2386,7 @@ export function createCodexSwarmServer({
             approvalMode: null,
             approvedBy: null,
             updatedAt: null,
+            locale,
             requestedPlanMissing: Boolean(requestedPlanMissing),
           },
         };
@@ -1600,6 +2397,7 @@ export function createCodexSwarmServer({
         approvalMode: plan.approvalMode || 'confirm',
         approvedBy: plan.approvedBy || null,
         updatedAt: plan.updatedAt || null,
+        locale,
         requestedPlanMissing: false,
       };
       return {

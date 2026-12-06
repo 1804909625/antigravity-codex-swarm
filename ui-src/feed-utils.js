@@ -121,16 +121,12 @@ function matchNormalizedErrorPair(na, nb) {
   if (ca === cb) return true;
   if (aTrunc && ca.length >= 4 && cb.startsWith(ca)) return true;
   if (bTrunc && cb.length >= 4 && ca.startsWith(cb)) return true;
-  if (ca.length >= 4 && cb.startsWith(ca) && /[\s(:;,.—–-]/.test(cb[ca.length] || '')) return true;
-  if (cb.length >= 4 && ca.startsWith(cb) && /[\s(:;,.—–-]/.test(ca[cb.length] || '')) return true;
-  if (ca.length >= 12 && cb.includes(ca)) return true;
-  if (cb.length >= 12 && ca.includes(cb)) return true;
   return false;
 }
 
 /**
  * Determine whether two error texts represent the same underlying failure
- * (exact normalized match, truncated prefix match, or contained body).
+ * (exact normalized match or explicit truncated prefix match).
  */
 export function errorBodiesMatch(a, b) {
   const na = normalizeErrorMessage(a);
@@ -148,15 +144,18 @@ function normalizeCommandKey(cmd) {
 
 function findMatchingPendingCmdIndex(pendingList, key) {
   if (!key || !Array.isArray(pendingList) || pendingList.length === 0) return -1;
-  // Pass 1: exact match on full normalized command string (prevents prefix collisions)
+  // Pass 1: exact match on SDK itemId key or full normalized command string (prevents prefix collisions)
   for (let i = pendingList.length - 1; i >= 0; i--) {
     if (pendingList[i].key === key) return i;
   }
+  // Never fuzzy-match an explicit SDK itemId against a different itemId or text key
+  if (key.startsWith('item:')) return -1;
   // Pass 2: ellipsis-truncated prefix fallback ONLY when at least one side was truncated
   const keyTrunc = /(?:…|\.{3})$/.test(key);
   const keyBase = key.replace(/(?:…|\.{3})$/, '').trim();
   for (let i = pendingList.length - 1; i >= 0; i--) {
     const pKey = pendingList[i].key;
+    if (pKey.startsWith('item:')) continue;
     const pTrunc = /(?:…|\.{3})$/.test(pKey);
     if (!keyTrunc && !pTrunc) continue;
     const pBase = pKey.replace(/(?:…|\.{3})$/, '').trim();
@@ -392,7 +391,7 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
     const cmdStartM = raw.match(/^Command started:\s*([\s\S]+)$/i);
     if (cmdStartM) {
       const cleaned = stripShellWrapper(cmdStartM[1]);
-      const key = normalizeCommandKey(cleaned);
+      const key = ev?.itemId ? `item:${ev.itemId}` : normalizeCommandKey(cleaned);
       pendingCmds.push({
         key,
         cmd: cleaned,
@@ -403,7 +402,7 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
         kind: 'cmd',
         label: `$ ${cleaned}`,
         detail: '',
-        ok: isRunningTurn ? null : true,
+        ok: isRunningTurn ? null : false,
         ts,
         _pending: true,
         _cmd: cleaned,
@@ -417,7 +416,7 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
       const cleaned = stripShellWrapper(cmdDoneM[1]);
       const exitCode = cmdDoneM[2] !== undefined ? Number(cmdDoneM[2]) : 0;
       const ok = exitCode === 0;
-      const key = normalizeCommandKey(cleaned);
+      const key = ev?.itemId ? `item:${ev.itemId}` : normalizeCommandKey(cleaned);
       const matchIdx = findMatchingPendingCmdIndex(pendingCmds, key);
       if (matchIdx >= 0) {
         const p = pendingCmds.splice(matchIdx, 1)[0];
@@ -480,12 +479,12 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
       continue;
     }
 
-    // Runtime Notice (non-fatal amber/warn card — NOT an error state; preserve full text)
-    const noticeM = raw.match(/^Notice:\s*([\s\S]+)$/i);
+    // Runtime Notice (non-fatal amber/warn card — NOT an error state; preserve original newlines & indentation)
+    const noticeM = raw.match(/^Notice:[ \t]*([\s\S]+)$/i);
     if (noticeM) {
-      const body = noticeM[1].replace(/\s+/g, ' ').trim();
-      if (body) {
-        const fullNoticeText = `Notice: ${body}`;
+      const body = noticeM[1].replace(/\r\n?/g, '\n').trimEnd();
+      if (body.trim()) {
+        const fullNoticeText = body.startsWith('\n') ? `Notice:${body}` : `Notice: ${body}`;
         steps.push({
           kind: 'notice',
           level: 'warn',
@@ -556,6 +555,19 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
       cmd: lastPending.cmd,
       ts: lastPending.ts,
     };
+  } else if (!isRunningTurn && pendingCmds.length > 0) {
+    // Preserve unfinished/interrupted commands on settled turns instead of dropping them
+    for (const p of pendingCmds) {
+      const target = steps[p.stepIndex];
+      if (target && target._pending) {
+        target.label = `$ ${p.cmd}`;
+        target.detail = 'interrupted';
+        target.ok = false;
+        target.level = 'warn';
+        target.interrupted = true;
+        target._pending = false;
+      }
+    }
   }
 
   return {
@@ -583,11 +595,25 @@ function partitionEventsByTurns(events, turns, hasActiveRunningTurn) {
     end: Date.parse(tr.completedAt || '') || Number.MAX_SAFE_INTEGER,
   }));
 
+  const isFollowupBoundary = (ev) =>
+    ev?.type === 'followup' || /^Follow-up sent:/i.test(String(ev?.text || '').trim());
+  const followupsCount = events.filter(isFollowupBoundary).length;
+  let markerBucket = totalBuckets - 1 - followupsCount;
+  let hasMarker = false;
+
   for (const ev of events) {
+    if (isFollowupBoundary(ev)) {
+      markerBucket = Math.min(totalBuckets - 1, Math.max(0, markerBucket + 1));
+      hasMarker = true;
+    }
+    if (hasMarker) {
+      buckets[markerBucket].push(ev);
+      continue;
+    }
     const tMs = Date.parse(ev.ts || '') || 0;
     let placed = false;
     for (let i = 0; i < bounds.length; i++) {
-      if (tMs <= bounds[i].end + 500) {
+      if (tMs <= bounds[i].end) {
         buckets[i].push(ev);
         placed = true;
         break;
@@ -722,8 +748,21 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
   for (const w of targetWorkers) {
     const st = workerStates.find((x) => x.workerName === w.name);
     const events = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
+    const isActive = st?.status === 'running' || st?.status === 'stopping';
     const pendingCmds = [];
-    let lastTurnFailEntry = null;
+    let turnFailEntries = [];
+
+    const markPendingCmdsInterrupted = (suffix = 'interrupted') => {
+      while (pendingCmds.length > 0) {
+        const p = pendingCmds.shift();
+        if (p?.entry) {
+          p.entry.status = 'warn';
+          p.entry.badge = '■';
+          p.entry.interrupted = true;
+          p.entry.text = `$ ${p.cmd} (${suffix})`;
+        }
+      }
+    };
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
@@ -732,15 +771,15 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
       const ts = ev?.ts || '';
       const tsMs = Date.parse(ts) || 0;
 
-      if (raw === 'Turn started' || raw.startsWith('Follow-up sent:')) {
-        lastTurnFailEntry = null;
+      if (raw === 'Turn started' || raw.startsWith('Follow-up sent:') || ev?.type === 'followup') {
+        markPendingCmdsInterrupted('interrupted');
+        turnFailEntries = [];
       }
 
       const startM = raw.match(/^Command started:\s*([\s\S]+)$/i);
       if (startM) {
         const cleaned = stripShellWrapper(startM[1]);
-        const key = normalizeCommandKey(cleaned);
-        const isActive = st?.status === 'running' || st?.status === 'stopping';
+        const key = ev?.itemId ? `item:${ev.itemId}` : normalizeCommandKey(cleaned);
         const entry = {
           key: `${w.name}:${i}:${ts}`,
           workerName: w.name,
@@ -748,10 +787,10 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
           tsMs,
           seq: i,
           text: `$ ${cleaned}`,
-          status: isActive ? 'running' : 'ok',
-          badge: isActive ? '●' : '✓',
+          status: 'running',
+          badge: '●',
         };
-        pendingCmds.push({ key, entry });
+        pendingCmds.push({ key, cmd: cleaned, entry });
         rows.push(entry);
         continue;
       }
@@ -760,7 +799,7 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
       if (doneM) {
         const cleaned = stripShellWrapper(doneM[1]);
         const exitCode = doneM[2] !== undefined ? Number(doneM[2]) : 0;
-        const key = normalizeCommandKey(cleaned);
+        const key = ev?.itemId ? `item:${ev.itemId}` : normalizeCommandKey(cleaned);
         const matchIdx = findMatchingPendingCmdIndex(pendingCmds, key);
         if (matchIdx >= 0) {
           const existing = pendingCmds.splice(matchIdx, 1)[0].entry;
@@ -786,7 +825,7 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
 
       const isNotice = /^Notice:/i.test(raw);
       if (isNotice) {
-        const fullNoticeText = raw.replace(/\s+/g, ' ').trim();
+        const fullNoticeText = raw.replace(/\r\n?/g, '\n').trimEnd();
         rows.push({
           key: `${w.name}:${i}:${ts}`,
           workerName: w.name,
@@ -804,18 +843,18 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
         ev.type === 'error' || ev.type === 'turn.failed' || /^(Error|Execution error|Turn failed):/i.test(raw);
       if (isFail) {
         const normalizedErr = normalizeErrorMessage(raw);
-        if (
-          lastTurnFailEntry &&
-          errorBodiesMatch(lastTurnFailEntry._normalizedErr || lastTurnFailEntry.text, normalizedErr || raw)
-        ) {
+        const existingFail = turnFailEntries.find((entry) =>
+          errorBodiesMatch(entry._normalizedErr || entry.text, normalizedErr || raw),
+        );
+        if (existingFail) {
           if (
-            normalizedErr.length > (lastTurnFailEntry._normalizedErr || '').length &&
+            normalizedErr.length > (existingFail._normalizedErr || '').length &&
             !/(?:…|\.{3})\s*$/.test(normalizedErr)
           ) {
-            lastTurnFailEntry.text = cleanActivityLine(raw, 280);
-            lastTurnFailEntry._normalizedErr = normalizedErr;
-            lastTurnFailEntry.ts = ts || lastTurnFailEntry.ts;
-            lastTurnFailEntry.tsMs = tsMs || lastTurnFailEntry.tsMs;
+            existingFail.text = cleanActivityLine(raw, 280);
+            existingFail._normalizedErr = normalizedErr;
+            existingFail.ts = ts || existingFail.ts;
+            existingFail.tsMs = tsMs || existingFail.tsMs;
           }
           continue;
         }
@@ -830,7 +869,7 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
           badge: '✕',
           _normalizedErr: normalizedErr,
         };
-        lastTurnFailEntry = failEntry;
+        turnFailEntries.push(failEntry);
         rows.push(failEntry);
         continue;
       }
@@ -846,6 +885,11 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
         status: isDone ? 'ok' : 'info',
         badge: isDone ? '✓' : '·',
       });
+    }
+
+    if (!isActive && pendingCmds.length > 0) {
+      const suffix = st?.status === 'completed' ? 'incomplete' : 'interrupted';
+      markPendingCmdsInterrupted(suffix);
     }
   }
 

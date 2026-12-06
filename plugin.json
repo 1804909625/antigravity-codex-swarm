@@ -1,7 +1,7 @@
 {
   "name": "codex-swarm",
   "displayName": "Codex Swarm",
-  "version": "2.5.1",
+  "version": "2.6.0",
   "description": "Direct-connect Codex multi-agent plugin for Antigravity powered by @openai/codex-sdk, featuring a global sidebar + side-pane 4-view visual dashboard (Overview/Feed/Workers/Graph), inline follow-ups, Git worktree isolation, and foolproof scheduled + one-click resource reclamation.",
   "author": {
     "name": "1804909625",

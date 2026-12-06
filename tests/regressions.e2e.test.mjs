@@ -31,7 +31,7 @@ const {
   stripShellWrapper: stripUiShellWrapper,
 } = await loadUiSrc('feed-utils');
 const { normalizeAvatarStatus } = await loadUiSrc('bee-avatars');
-const { t: translateUi } = await loadUiSrc('i18n');
+const { formatDurationMs, t: translateUi } = await loadUiSrc('i18n');
 const { CodexResourceReclaimer } = await loadSrc('reclaimer');
 const { CodexSwarmStore } = await loadSrc('store');
 const { resolveWorkerDraft, sanitizeWorkerName } = await loadSrc('router');
@@ -965,4 +965,364 @@ test('stopping status maps as active avatar and yields statusStopping workedLabe
       `${locale}: stopping worker workedLabel must not fall back to statusPending`,
     );
   }
+});
+
+test('v2.6 P1-12: cross-instance concurrent startPlan & sendWorkerMessage claim lease atomically and invoke SDK once', { timeout: 20_000 }, async t => {
+  const temp = makeTempDir(t, '.reg-p1-12-');
+  const dataDir = path.join(temp, 'data');
+  const storeA = new CodexSwarmStore(dataDir);
+  const storeB = new CodexSwarmStore(dataDir);
+  const plan = storeA.createPlan({
+    workers: [{ name: 'solo', workspace: 'inherit', model: 'm', reasoningEffort: 'high', task: 'Run once' }],
+    cwd: temp,
+    conversationId: 'conv-p1-12',
+    approvalMode: 'auto',
+  });
+
+  let startCalls = 0;
+  let resumeCalls = 0;
+  const gate1 = Promise.withResolvers();
+  const gate2 = Promise.withResolvers();
+  const makeClient = () => ({
+    startThread: () => {
+      startCalls += 1;
+      return {
+        runStreamed: async () => ({
+          events: (async function* () {
+            yield { type: 'thread.started', thread_id: 'thr-p1-12-001' };
+            yield { type: 'turn.started' };
+            await gate1.promise;
+            yield { type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'First turn done' } };
+            yield { type: 'turn.completed', usage: { input_tokens: 5, output_tokens: 2, cached_input_tokens: 0 } };
+          })(),
+        }),
+      };
+    },
+    resumeThread: () => {
+      resumeCalls += 1;
+      return {
+        runStreamed: async () => ({
+          events: (async function* () {
+            yield { type: 'turn.started' };
+            await gate2.promise;
+            yield { type: 'item.completed', item: { id: 'm2', type: 'agent_message', text: 'Follow-up done' } };
+            yield { type: 'turn.completed', usage: { input_tokens: 5, output_tokens: 2, cached_input_tokens: 0 } };
+          })(),
+        }),
+      };
+    },
+  });
+
+  const runnerA = new CodexSwarmRunner({ store: storeA, ownerInstanceId: 'inst-A', createCodexClient: makeClient });
+  const runnerB = new CodexSwarmRunner({ store: storeB, ownerInstanceId: 'inst-B', createCodexClient: makeClient });
+  t.after(async () => {
+    gate1.resolve();
+    gate2.resolve();
+    await Promise.allSettled([runnerA.shutdownAll(), runnerB.shutdownAll()]);
+  });
+
+  // Two distinct MCP runner instances call startPlan against the same shared dataDir
+  runnerA.startPlan(plan.id);
+  runnerB.startPlan(plan.id);
+  await new Promise(r => setTimeout(r, 120));
+  assert.equal(startCalls, 1, 'concurrent cross-instance startPlan must invoke SDK startThread exactly once');
+
+  gate1.resolve();
+  const settled1 = await runnerA.waitForPlan(plan.id, { timeoutSec: 10 });
+  assert.equal(settled1.settled, true);
+  assert.equal(storeA.getWorkerState(plan.id, 'solo').status, 'completed');
+
+  // Two distinct MCP runner instances race to send a follow-up to the same worker
+  let secondErr = null;
+  runnerA.sendWorkerMessage(plan.id, 'solo', 'Follow-up A');
+  try {
+    runnerB.sendWorkerMessage(plan.id, 'solo', 'Follow-up B');
+  } catch (err) {
+    secondErr = err;
+  }
+  await new Promise(r => setTimeout(r, 120));
+  assert.equal(resumeCalls, 1, 'concurrent cross-instance sendWorkerMessage must invoke SDK resumeThread exactly once');
+  assert.ok(secondErr, 'competing cross-instance sendWorkerMessage must reject with busy error');
+  assert.match(String(secondErr.code || secondErr.message || ''), /WORKER_BUSY|already running|busy/i);
+
+  gate2.resolve();
+  const settled2 = await runnerA.waitForPlan(plan.id, { timeoutSec: 10 });
+  assert.equal(settled2.settled, true);
+});
+
+test('v2.6 P1-13: launched plan with pending/missing worker is NOT reclaimed; failed plan unlink aborts partial delete; sibling launches survive single-worker init failure', { timeout: 20_000 }, async t => {
+  const temp = makeTempDir(t, '.reg-p1-13-');
+  const store = new CodexSwarmStore(path.join(temp, 'data'));
+
+  // 1. Launched plan with a roster worker having NO state file (or status: 'pending') must NOT be reclaimed
+  const planPending = store.createPlan({
+    workers: [
+      { name: 'w-done', workspace: 'inherit', task: 'Done' },
+      { name: 'w-missing', workspace: 'inherit', task: 'Not initialized yet' },
+    ],
+    cwd: temp,
+    conversationId: 'conv-p1-13',
+    approvalMode: 'auto',
+  });
+  store.markPlanLaunched(planPending.id);
+  const oldIso = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+  store.upsertWorkerState(planPending.id, 'w-done', { status: 'completed', finishedAt: oldIso });
+
+  const reclaimer = new CodexResourceReclaimer({ store });
+  const rMissing = await reclaimer.reclaim({ mode: 'manual', planId: planPending.id, forceAllFinished: true });
+  assert.equal(rMissing.summary.reclaimedPlans, 0, 'plan with missing worker state file must NOT be reclaimed');
+  assert.ok(store.getPlan(planPending.id), 'plan with missing worker state must stay intact');
+
+  store.upsertWorkerState(planPending.id, 'w-missing', { status: 'pending' });
+  const rPend = await reclaimer.reclaim({ mode: 'manual', planId: planPending.id, forceAllFinished: true });
+  assert.equal(rPend.summary.reclaimedPlans, 0, 'plan with pending worker must NOT be reclaimed');
+  assert.ok(store.getPlan(planPending.id), 'plan with pending worker must stay intact');
+
+  // 2. Failed plan unlink must abort partial delete (leave worker states intact) and report reclaimedPlans: 0
+  store.upsertWorkerState(planPending.id, 'w-missing', { status: 'completed', finishedAt: oldIso });
+  const planFilePath = path.join(store.plansDir, `${planPending.id}.json`);
+  const origUnlinkSync = fs.unlinkSync;
+  fs.unlinkSync = function patchedUnlink(p) {
+    if (path.resolve(String(p)) === path.resolve(planFilePath)) {
+      const err = new Error('EPERM simulated plan unlink failure');
+      err.code = 'EPERM';
+      throw err;
+    }
+    return origUnlinkSync.call(this, p);
+  };
+  let rFail;
+  try {
+    rFail = await reclaimer.reclaim({ mode: 'manual', planId: planPending.id, forceAllFinished: true });
+  } finally {
+    fs.unlinkSync = origUnlinkSync;
+  }
+  assert.equal(rFail.summary.reclaimedPlans, 0, 'failed plan unlink must report reclaimedPlans: 0');
+  assert.ok(rFail.summary.errors.length >= 1, 'failed plan unlink must record an error');
+  assert.ok(store.getPlan(planPending.id), 'plan file still exists');
+  assert.ok(store.getWorkerState(planPending.id, 'w-done'), 'worker state files must NOT be half-deleted when plan unlink fails');
+  assert.ok(store.getWorkerState(planPending.id, 'w-missing'), 'second worker state file must remain intact');
+
+  // 3. Runner: single-worker worktree failure persists failed state and still launches sibling worker
+  const nonGitDir = path.join(temp, 'non-git-sibling');
+  fs.mkdirSync(nonGitDir, { recursive: true });
+  const planSibling = store.createPlan({
+    workers: [
+      { name: 'bad-wt', workspace: 'share', model: 'm', reasoningEffort: 'high', task: 'Needs git' },
+      { name: 'good-sibling', workspace: 'inherit', model: 'm', reasoningEffort: 'high', task: 'Runs cleanly' },
+    ],
+    cwd: nonGitDir,
+    conversationId: 'conv-p1-13-sib',
+    approvalMode: 'auto',
+  });
+  const runner = new CodexSwarmRunner({
+    store,
+    createCodexClient: () => ({
+      startThread: () => ({
+        runStreamed: async () => ({
+          events: (async function* () {
+            yield { type: 'thread.started', thread_id: 'thr-sibling-ok' };
+            yield { type: 'turn.started' };
+            yield { type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Sibling succeeded' } };
+            yield { type: 'turn.completed', usage: { input_tokens: 4, output_tokens: 2, cached_input_tokens: 0 } };
+          })(),
+        }),
+      }),
+    }),
+  });
+  const prevCeiling = process.env.GIT_CEILING_DIRECTORIES;
+  process.env.GIT_CEILING_DIRECTORIES = temp;
+  try {
+    runner.startPlan(planSibling.id);
+    const settled = await runner.waitForPlan(planSibling.id, { timeoutSec: 10 });
+    assert.equal(settled.settled, true);
+  } finally {
+    if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
+    await runner.shutdownAll();
+  }
+  assert.equal(store.getWorkerState(planSibling.id, 'bad-wt')?.status, 'failed');
+  assert.equal(store.getWorkerState(planSibling.id, 'good-sibling')?.status, 'completed');
+  assert.equal(store.getWorkerState(planSibling.id, 'good-sibling')?.lastMessage, 'Sibling succeeded');
+});
+
+test('v2.6 P1-6 & stopping MCP: expectedUpdatedAt conflict guard, app_get_plan_status updatedAt/locale & pending stop headline', async t => {
+  const { call, raw, dir, data } = await stdioFixture(t);
+  const w1 = { name: 'alpha', role: 'verifier', workspace: 'inherit', sandbox: 'read-only', task: 'Check A' };
+  const w2 = { name: 'beta', role: 'verifier', workspace: 'inherit', sandbox: 'read-only', task: 'Check B' };
+
+  const created = await call('codex_plan_create', {
+    conversationId: 'conv-rev-guard',
+    swarmTitle: 'Rev Guard',
+    goal: 'Guard stale approval',
+    cwd: dir,
+    approvalMode: 'confirm',
+    workers: [w1, w2],
+  });
+  const planId = created.plan.id;
+  const rev1 = created.plan.updatedAt;
+  assert.ok(rev1, 'created plan must have updatedAt');
+
+  const status1 = await call('app_get_plan_status', { planId });
+  assert.equal(status1.status, 'awaiting_approval');
+  assert.equal(status1.updatedAt, rev1, 'app_get_plan_status must expose updatedAt');
+  assert.ok(status1.locale, 'app_get_plan_status must expose current locale');
+
+  // Ensure distinct timestamp for remote edit
+  await new Promise(r => setTimeout(r, 15));
+  const updated = await call('codex_plan_update', {
+    planId,
+    workers: [{ ...w1, task: 'Changed remotely' }, w2],
+  });
+  const rev2 = updated.plan.updatedAt;
+  assert.notEqual(rev2, rev1, 'codex_plan_update must advance updatedAt');
+
+  // Approving with stale expectedUpdatedAt MUST fail with PLAN_REVISION_CONFLICT and zero mutation
+  const staleApprove = await raw('codex_plan_approve', {
+    planId,
+    decision: 'approve',
+    expectedUpdatedAt: rev1,
+    launch: false,
+  });
+  assert.equal(staleApprove.isError, true, 'stale expectedUpdatedAt must fail');
+  assert.match(staleApprove.content?.[0]?.text || '', /PLAN_REVISION_CONFLICT/);
+  assert.equal((await call('app_get_plan_status', { planId })).status, 'awaiting_approval');
+
+  // Approving with matching rev2 succeeds
+  const freshApprove = await call('codex_plan_approve', {
+    planId,
+    decision: 'approve',
+    expectedUpdatedAt: rev2,
+    launch: false,
+  });
+  assert.equal(freshApprove.plan.status, 'approved');
+
+  // Stopping MCP headline: partial remote-owned stopping reports "Stop still pending", all-cancelled reports "Stopped"
+  const store = new CodexSwarmStore(data);
+  store.upsertWorkerState(planId, 'alpha', { status: 'running', ownerInstanceId: null, ownerPid: null, heartbeatAt: null });
+  store.upsertWorkerState(planId, 'beta', {
+    status: 'running',
+    ownerInstanceId: 'other-live-instance',
+    ownerPid: process.pid,
+    heartbeatAt: new Date().toISOString(),
+  });
+  const partialStop = await raw('codex_worker_stop', { planId, conversationId: 'conv-rev-guard' });
+  assert.ok(!partialStop.isError);
+  const partialHeadline = (partialStop.content?.[0]?.text || '').split('\n')[0];
+  assert.match(partialHeadline, /Stop still pending for 1 of 2 worker\(s\)/i);
+  assert.doesNotMatch(partialHeadline, /^Stopped 2 worker/i);
+
+  store.upsertWorkerState(planId, 'alpha', { status: 'running', ownerInstanceId: null, ownerPid: null, heartbeatAt: null });
+  store.upsertWorkerState(planId, 'beta', { status: 'running', ownerInstanceId: null, ownerPid: null, heartbeatAt: null });
+  const fullStop = await raw('codex_worker_stop', { planId, conversationId: 'conv-rev-guard' });
+  assert.ok(!fullStop.isError);
+  const fullHeadline = (fullStop.content?.[0]?.text || '').split('\n')[0];
+  assert.match(fullHeadline, /^Stopped 2 worker\(s\)/i);
+});
+
+test('v2.6 P2 feed-utils & i18n: F1 non-colliding errors, F2 fast followup boundary & newlines, F3 itemId parallel commands, formatDurationMs', () => {
+  // F1: distinct errors where one contains the other must NOT collide
+  const errA = 'Missing input';
+  const errB = 'Audit write failed while recording Missing input';
+  assert.equal(errorBodiesMatch(errA, errB), false, 'distinct errors with substring overlap must not collapse');
+  assert.equal(errorBodiesMatch('Error: Missing input', 'Turn failed: Missing input'), true);
+  assert.equal(errorBodiesMatch('Missing input…', 'Missing input from file'), true, 'explicit truncation marker still matches');
+
+  const ts = ms => new Date(Date.UTC(2026, 11, 6, 12) + ms).toISOString();
+  const f1Events = [
+    { type: 'turn.started', text: 'Turn started', ts: ts(0) },
+    { type: 'error', text: `Error: ${errA}`, ts: ts(20) },
+    { type: 'turn.failed', text: `Turn failed: ${errB}`, ts: ts(40) },
+  ];
+  const wDef = { name: 'w1', task: 'Check' };
+  const f1Vm = buildWorkerTurnsViewModel(
+    { id: 'p-f1-p2', workers: [wDef] },
+    wDef,
+    {
+      workerName: 'w1',
+      status: 'failed',
+      error: errB,
+      turns: [{ turnIndex: 1, ts: ts(0), completedAt: ts(50), status: 'failed', error: errB }],
+      recentEvents: f1Events,
+    },
+    'en',
+  );
+  assert.equal(f1Vm[0].errorBanner, errB);
+  assert.equal(
+    f1Vm[0].steps.some(s => s.kind === 'error' && s.label.includes(errA)),
+    true,
+    'distinct earlier error must remain visible alongside terminal errorBanner',
+  );
+  const f1Raw = buildCompactLogEntries([wDef], [wDef], [{ workerName: 'w1', status: 'failed', recentEvents: f1Events }])
+    .filter(r => r.status === 'fail');
+  assert.equal(f1Raw.length, 2, 'raw log must preserve both distinct errors');
+
+  // F2: fast follow-up (100ms gap < old 500ms bleed) assigns Turn 2 Notice to Turn 2 and preserves newlines
+  const multilineNotice = 'Notice: Header line\n  indented detail line\n  tail marker F2-KEEP';
+  const f2Events = [
+    { type: 'turn.started', text: 'Turn started', ts: ts(0) },
+    { type: 'item.completed', text: 'Notice: First turn note', ts: ts(50) },
+    { type: 'turn.completed', text: 'Turn completed', ts: ts(100) },
+    { type: 'followup', text: 'Follow-up sent: Quick second turn', ts: ts(200) },
+    { type: 'turn.started', text: 'Turn started', ts: ts(205) },
+    { type: 'item.completed', text: multilineNotice, ts: ts(220) },
+    { type: 'turn.completed', text: 'Turn completed', ts: ts(260) },
+  ];
+  const f2Vm = buildWorkerTurnsViewModel(
+    { id: 'p-f2-p2', workers: [wDef] },
+    wDef,
+    {
+      workerName: 'w1',
+      status: 'completed',
+      turns: [
+        { turnIndex: 1, ts: ts(0), completedAt: ts(100), response: 'R1' },
+        { turnIndex: 2, ts: ts(200), completedAt: ts(260), resumed: true, prompt: 'Quick second turn', response: 'R2' },
+      ],
+      recentEvents: f2Events,
+    },
+    'en',
+  );
+  assert.equal(f2Vm.length, 2);
+  const t1Notices = f2Vm[0].steps.filter(s => s.kind === 'notice');
+  const t2Notices = f2Vm[1].steps.filter(s => s.kind === 'notice');
+  assert.equal(t1Notices.length, 1, 'Turn 1 must only get Turn 1 notice');
+  assert.equal(t2Notices.length, 1, 'Turn 2 must get Turn 2 notice even with 100ms gap');
+  assert.ok(t2Notices[0].label.includes('Header line\n  indented detail line\n  tail marker F2-KEEP'),
+    'Notice text must preserve newlines and indentation');
+
+  // F3: parallel long commands with identical head & tail pair exit codes accurately via itemId
+  const prefix = '"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -Command ';
+  const head = 'Write-Output "START-SHARED-' + 'A'.repeat(180) + '" ; ';
+  const tail = ' ; Write-Output "' + 'Z'.repeat(30) + '-END-SHARED"';
+  const cmdA = `${prefix}"${head}echo MIDDLE-ONE${tail}"`;
+  const cmdB = `${prefix}"${head}echo MIDDLE-TWO${tail}"`;
+  const sA = summarizeSdkEvent({ type: 'item.started', item: { id: 'item-cmd-a', type: 'command_execution', command: cmdA } });
+  const sB = summarizeSdkEvent({ type: 'item.started', item: { id: 'item-cmd-b', type: 'command_execution', command: cmdB } });
+  const dA = summarizeSdkEvent({ type: 'item.completed', item: { id: 'item-cmd-a', type: 'command_execution', command: cmdA, exit_code: 0 } });
+  const dB = summarizeSdkEvent({ type: 'item.completed', item: { id: 'item-cmd-b', type: 'command_execution', command: cmdB, exit_code: 1 } });
+  assert.equal(sA.itemId, 'item-cmd-a');
+  assert.equal(sB.itemId, 'item-cmd-b');
+  assert.ok(sA.text.includes('-END-SHARED'), 'long command summary must preserve 60-char tail');
+
+  const f3Events = [
+    { type: sA.type, text: sA.text, itemId: sA.itemId, ts: ts(0) },
+    { type: sB.type, text: sB.text, itemId: sB.itemId, ts: ts(10) },
+    { type: dA.type, text: dA.text, itemId: dA.itemId, ts: ts(20) },
+    { type: dB.type, text: dB.text, itemId: dB.itemId, ts: ts(30) },
+  ];
+  const f3Steps = parseEventsToSteps(f3Events, false).steps;
+  assert.equal(f3Steps.length, 2);
+  assert.equal(f3Steps[0].detail, 'exit 0', 'first started command (item-cmd-a) must get exit 0');
+  assert.equal(f3Steps[0].ok, true);
+  assert.equal(f3Steps[1].detail, 'exit 1', 'second started command (item-cmd-b) must get exit 1');
+  assert.equal(f3Steps[1].ok, false);
+
+  const f3Raw = buildCompactLogEntries([wDef], [wDef], [{ workerName: 'w1', status: 'completed', recentEvents: f3Events }]);
+  assert.equal(f3Raw.length, 2);
+  assert.equal(f3Raw[0].status, 'ok');
+  assert.equal(f3Raw[1].status, 'fail');
+
+  // i18n formatDurationMs boundary rounding
+  assert.equal(formatDurationMs(119_900), '2m 0s', '119900ms must round to 2m 0s, never 1m 60s');
+  assert.equal(formatDurationMs(60_000), '1m 0s');
+  assert.equal(formatDurationMs(3_599_600), '1h 0m');
 });

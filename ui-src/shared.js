@@ -24,22 +24,30 @@ export function renderModelOptions(dashboard, worker, locale = 'zh-CN') {
   let html = '';
   const visibleModels = visibleGroup?.models || [];
   const hiddenModels = hiddenGroup?.models || [];
-  const selectedIsHidden = hiddenModels.some((m) => m.slug === worker.model);
+  const workerModel = String(worker?.model || '').trim();
+  const inVisible = visibleModels.some((m) => m.slug === workerModel);
+  const inHidden = hiddenModels.some((m) => m.slug === workerModel);
   const showHidden =
-    Boolean(dashboard?.settings?.showHiddenModels) || selectedIsHidden;
+    Boolean(dashboard?.settings?.showHiddenModels) || inHidden;
+
+  // Preserve any plan-stored model missing from current catalog so dropdown never silently swaps models
+  if (workerModel && !inVisible && !inHidden) {
+    const fallbackLabel = worker?.modelDisplayName || workerModel;
+    html += `<option value="${escapeHtml(workerModel)}" selected>${escapeHtml(fallbackLabel)}</option>`;
+  }
 
   // Single unified optgroup sorted newest-to-oldest (matches right pane)
   if (visibleModels.length > 0) {
     html += `<optgroup label="${escapeHtml(t(loc, 'groupVisible'))}">`;
     for (const m of visibleModels) {
-      html += `<option value="${escapeHtml(m.slug)}" ${m.slug === worker.model ? 'selected' : ''}>${escapeHtml(m.displayName)}</option>`;
+      html += `<option value="${escapeHtml(m.slug)}" ${m.slug === workerModel ? 'selected' : ''}>${escapeHtml(m.displayName)}</option>`;
     }
     html += '</optgroup>';
   }
   if (showHidden && hiddenModels.length > 0) {
     html += `<optgroup label="${escapeHtml(t(loc, 'groupHidden'))}">`;
     for (const m of hiddenModels) {
-      html += `<option value="${escapeHtml(m.slug)}" ${m.slug === worker.model ? 'selected' : ''}>${escapeHtml(m.displayName)}</option>`;
+      html += `<option value="${escapeHtml(m.slug)}" ${m.slug === workerModel ? 'selected' : ''}>${escapeHtml(m.displayName)}</option>`;
     }
     html += '</optgroup>';
   }
@@ -48,13 +56,18 @@ export function renderModelOptions(dashboard, worker, locale = 'zh-CN') {
 
 export function renderEffortOptions(dashboard, modelSlug, currentEffort) {
   const entry = findModelEntry(dashboard, modelSlug);
-  const efforts = entry?.supportedEfforts?.length
+  const baseEfforts = entry?.supportedEfforts?.length
     ? entry.supportedEfforts
     : ['low', 'medium', 'high', 'xhigh'];
+  const effortVal = String(currentEffort || '').trim();
+  const efforts =
+    effortVal && !baseEfforts.includes(effortVal)
+      ? [effortVal, ...baseEfforts]
+      : baseEfforts;
   return efforts
     .map(
       (e) =>
-        `<option value="${escapeHtml(e)}" ${e === currentEffort ? 'selected' : ''}>${escapeHtml(e)}</option>`,
+        `<option value="${escapeHtml(e)}" ${e === effortVal ? 'selected' : ''}>${escapeHtml(e)}</option>`,
     )
     .join('');
 }
@@ -107,10 +120,10 @@ export function renderRosterEditorRows(
               <option value="branch" ${w.workspace === 'branch' ? 'selected' : ''}>branch</option>
             </select>
           </div>
-          <div class="roster-task-toggle dala-trans ${isOpen ? 'is-open' : ''}" data-action="toggle-task" data-idx="${idx}" aria-expanded="${isOpen ? 'true' : 'false'}">
+          <button type="button" class="roster-task-toggle dala-trans ${isOpen ? 'is-open' : ''}" data-action="toggle-task" data-idx="${idx}" aria-expanded="${isOpen ? 'true' : 'false'}">
             <span class="task-caret" aria-hidden="true">›</span>
             <span class="truncate">${escapeHtml(taskPreview || t(loc, 'taskToggleEmpty'))}</span>
-          </div>
+          </button>
           <div class="collapse-wrap task-collapse-wrap ${isOpen ? 'is-open' : ''}" data-task-wrap="${idx}" aria-hidden="${isOpen ? 'false' : 'true'}">
             <div class="collapse-inner">
               <textarea class="roster-textarea" data-field="task" data-idx="${idx}" ${editable ? '' : 'disabled'} tabindex="${isOpen ? '0' : '-1'}">${escapeHtml(w.task || '')}</textarea>

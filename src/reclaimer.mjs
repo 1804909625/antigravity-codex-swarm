@@ -194,8 +194,7 @@ export class CodexResourceReclaimer {
         return true;
       }
     }
-    if (st?.status === 'stopping') return true;
-    if (st?.status === 'running') {
+    if (st?.status === 'running' || st?.status === 'stopping') {
       if (!hasWorkerLeaseMetadata(st)) {
         return true;
       }
@@ -222,9 +221,33 @@ export class CodexResourceReclaimer {
 
     for (const plan of plans) {
       const states = this.store.listWorkerStates(plan.id);
+      const stateByName = new Map();
+      for (const st of states) {
+        if (st?.workerName) stateByName.set(st.workerName, st);
+      }
+      const rosterNames = (Array.isArray(plan.workers) ? plan.workers : [])
+        .map((w) => String(w?.name || '').trim())
+        .filter(Boolean);
+
       let planHasActive = false;
       let planHasDirty = false;
-      let planHasFinishedWorkers = states.length > 0;
+      let planHasFinishedWorkers =
+        rosterNames.length > 0 ? true : states.length > 0;
+
+      if (plan.status === 'launched') {
+        for (const wName of rosterNames) {
+          if (!stateByName.has(wName)) {
+            planHasFinishedWorkers = false;
+            if (
+              this.runner &&
+              typeof this.runner.isWorkerActive === 'function' &&
+              this.runner.isWorkerActive(plan.id, wName)
+            ) {
+              planHasActive = true;
+            }
+          }
+        }
+      }
 
       for (const st of states) {
         if (this.isWorkerActive(plan.id, st.workerName, st)) {
@@ -371,10 +394,37 @@ export class CodexResourceReclaimer {
 
       for (const plan of plans) {
         const states = this.store.listWorkerStates(plan.id);
+        const stateByName = new Map();
+        for (const st of states) {
+          if (st?.workerName) stateByName.set(st.workerName, st);
+        }
+        const rosterNames = (Array.isArray(plan.workers) ? plan.workers : [])
+          .map((w) => String(w?.name || '').trim())
+          .filter(Boolean);
+
         let planHasActiveOrPending = false;
         let planHasRemainingWorktree = false;
         let planHasUnreclaimedSession = false;
         let latestPlanFinishedMs = Date.parse(plan.updatedAt || plan.createdAt || '') || 0;
+
+        // Protect launched plans whose roster includes any uninitialized worker with no state file yet
+        if (plan.status === 'launched') {
+          if (rosterNames.length === 0 && states.length === 0) {
+            planHasActiveOrPending = true;
+          }
+          for (const wName of rosterNames) {
+            if (!stateByName.has(wName)) {
+              planHasActiveOrPending = true;
+              if (
+                this.runner &&
+                typeof this.runner.isWorkerActive === 'function' &&
+                this.runner.isWorkerActive(plan.id, wName)
+              ) {
+                summary.skippedRunning++;
+              }
+            }
+          }
+        }
 
         for (const st of states) {
           if (this.isWorkerActive(plan.id, st.workerName, st)) {
@@ -398,6 +448,11 @@ export class CodexResourceReclaimer {
               worktreesRoot: this.store.worktreesDir,
             });
             if (!wt.exists || !wt.dirty) {
+              continue;
+            }
+            if (wt.state === 'unknown' && !forceDirtyWorktrees) {
+              summary.skippedDirtyWorktrees++;
+              planHasRemainingWorktree = true;
               continue;
             }
             if (skipDirty) {
@@ -490,6 +545,12 @@ export class CodexResourceReclaimer {
               branch: currentState.branch,
               worktreesRoot: this.store.worktreesDir,
             });
+            const isConfirmedManagedDirty = wt.state === 'dirty';
+            const isUnknownState = wt.state === 'unknown';
+            const canForceDirty = Boolean(
+              forceDirtyWorktrees || (!skipDirty && isConfirmedManagedDirty),
+            );
+
             if (!wt.exists) {
               if (currentState.repoRoot) reposToPrune.add(currentState.repoRoot);
               currentState = this.store.upsertWorkerState(plan.id, st.workerName, {
@@ -497,7 +558,10 @@ export class CodexResourceReclaimer {
                 worktreeCleaned: true,
                 worktreeReclaimedAt: nowIso,
               });
-            } else if (wt.dirty && skipDirty) {
+            } else if (isUnknownState && !forceDirtyWorktrees) {
+              summary.skippedDirtyWorktrees++;
+              planHasRemainingWorktree = true;
+            } else if (wt.dirty && !canForceDirty) {
               summary.skippedDirtyWorktrees++;
               planHasRemainingWorktree = true;
             } else {
@@ -506,7 +570,7 @@ export class CodexResourceReclaimer {
                 worktreePath: currentState.worktreePath,
                 branch: currentState.branch,
                 worktreesRoot: this.store.worktreesDir,
-                force: Boolean(forceDirtyWorktrees),
+                force: canForceDirty,
               });
               if (currentState.repoRoot) reposToPrune.add(currentState.repoRoot);
               if (cleanRes.worktreeRemoved) {
@@ -551,8 +615,11 @@ export class CodexResourceReclaimer {
           !planHasRemainingWorktree &&
           !protectedSet.has(plan.id)
         ) {
-          if (this.store.deletePlanAndWorkerFiles(plan.id)) {
+          const delRes = this.store.deletePlanAndWorkerFiles(plan.id);
+          if (delRes && delRes.removed === true) {
             summary.reclaimedPlans++;
+          } else if (delRes && delRes.error) {
+            summary.errors.push(`${plan.id} plan: ${delRes.error}`);
           }
         }
       }

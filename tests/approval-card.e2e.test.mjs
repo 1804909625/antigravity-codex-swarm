@@ -7,8 +7,11 @@ import { openApp } from './helpers/browser-host.mjs';
 const htmlPath = path.join(process.env.SWARM_E2E_UI_DIR || 'ui', 'approval-card.html');
 const model = { slug: 'model-test', displayName: 'Test', supportedEfforts: ['low', 'high'] };
 async function setup(t, options = {}) {
-  const plan = { id: 'p-test', status: 'awaiting_approval', approvalMode: 'confirm', swarmTitle: 'Audit',
-    workers: [{ name: 'tester', model: model.slug, reasoningEffort: 'high', workspace: 'branch', task: 'Run tests' }] };
+  const plan = {
+    id: 'p-test', status: 'awaiting_approval', approvalMode: 'confirm', swarmTitle: 'Audit',
+    ...(options.updatedAt ? { updatedAt: options.updatedAt } : {}),
+    workers: [{ name: 'tester', model: model.slug, reasoningEffort: 'high', workspace: 'branch', task: 'Run tests' }],
+  };
   const app = await openApp({
     htmlPath, toolResult: { structuredContent: { plan } },
     onTool: async (name, args) => {
@@ -17,11 +20,19 @@ async function setup(t, options = {}) {
         const custom = await options.onDashboardState?.(args, plan);
         if (custom) return custom;
         return { structuredContent: {
-          activePlan: plan, settings: { locale: options.locale || 'en' },
+          activePlan: plan, settings: { locale: options.getLocale ? options.getLocale() : (options.locale || 'en') },
           catalog: { allModels: [model], groups: [{ models: [model] }] },
         } };
       }
-      if (name === 'app_get_plan_status') return { structuredContent: { status: plan.status } };
+      if (name === 'app_get_plan_status') {
+        return {
+          structuredContent: {
+            status: plan.status,
+            ...(plan.updatedAt ? { updatedAt: plan.updatedAt } : {}),
+            locale: options.getLocale ? options.getLocale() : (options.locale || 'en'),
+          },
+        };
+      }
       if (name === 'codex_plan_update') {
         const response = await options.beforeUpdate?.(args);
         if (response) return response;
@@ -227,4 +238,85 @@ test('P2-3: dynamic host locale switch updates card labels without discarding un
   } finally {
     hold.resolve();
   }
+});
+
+test('P1-6: approval card detects remote roster updatedAt change via polling and reloads latest roster', async t => {
+  const { frame, calls, plan } = await setup(t, { updatedAt: '2026-12-07T05:00:00.000Z' });
+  assert.equal(await frame.locator('[data-field=name]').inputValue(), 'tester');
+  const dashCountBefore = calls.filter(c => c.name === 'app_get_dashboard_state').length;
+
+  // Simulate remote roster update while card is open and clean
+  plan.updatedAt = '2026-12-07T05:01:00.000Z';
+  plan.workers = [{ ...plan.workers[0], name: 'remote-updated-worker', task: 'Updated remote task' }];
+
+  await frame.waitForFunction(
+    () => document.querySelector('[data-field=name]')?.value === 'remote-updated-worker',
+    undefined,
+    { timeout: 6000 },
+  );
+  assert.ok(
+    calls.filter(c => c.name === 'app_get_dashboard_state').length > dashCountBefore,
+    'updatedAt change in app_get_plan_status must trigger a full dashboard reload',
+  );
+  assert.equal(await frame.locator('[data-field=name]').inputValue(), 'remote-updated-worker');
+});
+
+test('P1-6: expectedUpdatedAt mismatch (PLAN_REVISION_CONFLICT) blocks stale approval and reloads latest roster', async t => {
+  let conflictOnce = true;
+  const approveArgs = [];
+  const { frame, messages, plan } = await setup(t, {
+    updatedAt: '2026-12-07T05:00:00.000Z',
+    beforeDecision: args => {
+      approveArgs.push({ ...args });
+      if (args.decision === 'approve' && conflictOnce) {
+        conflictOnce = false;
+        plan.updatedAt = '2026-12-07T05:02:00.000Z';
+        plan.workers = [{ ...plan.workers[0], name: 'roster-v2', task: 'Fresh v2 task' }];
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'PLAN_REVISION_CONFLICT: plan roster changed remotely before approval' }],
+        };
+      }
+      return null;
+    },
+  });
+
+  await frame.locator('#btn-approve-launch').click();
+  await frame.waitForFunction(
+    () => document.querySelector('[data-field=name]')?.value === 'roster-v2',
+    undefined,
+    { timeout: 5000 },
+  );
+  assert.equal(approveArgs.length, 1);
+  assert.equal(approveArgs[0].expectedUpdatedAt, '2026-12-07T05:00:00.000Z');
+  assert.equal(await frame.locator('.inline-dialog.readonly').count(), 0,
+    'PLAN_REVISION_CONFLICT must keep approval card unlocked for re-review');
+  assert.deepEqual(messages, [], 'conflicted approval must not wake coordinator');
+
+  // Approving the refreshed v2 roster sends the updated expectedUpdatedAt and succeeds
+  await frame.locator('#btn-approve-launch').click();
+  await locked(frame);
+  assert.equal(approveArgs.length, 2);
+  assert.equal(approveArgs[1].expectedUpdatedAt, '2026-12-07T05:02:00.000Z');
+  assert.equal(await frame.locator('[data-field=name]').inputValue(), 'roster-v2');
+  assert.match(await wake(messages), /p-test/);
+});
+
+test('P1-6: first-load MCP error shows error UI with retry button instead of stuck spinner', async t => {
+  let failFirst = true;
+  const { frame } = await setup(t, {
+    skipWaitApprove: true,
+    onDashboardState: () => {
+      if (failFirst) {
+        failFirst = false;
+        return { isError: true, content: [{ type: 'text', text: 'transient first-load error' }] };
+      }
+      return null;
+    },
+  });
+  const retryBtn = frame.locator('#btn-card-retry');
+  await retryBtn.waitFor({ state: 'visible' });
+  await retryBtn.click();
+  await frame.locator('#btn-approve-launch').waitFor({ state: 'visible' });
+  assert.equal(await frame.locator('[data-field=name]').inputValue(), 'tester');
 });

@@ -40,6 +40,33 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Normalize step index across hook inputs and transcript entries.
+ * Supports `step_index`, `stepIndex`, `step_idx`, and `stepIdx` (as finite number or numeric string).
+ */
+export function normalizeStepIndex(source) {
+  if (source === null || source === undefined) return null;
+  let raw = source;
+  if (typeof source === 'object') {
+    raw =
+      source.step_index ??
+      source.stepIndex ??
+      source.step_idx ??
+      source.stepIdx ??
+      null;
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw;
+  }
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const parsed = Number(raw.trim());
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
 export function payloadMentionsPlanId(source, planId) {
   const pid = String(planId || '').trim();
   if (!pid || !source) return false;
@@ -96,12 +123,7 @@ export function extractAnswerFromEntry(entry) {
         ? completedMs
         : createdMs;
 
-  const stepIndex =
-    typeof entry.step_index === 'number'
-      ? entry.step_index
-      : typeof entry.stepIdx === 'number'
-        ? entry.stepIdx
-        : null;
+  const stepIndex = normalizeStepIndex(entry);
 
   const toolCallId =
     entry.tool_call_id || entry.toolCallId || entry.call_id || null;
@@ -146,12 +168,13 @@ function readTailLines(filePath, maxBytes = TAIL_BYTES) {
  */
 export function findLatestAnswerInTranscript(
   transcriptPath,
-  { stepIdx = null, planId = '', payloadContext = null } = {},
+  { stepIdx = null, stepIndex = null, planId = '', payloadContext = null } = {},
 ) {
   const cleanPlanId = String(planId || '').trim();
   if (!cleanPlanId) return null;
   if (!transcriptPath || !fs.existsSync(transcriptPath)) return null;
 
+  const targetStep = normalizeStepIndex(stepIdx ?? stepIndex);
   const lines = readTailLines(transcriptPath);
   const parsedEntries = [];
   const entriesByStep = new Map();
@@ -168,12 +191,7 @@ export function findLatestAnswerInTranscript(
     }
     if (!obj || typeof obj !== 'object') continue;
 
-    const objStep =
-      typeof obj.step_index === 'number'
-        ? obj.step_index
-        : typeof obj.stepIdx === 'number'
-          ? obj.stepIdx
-          : null;
+    const objStep = normalizeStepIndex(obj);
     if (objStep !== null) {
       let list = entriesByStep.get(objStep);
       if (!list) {
@@ -216,9 +234,9 @@ export function findLatestAnswerInTranscript(
     return false;
   };
 
-  // When PostToolUse provides stepIdx, match ONLY that exact step (never fall back to other steps)
-  if (typeof stepIdx === 'number' && Number.isFinite(stepIdx)) {
-    const exact = parsedEntries.find((e) => e.stepIndex === stepIdx);
+  // When PostToolUse provides stepIdx/stepIndex, match ONLY that exact step (never fall back to other steps)
+  if (targetStep !== null) {
+    const exact = parsedEntries.find((e) => e.stepIndex === targetStep);
     if (!exact) return null;
     return matchesPlanReference(exact, true) ? exact : null;
   }
@@ -254,11 +272,7 @@ export function syncApprovalFromHookPayload(payload, { dataDir } = {}) {
   const transcriptPath = String(
     payload.transcriptPath || payload.transcript_path || '',
   ).trim();
-  const rawStepIdx = payload.stepIdx ?? payload.step_idx;
-  const stepIdx =
-    typeof rawStepIdx === 'number' && Number.isFinite(rawStepIdx)
-      ? rawStepIdx
-      : null;
+  const stepIdx = normalizeStepIndex(payload);
 
   const payloadContext = {
     tool_input: payload.tool_input ?? payload.toolInput ?? payload.input ?? null,

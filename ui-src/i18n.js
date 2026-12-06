@@ -135,9 +135,71 @@ export const DICTIONARIES = {
       '在左侧主对话输入 /codex-swarm 任务描述后，此处将实时呈现蜂群总览、独立会话窗口与星团关系图。',
     globalEmptyTitle: '暂无历史 /codex-swarm 任务记录',
     globalEmptyHint:
-      '在任意对话中执行 /codex-swarm 后，这里将汇聚最近 10 次任务的实时监控与历史回放。',
+      '在任意对话中执行 /codex-swarm 后，这里将汇聚所有会话的活跃与最近任务总览。',
     globalPlanPickerLabel: '任务切换',
     globalPlanPickerCount: '最近 {count} 次',
+    // Global Console & Dual Surface (v2.6.0)
+    globalConsoleTitle: 'Codex Swarm · 全局控制台',
+    globalConsoleBadge: '全局控制台',
+    globalConsoleActiveCount: '{count} 运行中',
+    globalConsoleStoppingCount: '{count} 停止中',
+    globalConsolePlansTitle: '跨会话任务总览',
+    globalConsolePlansSub:
+      '汇总本机所有对话的活跃与历史蜂群；点击任意任务展开成员单行摘要，或进入详情检视',
+    globalConsolePlansCount: '共 {count} 个任务',
+    globalConsoleSessionsCount: '{sessions} 个会话 · {plans} 个任务',
+    globalConsolePolicyTitle: '全局默认策略与资源回收',
+    globalConsolePolicySub:
+      '此处修改将作为所有新会话的默认策略；单个对话可在右侧面板中单独覆盖',
+    globalOpenDetailBtn: '查看详情 ›',
+    globalEmergencyStopBtn: '停止',
+    globalEmergencyStopTitle: '紧急停止该任务下所有运行中的子代理',
+    globalBackToConsole: '返回全局控制台',
+    globalSessionBadge: '会话 {id}',
+    globalUnboundTag: '未绑定会话',
+    globalPlanNoWorkers: '暂无子代理摘要（共 {count} 个成员）',
+    globalPlanCounts: '{done}/{total} 完成',
+    globalPlanRunningTag: '{count} 运行中',
+    globalPlanStoppingTag: '{count} 停止中',
+    globalPlanFailedTag: '{count} 失败',
+    globalDetailReadonlyHint:
+      '全局控制台详情视图仅支持检视与紧急停止；请在对应会话右侧面板中向 @{name} 追问',
+    globalDetailCwdTitle: '点击复制工作目录路径：{cwd}',
+    // Aux Pane Multi-turn & Unbound State (v2.6.0)
+    convPlanPickerLabel: '本会话记忆 · 共 {count} 轮',
+    convPlanPickerAria: '切换本会话历史轮次',
+    convTurnOptionPrefix: '第 {turn} 轮',
+    auxMissingPlanTitle: '当前固定的任务已不存在或已被回收',
+    auxMissingPlanHint:
+      '为避免误操作，右侧面板不会自动切换到其他轮次。本会话仍有 {count} 个历史任务，可手动切换查看。',
+    auxSwitchLatestPlanBtn: '切换到最近任务 ›',
+    policyScopeSessionTag: '本会话策略',
+    policyScopeGlobalTag: '全局默认',
+    auxUnboundTitle: '当前未绑定会话',
+    auxUnboundDesc:
+      '当前未绑定会话：在左侧对话执行 /codex-swarm 自动绑定，或临时关联已有会话',
+    auxUnboundSessionsTitle: '已有会话（可临时关联）· {count}',
+    auxUnboundNoSessions:
+      '本机暂无可关联的历史会话，直接在左侧对话输入 /codex-swarm 即可开始。',
+    auxUnboundTurns: '{count} 轮',
+    auxBindSessionBtn: '关联此会话',
+    toastSessionBound: '已临时关联会话 {id}',
+    // Settings Scope Toggle (v2.6.0)
+    settingsScopeTitle: '策略生效范围',
+    settingsScopeGlobal: '跟随全局默认',
+    settingsScopeConv: '仅本会话生效',
+    settingsScopeInheritBadge: '继承全局默认',
+    settingsScopeOverrideBadge: '已覆盖 {count} 项策略',
+    settingsScopeConvHint:
+      '下方「启动审批」与「选模策略 / 模型列表」的修改仅对当前会话生效；Codex 额度、历史回收与语言始终为全局设置',
+    settingsScopeGlobalHint:
+      '当前正在编辑全局默认策略（影响所有未覆盖的对话）；切换到「仅本会话生效」可为本对话单独定制',
+    settingsResetConvBtn: '恢复默认',
+    settingsResetConvTitle: '清除本会话的所有策略覆盖，恢复继承全局默认',
+    scopePillGlobal: '全局',
+    scopePillConv: '仅本会话',
+    toastConvOverridesReset: '已清除本会话覆盖，恢复跟随全局默认',
+    toastConvSavedSuffix: '（仅本会话）',
     liveBadgeRunning: '正在运行',
     liveBadgeDone: '已完成',
     liveBadgeIdle: '已就绪',
@@ -175,6 +237,7 @@ export const DICTIONARIES = {
     feedOpenWindow: '打开窗口 ›',
     feedJumpFailed: '查看异常子代理 @{name} 并追问修复 ›',
     feedJumpRunning: '进入运行中子代理 @{name} 窗口 ›',
+    feedJumpWorker: '查看子代理 @{name} 会话窗口 ›',
     feedEmpty: '暂无流式事件记录，子代理启动后将在此实时汇聚。',
     feedSenderDispatch: 'Coordinator 派发任务',
     feedSenderFollowup: '你发送了追问',
@@ -253,6 +316,7 @@ export const DICTIONARIES = {
     toastFollowupFailed: '追问失败：{error}',
     toastFileOpened: '已在侧栏打开：{name}',
     toastPathCopied: '已复制文件路径：{path}',
+    toastCwdCopied: '已复制工作目录：{path}',
     toastOutputCopied: '已复制完整输出',
     toastCopyFailed: '复制失败，请手动选中复制',
     toastLocaleSaved: '界面语言已切换为简体中文',
@@ -261,6 +325,11 @@ export const DICTIONARIES = {
     toastConnectFailed: '面板连接失败：{error}',
     // Inline approval card
     cardLoading: '正在加载子代理清单...',
+    cardLoadError: '加载子代理清单失败：{error}',
+    cardRetryBtn: '重试',
+    cardRevisionConflict:
+      '该计划已在别处更新，已重新加载最新清单。请确认最新配置后再点击「同意并启动」。',
+    cardRosterReloaded: '检测到远程更新，已同步最新清单',
     cardHeaderAwaiting: '待确认 · 即将创建 {count} 个子代理',
     cardSubAwaiting: '{title} · 可直接微调并自动保存，确认后点右下角启动或拒绝',
     cardHeaderApproved: '已同意（{count} 个子代理）',
@@ -458,9 +527,71 @@ export const DICTIONARIES = {
       'Run /codex-swarm <task> in the main chat to monitor live threads, individual chat windows, and hive topology here.',
     globalEmptyTitle: 'No /codex-swarm runs yet',
     globalEmptyHint:
-      'Run /codex-swarm in any conversation to monitor live runs and browse your 10 most recent missions.',
+      'Run /codex-swarm in any conversation to monitor live runs and recent missions across all sessions.',
     globalPlanPickerLabel: 'Mission',
     globalPlanPickerCount: 'Last {count}',
+    // Global Console & Dual Surface (v2.6.0)
+    globalConsoleTitle: 'Codex Swarm · Global Console',
+    globalConsoleBadge: 'Global Console',
+    globalConsoleActiveCount: '{count} running',
+    globalConsoleStoppingCount: '{count} stopping',
+    globalConsolePlansTitle: 'Cross-Session Missions',
+    globalConsolePlansSub:
+      'Active and recent swarms across all conversations; click a row for inline worker summary or inspect details',
+    globalConsolePlansCount: '{count} missions',
+    globalConsoleSessionsCount: '{sessions} sessions · {plans} missions',
+    globalConsolePolicyTitle: 'Global Default Policy & Reclaim',
+    globalConsolePolicySub:
+      'Applies as the default policy for all conversations; individual chats can override in their side pane',
+    globalOpenDetailBtn: 'Inspect ›',
+    globalEmergencyStopBtn: 'Stop',
+    globalEmergencyStopTitle: 'Emergency stop all running subagents in this mission',
+    globalBackToConsole: 'Back to Console',
+    globalSessionBadge: 'Session {id}',
+    globalUnboundTag: 'Unbound',
+    globalPlanNoWorkers: 'No worker summary yet ({count} members)',
+    globalPlanCounts: '{done}/{total} done',
+    globalPlanRunningTag: '{count} running',
+    globalPlanStoppingTag: '{count} stopping',
+    globalPlanFailedTag: '{count} failed',
+    globalDetailReadonlyHint:
+      'Global Console detail supports inspection & emergency stop only — send follow-ups to @{name} from its conversation side pane',
+    globalDetailCwdTitle: 'Click to copy working directory: {cwd}',
+    // Aux Pane Multi-turn & Unbound State (v2.6.0)
+    convPlanPickerLabel: 'Session Memory · {count} turns',
+    convPlanPickerAria: 'Switch session mission turn',
+    convTurnOptionPrefix: 'Turn {turn}',
+    auxMissingPlanTitle: 'Pinned mission is no longer available',
+    auxMissingPlanHint:
+      'To prevent acting on the wrong mission, the side pane stays locked. This session still has {count} other mission(s) you can switch to manually.',
+    auxSwitchLatestPlanBtn: 'Switch to Latest Mission ›',
+    policyScopeSessionTag: 'Session override',
+    policyScopeGlobalTag: 'Global default',
+    auxUnboundTitle: 'No Conversation Linked',
+    auxUnboundDesc:
+      'Not linked to a conversation yet: run /codex-swarm in the chat on the left to bind automatically, or link an existing session below.',
+    auxUnboundSessionsTitle: 'Existing Sessions ({count})',
+    auxUnboundNoSessions:
+      'No previous sessions found yet. Run /codex-swarm in the chat on the left to start.',
+    auxUnboundTurns: '{count} turns',
+    auxBindSessionBtn: 'Link Session',
+    toastSessionBound: 'Linked to session {id}',
+    // Settings Scope Toggle (v2.6.0)
+    settingsScopeTitle: 'Policy Scope',
+    settingsScopeGlobal: 'Follow Global Default',
+    settingsScopeConv: 'This Session Only',
+    settingsScopeInheritBadge: 'Inheriting global',
+    settingsScopeOverrideBadge: '{count} overrides active',
+    settingsScopeConvHint:
+      'Changes to Launch Approval and Model Strategy/List apply only to this session; Codex Quota, Reclaim, and Language remain global',
+    settingsScopeGlobalHint:
+      'Editing global defaults (applies to all conversations without overrides); switch to "This Session Only" to customize this chat',
+    settingsResetConvBtn: 'Reset to Global',
+    settingsResetConvTitle: 'Clear all session policy overrides and inherit global defaults',
+    scopePillGlobal: 'Global',
+    scopePillConv: 'This Session',
+    toastConvOverridesReset: 'Session overrides cleared — now following global defaults',
+    toastConvSavedSuffix: ' (this session)',
     liveBadgeRunning: 'Running',
     liveBadgeDone: 'Done',
     liveBadgeIdle: 'Ready',
@@ -498,6 +629,7 @@ export const DICTIONARIES = {
     feedOpenWindow: 'Open ›',
     feedJumpFailed: 'Inspect failed @{name} & send follow-up ›',
     feedJumpRunning: 'Open running @{name} window ›',
+    feedJumpWorker: 'Open @{name} chat window ›',
     feedEmpty: 'No streaming events yet. Events will appear here in real time.',
     feedSenderDispatch: 'Coordinator Dispatch',
     feedSenderFollowup: 'Follow-Up Sent',
@@ -577,6 +709,7 @@ export const DICTIONARIES = {
     toastFollowupFailed: 'Follow-up failed: {error}',
     toastFileOpened: 'Opened in side pane: {name}',
     toastPathCopied: 'Copied path: {path}',
+    toastCwdCopied: 'Copied working directory: {path}',
     toastOutputCopied: 'Copied final output',
     toastCopyFailed: 'Copy failed; select text manually',
     toastLocaleSaved: 'Language switched to English',
@@ -585,6 +718,11 @@ export const DICTIONARIES = {
     toastConnectFailed: 'Panel connection failed: {error}',
     // Inline approval card
     cardLoading: 'Loading subagent roster...',
+    cardLoadError: 'Failed to load subagent roster: {error}',
+    cardRetryBtn: 'Retry',
+    cardRevisionConflict:
+      'This plan was updated elsewhere. The latest roster has been reloaded — review it and click Approve & Launch again.',
+    cardRosterReloaded: 'Synced latest remote roster updates',
     cardHeaderAwaiting: 'Pending · Creating {count} Subagents',
     cardSubAwaiting: '{title} · Edits auto-save live; click Approve & Launch or Reject below',
     cardHeaderApproved: 'Approved ({count} Subagents)',
@@ -682,10 +820,11 @@ export function formatCompactTokens(num) {
 export function formatDurationMs(ms) {
   const n = Number(ms || 0);
   if (!Number.isFinite(n) || n <= 0) return '0.0s';
-  const totalSec = n / 1000;
-  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
-  const mins = Math.floor(totalSec / 60);
-  const remSec = Math.round(totalSec % 60);
+  const rawSec = n / 1000;
+  if (rawSec < 59.95) return `${rawSec.toFixed(1)}s`;
+  const totalWholeSec = Math.round(rawSec);
+  const mins = Math.floor(totalWholeSec / 60);
+  const remSec = totalWholeSec % 60;
   if (mins < 60) return `${mins}m ${remSec}s`;
   const hrs = Math.floor(mins / 60);
   const remMin = mins % 60;

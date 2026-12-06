@@ -129,18 +129,9 @@ export function normalizeRateLimitsPayload(raw) {
 
 function readLocalAuthSummary(codexHome) {
   const authPath = path.join(codexHome, 'auth.json');
-  const raw = readJsonSafe(authPath, null);
-  if (!raw || typeof raw !== 'object') {
-    return {
-      loggedIn: false,
-      authMode: 'none',
-      email: null,
-      planType: null,
-      subscriptionActiveUntil: null,
-      lastRefresh: null,
-      hasApiKey: Boolean(process.env.OPENAI_API_KEY),
-    };
-  }
+  const parsed = readJsonSafe(authPath, null);
+  const raw =
+    parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
 
   const idClaims = decodeJwtPayloadSafe(raw.tokens?.id_token);
   const accessClaims = decodeJwtPayloadSafe(raw.tokens?.access_token);
@@ -158,7 +149,10 @@ function readLocalAuthSummary(codexHome) {
   const computeResidency = accAuth.chatgpt_compute_residency || null;
   const tokenExpiresAt = normalizeResetIso(accessClaims?.exp);
   const hasTokens = Boolean(raw.tokens?.access_token || raw.tokens?.refresh_token);
-  const hasApiKey = Boolean(raw.OPENAI_API_KEY || process.env.OPENAI_API_KEY);
+  const hasApiKey = Boolean(
+    String(raw.OPENAI_API_KEY || '').trim() ||
+      String(process.env.OPENAI_API_KEY || '').trim(),
+  );
   const authMode =
     raw.auth_mode || (hasTokens ? 'chatgpt' : hasApiKey ? 'api_key' : 'none');
 
@@ -175,6 +169,156 @@ function readLocalAuthSummary(codexHome) {
   };
 }
 
+function stripTomlInlineComment(line) {
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parseTomlSectionSegments(headerBody) {
+  const segments = [];
+  let i = 0;
+  const len = headerBody.length;
+  while (i < len) {
+    while (i < len && /\s/.test(headerBody[i])) i++;
+    if (i >= len) break;
+    let seg = '';
+    if (headerBody[i] === '"' || headerBody[i] === "'") {
+      const q = headerBody[i++];
+      while (i < len && headerBody[i] !== q) {
+        if (q === '"' && headerBody[i] === '\\' && i + 1 < len) {
+          seg += headerBody[i + 1];
+          i += 2;
+        } else {
+          seg += headerBody[i++];
+        }
+      }
+      if (i < len && headerBody[i] === q) i++;
+    } else {
+      const start = i;
+      while (i < len && headerBody[i] !== '.' && !/\s/.test(headerBody[i])) i++;
+      seg = headerBody.slice(start, i);
+    }
+    if (seg) segments.push(seg);
+    while (i < len && /\s/.test(headerBody[i])) i++;
+    if (i < len && headerBody[i] === '.') i++;
+  }
+  return segments;
+}
+
+function parseTomlStringValue(rawValue) {
+  const v = String(rawValue || '').trim();
+  if (v.length < 2) return null;
+  if (v.startsWith("'") && v.endsWith("'")) {
+    return v.slice(1, -1);
+  }
+  if (v.startsWith('"') && v.endsWith('"')) {
+    try {
+      return JSON.parse(v);
+    } catch {
+      return v.slice(1, -1);
+    }
+  }
+  return null;
+}
+
+export function parseCodexConfigToml(text) {
+  const root = {};
+  const profiles = new Map();
+  let scope = { kind: 'root', profileName: null };
+
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = stripTomlInlineComment(rawLine).trim();
+    if (!line) continue;
+
+    // Array of tables [[...]] -> neither root nor direct [profiles.<name>]
+    if (line.startsWith('[[') && line.endsWith(']]')) {
+      scope = { kind: 'other', profileName: null };
+      continue;
+    }
+
+    // Standard table header [...]
+    if (line.startsWith('[') && line.endsWith(']')) {
+      const segments = parseTomlSectionSegments(line.slice(1, -1));
+      if (segments.length === 2 && segments[0] === 'profiles' && segments[1]) {
+        scope = { kind: 'profile', profileName: segments[1] };
+        if (!profiles.has(segments[1])) {
+          profiles.set(segments[1], {});
+        }
+      } else {
+        scope = { kind: 'other', profileName: null };
+      }
+      continue;
+    }
+
+    if (scope.kind === 'other') continue;
+
+    const eqIdx = line.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = line.slice(0, eqIdx).trim();
+    if (
+      key !== 'profile' &&
+      key !== 'model' &&
+      key !== 'model_reasoning_effort' &&
+      key !== 'sandbox_mode' &&
+      key !== 'sandbox' &&
+      key !== 'model_provider'
+    ) {
+      continue;
+    }
+    const val = parseTomlStringValue(line.slice(eqIdx + 1));
+    if (val === null) continue;
+
+    if (scope.kind === 'root') {
+      root[key] = val;
+    } else if (scope.kind === 'profile' && scope.profileName) {
+      profiles.get(scope.profileName)[key] = val;
+    }
+  }
+
+  const activeProfile =
+    typeof root.profile === 'string' && root.profile.trim()
+      ? root.profile.trim()
+      : null;
+  const prof = activeProfile ? profiles.get(activeProfile) || {} : {};
+
+  return {
+    model: prof.model ?? root.model ?? null,
+    effort: prof.model_reasoning_effort ?? root.model_reasoning_effort ?? null,
+    sandbox:
+      prof.sandbox_mode ??
+      prof.sandbox ??
+      root.sandbox_mode ??
+      root.sandbox ??
+      null,
+    modelProvider: prof.model_provider ?? root.model_provider ?? null,
+  };
+}
+
 function readLocalConfigSummary(codexHome) {
   const cfgPath = path.join(codexHome, 'config.toml');
   try {
@@ -182,16 +326,7 @@ function readLocalConfigSummary(codexHome) {
       return { model: null, effort: null, sandbox: null, modelProvider: null };
     }
     const text = fs.readFileSync(cfgPath, 'utf8');
-    const modelM = text.match(/^\s*model\s*=\s*["']([^"']+)["']/m);
-    const effortM = text.match(/^\s*model_reasoning_effort\s*=\s*["']([^"']+)["']/m);
-    const sandboxM = text.match(/^\s*sandbox\s*=\s*["']([^"']+)["']/m);
-    const provM = text.match(/^\s*model_provider\s*=\s*["']([^"']+)["']/m);
-    return {
-      model: modelM ? modelM[1] : null,
-      effort: effortM ? effortM[1] : null,
-      sandbox: sandboxM ? sandboxM[1] : null,
-      modelProvider: provM ? provM[1] : null,
-    };
+    return parseCodexConfigToml(text);
   } catch {
     return { model: null, effort: null, sandbox: null, modelProvider: null };
   }
@@ -315,8 +450,14 @@ export function computeCodexAlerts(statusObj) {
     });
   }
 
+  const DISK_LOW_THRESHOLD_BYTES = 5 * 1024 * 1024 * 1024;
   const diskFree = statusObj?.device?.diskFreeBytes;
-  if (typeof diskFree === 'number' && diskFree > 0 && diskFree < 5 * 1024 * 1024 * 1024) {
+  if (
+    typeof diskFree === 'number' &&
+    Number.isFinite(diskFree) &&
+    diskFree >= 0 &&
+    diskFree <= DISK_LOW_THRESHOLD_BYTES
+  ) {
     alerts.push({
       code: 'disk_low',
       severity: 'warn',
@@ -519,7 +660,7 @@ export function queryLiveCodexAppServer({
           jsonrpc: '2.0',
           id: 1,
           method: 'initialize',
-          params: { clientInfo: { name: 'codex-swarm', version: '2.5.1' } },
+          params: { clientInfo: { name: 'codex-swarm', version: '2.6.0' } },
         }) + '\n',
       );
     } catch (err) {
