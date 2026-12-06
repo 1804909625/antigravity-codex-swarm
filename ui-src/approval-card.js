@@ -3,25 +3,34 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import { normalizeLocale, t } from './i18n.js';
 import {
   applyThemeToDocument,
   bindRosterInputs,
   escapeHtml,
+  findModelEntry,
   renderRosterEditorRows,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm Approval', version: '1.1.0' }, {});
+const app = new App({ name: 'Codex Swarm Approval', version: '1.3.0' }, {});
 
 const state = {
   planId: null,
   dashboard: null,
   draftWorkers: [],
   expandedTasks: new Set(),
-  busy: false,
-  toast: null,
-  toastError: false,
-  capabilities: {},
+  syncStatus: 'ready', // 'ready' | 'saving' | 'saved' | 'error'
+  syncError: '',
+  dirty: false,
+  debounceTimer: null,
+  pollTimer: null,
+  saveInFlight: false,
+  queuedSave: false,
 };
+
+function getLocale() {
+  return normalizeLocale(state.dashboard?.settings?.locale);
+}
 
 function syncDraft(plan) {
   state.draftWorkers = (plan?.workers || []).map((w) => ({
@@ -30,7 +39,93 @@ function syncDraft(plan) {
   }));
 }
 
-async function refresh(planId = state.planId, keepDraft = false) {
+function updateSyncNoteDom() {
+  const el = document.getElementById('sync-note');
+  if (!el) return;
+  const loc = getLocale();
+  if (state.syncStatus === 'saving') {
+    el.className = 'sync-note';
+    el.textContent = t(loc, 'syncSaving');
+  } else if (state.syncStatus === 'saved') {
+    el.className = 'sync-note ok';
+    el.textContent = t(loc, 'syncSaved');
+  } else if (state.syncStatus === 'error') {
+    el.className = 'sync-note error';
+    el.textContent = t(loc, 'syncError', { error: state.syncError });
+  } else {
+    el.className = 'sync-note';
+    el.textContent = t(loc, 'syncReady');
+  }
+}
+
+async function persistDraftNow() {
+  const plan = state.dashboard?.activePlan;
+  if (!plan || plan.status !== 'awaiting_approval') return;
+  if (state.debounceTimer) {
+    clearTimeout(state.debounceTimer);
+    state.debounceTimer = null;
+  }
+  if (state.saveInFlight) {
+    state.queuedSave = true;
+    return;
+  }
+
+  state.saveInFlight = true;
+  state.dirty = false;
+  state.syncStatus = 'saving';
+  updateSyncNoteDom();
+
+  try {
+    const res = await app.callServerTool({
+      name: 'codex_plan_update',
+      arguments: {
+        planId: plan.id,
+        workers: state.draftWorkers,
+      },
+    });
+    if (res?.isError) {
+      throw new Error(res.content?.[0]?.text || 'Update failed');
+    }
+    if (res?.structuredContent?.plan && state.dashboard) {
+      state.dashboard.activePlan = res.structuredContent.plan;
+    }
+    state.syncStatus = 'saved';
+    state.syncError = '';
+  } catch (err) {
+    state.syncStatus = 'error';
+    state.syncError = err?.message || String(err);
+  } finally {
+    state.saveInFlight = false;
+    updateSyncNoteDom();
+    if (state.queuedSave) {
+      state.queuedSave = false;
+      persistDraftNow();
+    }
+  }
+}
+
+function scheduleDebouncedSave() {
+  state.dirty = true;
+  if (state.debounceTimer) clearTimeout(state.debounceTimer);
+  state.debounceTimer = setTimeout(() => {
+    state.debounceTimer = null;
+    persistDraftNow();
+  }, 200);
+}
+
+function scheduleStatusPoll() {
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+  const plan = state.dashboard?.activePlan;
+  // Poll lightly ONLY while awaiting_approval; stop immediately once approved/launched/cancelled
+  if (plan && plan.status === 'awaiting_approval') {
+    state.pollTimer = setTimeout(() => refresh(state.planId, true), 2000);
+  }
+}
+
+async function refresh(planId = state.planId, isBackground = false) {
   if (!planId) return;
   try {
     const res = await app.callServerTool({
@@ -39,148 +134,165 @@ async function refresh(planId = state.planId, keepDraft = false) {
     });
     const sc = res?.structuredContent;
     if (!sc) return;
-    state.dashboard = sc;
-    if (!keepDraft) syncDraft(sc.activePlan);
-    render();
-  } catch (err) {
-    state.toast = `状态加载失败: ${err?.message || err}`;
-    state.toastError = true;
-    render();
-  }
-}
 
-async function decide(decision) {
-  const plan = state.dashboard?.activePlan;
-  if (!plan) return;
-  state.busy = true;
-  render();
-  try {
-    const res = await app.callServerTool({
-      name: 'codex_plan_approve',
-      arguments: {
-        planId: plan.id,
-        decision,
-        actor: 'panel',
-        workers: decision === 'approve' ? state.draftWorkers : undefined,
-      },
-    });
-    if (res?.isError) throw new Error(res.content?.[0]?.text || '提交失败');
-    await refresh(plan.id, false);
-    if (decision === 'approve' && state.capabilities?.message) {
-      try {
-        await app.sendMessage({
-          role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: `我已在二次确认弹窗中同意计划 ${plan.id}（含最终模型与推理等级），请立即调用 codex_prepare_swarm_briefs 并通过原生 swarm 创建子代理。`,
-            },
-          ],
-        });
-      } catch {
-        // ignore if host disallows sendMessage
+    const prevStatus = state.dashboard?.activePlan?.status;
+    const prevLocale = state.dashboard?.settings?.locale;
+    const nextPlan = sc.activePlan;
+    const statusChanged = prevStatus !== nextPlan?.status;
+    const localeChanged = prevLocale !== sc.settings?.locale;
+
+    // Never disrupt user's active input focus during background status poll unless status settled
+    const activeEl = document.activeElement;
+    const isEditing =
+      isBackground &&
+      activeEl &&
+      ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl.tagName);
+
+    if (isBackground && !statusChanged && !localeChanged) {
+      scheduleStatusPoll();
+      return;
+    }
+
+    state.dashboard = sc;
+    if (!isBackground || statusChanged) {
+      if (!state.dirty && !state.saveInFlight) {
+        syncDraft(nextPlan);
       }
     }
-  } catch (err) {
-    state.toast = `提交失败: ${err?.message || err}`;
-    state.toastError = true;
-  } finally {
-    state.busy = false;
-    render();
+
+    if (!isEditing || statusChanged) {
+      render();
+    }
+    scheduleStatusPoll();
+  } catch {
+    if (!isBackground) render();
+    scheduleStatusPoll();
   }
 }
 
 function render() {
   const root = document.getElementById('app');
   if (!root) return;
+  const loc = getLocale();
+  document.documentElement.lang = loc;
+
   const plan = state.dashboard?.activePlan;
-
   if (!plan) {
-    root.innerHTML = `<div class="inline-shell"><div class="done-strip"><span class="tiny">正在准备子代理审批清单...</span></div></div>`;
+    root.innerHTML = `<div class="inline-shell"><div class="done-strip"><span class="tiny">${escapeHtml(t(loc, 'cardLoading'))}</span></div></div>`;
     return;
   }
 
-  // Already approved, launched, or cancelled -> sleek 1-line compact receipt
-  if (plan.status !== 'awaiting_approval') {
-    const isCancel = plan.status === 'cancelled';
-    const tone = isCancel ? 'danger' : 'ok';
-    const label = isCancel
-      ? '已取消子代理创建'
-      : plan.approvalMode === 'auto'
-        ? `自动模式已批准 (${plan.workers?.length || 0} 个子代理)`
-        : `已同意创建 (${plan.workers?.length || 0} 个子代理)`;
-    const chips = (plan.workers || [])
-      .map(
-        (w) =>
-          `<span class="chip ${w.provider === 'codex' ? 'accent' : ''}">${escapeHtml(w.name)}·${escapeHtml(w.provider === 'codex' ? `${w.modelDisplayName || w.model}/${w.reasoningEffort}` : 'Native')}</span>`,
-      )
-      .join('');
-    root.innerHTML = `
-      <div class="inline-shell">
-        <div class="done-strip">
-          <div class="row-left truncate">
-            <span class="status-dot ${tone}"></span>
-            <strong style="font-size:12px;">${escapeHtml(label)}</strong>
-            <span class="tiny truncate">${escapeHtml(plan.swarmTitle)}</span>
-          </div>
-          <span class="chip ${tone}">${isCancel ? '已取消' : '✓ 已放行'}</span>
-        </div>
-        ${chips ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:5px;">${chips}</div>` : ''}
-      </div>
+  const editable = plan.status === 'awaiting_approval';
+  const count = editable ? state.draftWorkers.length : (plan.workers || []).length;
+  const workersToRender = editable ? state.draftWorkers : plan.workers || [];
+
+  let tone = 'warn';
+  let headerTitle = t(loc, 'cardHeaderAwaiting', { count });
+  let headerSub = t(loc, 'cardSubAwaiting', { title: plan.swarmTitle });
+  let badgeText = t(loc, 'badgeAwaiting');
+  let footerHtml = '';
+
+  if (plan.status === 'cancelled') {
+    tone = 'danger';
+    headerTitle = t(loc, 'cardHeaderCancelled', { count });
+    headerSub = t(loc, 'cardSubCancelled', { title: plan.swarmTitle });
+    badgeText = t(loc, 'badgeCancelled');
+    footerHtml = `<span class="sync-note">${escapeHtml(t(loc, 'readonlyFooterCancelled'))}</span>`;
+  } else if (!editable && plan.approvalMode === 'auto') {
+    tone = 'ok';
+    headerTitle = t(loc, 'cardHeaderAuto', { count });
+    headerSub = t(loc, 'cardSubAuto', { title: plan.swarmTitle });
+    badgeText = t(loc, 'badgeAutoApproved');
+    footerHtml = `<span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterAuto'))}</span>`;
+  } else if (!editable) {
+    tone = 'ok';
+    headerTitle = t(loc, 'cardHeaderApproved', { count });
+    headerSub = t(loc, 'cardSubApproved', { title: plan.swarmTitle });
+    badgeText = t(loc, 'badgeApprovedRunning');
+    footerHtml = `<span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterApproved'))}</span>`;
+  } else {
+    footerHtml = `
+      <button type="button" class="btn btn-xs" id="btn-add">${escapeHtml(t(loc, 'addWorkerBtn'))}</button>
+      <span class="sync-note" id="sync-note"></span>
     `;
-    return;
   }
 
-  // Awaiting approval -> Inline Web-Style Modal Confirmation Dialog
+  // Always preserve the FULL roster card (editable while awaiting_approval, read-only once decided)
   root.innerHTML = `
     <div class="inline-shell">
-      <div class="inline-dialog" role="dialog" aria-label="子代理创建二次确认">
-        <div class="modal-header">
-          <div class="modal-title-wrap truncate">
-            <span class="status-dot warn"></span>
+      <div class="inline-dialog ${editable ? '' : 'readonly'}" role="region" aria-label="${escapeHtml(headerTitle)}">
+        <div class="card-header">
+          <div class="card-title-wrap truncate">
+            <span class="status-dot ${tone}"></span>
             <div class="truncate">
-              <div class="modal-title truncate">二次确认 · 即将创建 ${state.draftWorkers.length} 个子代理</div>
-              <div class="tiny truncate">${escapeHtml(plan.swarmTitle)} · 可直接微调名称 / 模型 / 推理等级</div>
+              <div class="card-title truncate">${escapeHtml(headerTitle)}</div>
+              <div class="tiny truncate">${escapeHtml(headerSub)}</div>
             </div>
           </div>
-          <span class="chip warn">等待同意</span>
+          <span class="chip ${tone}">${escapeHtml(badgeText)}</span>
         </div>
-        ${state.toast ? `<div style="padding:6px 10px 0;"><div class="toast ${state.toastError ? 'error' : ''}">${escapeHtml(state.toast)}</div></div>` : ''}
-        <div class="modal-body" id="inline-roster">
-          ${renderRosterEditorRows(state.dashboard, state.draftWorkers, state.expandedTasks, true)}
+        <div class="card-body" id="inline-roster">
+          ${renderRosterEditorRows(state.dashboard, workersToRender, state.expandedTasks, editable, loc)}
         </div>
-        <div class="modal-footer">
-          <button class="btn btn-xs" id="btn-add" ${state.busy ? 'disabled' : ''}>+ 添加</button>
-          <div class="topbar-right">
-            <button class="btn btn-xs btn-danger" id="btn-cancel" ${state.busy ? 'disabled' : ''}>取消</button>
-            <button class="btn btn-xs btn-primary" id="btn-approve" ${state.busy ? 'disabled' : ''}>同意并创建</button>
-          </div>
+        <div class="card-footer">
+          ${footerHtml}
         </div>
       </div>
     </div>
   `;
 
-  const body = document.getElementById('inline-roster');
-  if (body) {
-    bindRosterInputs(body, state.dashboard, state.draftWorkers, state.expandedTasks, render);
-  }
-  document.getElementById('btn-add')?.addEventListener('click', () => {
-    const s = state.dashboard?.settings || {};
-    state.draftWorkers.push({
-      name: `worker-${state.draftWorkers.length + 1}`,
-      role: 'coder',
-      provider: 'codex',
-      model: s.defaultCodexModel || 'gpt-6.2-sol',
-      reasoningEffort: s.defaultCodexEffort || 'high',
-      serviceTier: 'default',
-      workspace: 'share',
-      sandbox: 'workspace-write',
-      task: '',
+  if (editable) {
+    updateSyncNoteDom();
+    const body = document.getElementById('inline-roster');
+    if (body) {
+      bindRosterInputs(body, state.dashboard, state.draftWorkers, state.expandedTasks, {
+        onRerender: render,
+        onImmediateSave: () => persistDraftNow(),
+        onDebouncedSave: () => scheduleDebouncedSave(),
+        onBlurSave: () => {
+          if (state.dirty || state.debounceTimer) persistDraftNow();
+        },
+      });
+    }
+    document.getElementById('btn-add')?.addEventListener('click', () => {
+      const s = state.dashboard?.settings || {};
+      const defSlug = s.defaultCodexModel || 'gpt-6.2-sol';
+      const entry = findModelEntry(state.dashboard, defSlug);
+      const concreteEff =
+        s.defaultCodexEffort &&
+        s.defaultCodexEffort !== 'auto' &&
+        entry?.supportedEfforts?.includes(s.defaultCodexEffort)
+          ? s.defaultCodexEffort
+          : entry?.supportedEfforts?.includes('high')
+            ? 'high'
+            : entry?.defaultReasoningLevel || 'high';
+      state.draftWorkers.push({
+        name: `worker-${state.draftWorkers.length + 1}`,
+        role: 'coder',
+        provider: 'codex',
+        model: defSlug,
+        modelDisplayName: entry?.displayName || defSlug,
+        reasoningEffort: concreteEff,
+        serviceTier: 'default',
+        workspace: 'share',
+        sandbox: 'workspace-write',
+        task: '',
+      });
+      render();
+      persistDraftNow();
     });
-    render();
-  });
-  document.getElementById('btn-approve')?.addEventListener('click', () => decide('approve'));
-  document.getElementById('btn-cancel')?.addEventListener('click', () => decide('cancel'));
+  } else {
+    // Allow expanding/collapsing task previews even in read-only mode
+    const body = document.getElementById('inline-roster');
+    body?.querySelectorAll('[data-action="toggle-task"]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const idx = Number(el.dataset.idx);
+        if (state.expandedTasks.has(idx)) state.expandedTasks.delete(idx);
+        else state.expandedTasks.add(idx);
+        render();
+      });
+    });
+  }
 }
 
 app.ontoolresult = (result) => {
@@ -203,7 +315,6 @@ app.onhostcontextchanged = (ctx) => {
 async function init() {
   render();
   await app.connect();
-  state.capabilities = app.getHostCapabilities() || {};
   const ctx = app.getHostContext();
   if (ctx?.theme) {
     applyDocumentTheme(ctx.theme);

@@ -1,0 +1,104 @@
+# Antigravity Codex Swarm (`codex-swarm`)
+
+[简体中文](./README.md) | **English (Current)**
+
+> A lightweight, zero-intrusion **Google Antigravity** plugin that layers a **single-group newest-first local Codex CLI model list**, **orthogonal Approval / Model-Selection policy switches**, **live-saving inline approval roster cards**, and **strictly conversation-isolated worker monitoring** directly on top of Antigravity's native Swarm — leaving built-in `/swarm` 100% untouched.
+
+---
+
+## Highlights
+
+- **Zero Intrusion on Native `/swarm`**: No hooks intercepting native `swarm`, no host UI patching. Only activates when you explicitly invoke `/codex-swarm` (`disable-model-invocation: true`).
+- **Single Unified Group, Sorted Newest-to-Oldest**: Reads local `~/.codex/models_cache.json` directly (reuses your existing Codex CLI login with zero extra API keys), sorted by **major version DESC → minor version DESC → official `priority` ASC → `slug` ASC** into one unified `Codex Models` list (with hidden/special models collapsed cleanly at the bottom).
+- **Two Orthogonal Policy Switches + `Agent Auto` Reasoning Effort (Server-Enforced)**:
+  - **Approval**: `Confirm` (default) / `Auto`
+  - **Selection**: `Global` (default, server-locked) / `Agent` (autonomous per-worker selection)
+  - **`Agent Auto` Effort (`auto`)**: When set to `Global + Agent Auto`, the server hard-locks every Codex worker to the global model while delegating concrete reasoning effort selection per worker role/complexity; when set to a concrete level, both model and effort are strictly locked. `'auto'` is never passed raw to `codex exec`.
+  - **Manual Overrides Always Win**: User edits inside the inline approval card always override `Global` locks.
+- **`/grill-me`-Style Inline Approval Flow (Infinite Wait, Zero Fake Messages)**:
+  - Renders an editable full roster card right inside the conversation where every edit auto-saves live (instant for selects/add/remove, 200ms debounce + blur flush for text inputs).
+  - Suspends cleanly via Antigravity's native `ask_question` (no timeout, no forged user chat messages, no confirmation chatter).
+  - After approval, auto-approval, or cancellation, the full roster card remains visible in clean read-only mode instead of collapsing away details.
+- **Strict Per-Conversation Isolation**: Each main conversation tracks only its own latest `/codex-swarm` plan. Opening the right side pane in a fresh conversation shows an empty Workers view and defaults to `Codex Models` — never leaking another conversation's history.
+- **Standalone Native Relay Shell Card + `?` Glassmorphic Tooltip**: Includes `<datalist>` completions from your account's native Antigravity models and a hover/focus tooltip explaining the lightweight relay shell mechanism.
+- **Native Bilingual UI (`zh-CN` / `en`) + Keyed Incremental DOM Patching**: Instant in-place `中 / EN` switching in the top bar with zero F5-style repaints and zero idle polling.
+
+---
+
+## Prerequisites
+
+- **Google Antigravity** (with Plugins & MCP Apps support)
+- **Node.js** `>= 20` (`v22+` / `v24+` recommended)
+- **OpenAI Codex CLI** installed and authenticated (`codex login`, populating `~/.codex/models_cache.json`)
+
+---
+
+## Installation
+
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/1804909625/antigravity-codex-swarm.git "$env:USERPROFILE\.gemini\config\plugins\codex-swarm"
+Set-Location "$env:USERPROFILE\.gemini\config\plugins\codex-swarm"
+npm install --omit=dev
+```
+
+**macOS / Linux:**
+```bash
+git clone https://github.com/1804909625/antigravity-codex-swarm.git ~/.gemini/config/plugins/codex-swarm
+cd ~/.gemini/config/plugins/codex-swarm
+npm install --omit=dev
+```
+
+> Prebuilt single-file MCP App bundles (`ui/app.html`, `ui/approval-card.html`) are included in the repository so production dependencies alone are sufficient. To rebuild after editing `ui-src/`, run `npm install && npm run build:ui`.
+
+No Antigravity restart is required. Open **`Overview → Plugins → Codex Swarm`** in the right auxiliary pane to configure defaults and monitor workers.
+
+---
+
+## Usage
+
+1. **Configure Policies & Defaults in the Right Side Pane**:
+   - Toggle **Approval** (`Confirm | Auto`), **Selection** (`Global | Agent`), and language (`中 / EN`) in place;
+   - Click **`Agent Auto`** or any concrete effort (`low / medium / high / xhigh / max / ultra`) directly under a model to save it as your default immediately;
+   - Configure the native relay shell model (default `Gemini 4 Hydrogen`) in the standalone card below (hover `?` for details).
+2. **Confirm Mode (Default)**:
+   ```text
+   /codex-swarm Refactor auth middleware and add integration tests
+   ```
+   Review or tweak the live-saving inline roster card, then approve or cancel via the native confirmation prompt.
+3. **Auto Mode**:
+   ```text
+   /codex-swarm --auto Fix edge cases in parser and formatter with cross-model verification
+   ```
+
+---
+
+## Project Structure
+
+```text
+antigravity-codex-swarm/
+├── plugin.json                  # Antigravity plugin manifest
+├── mcp_config.json              # stdio MCP server configuration
+├── skills/codex-swarm/SKILL.md  # Isolated /codex-swarm coordinator workflow
+├── bin/codex-worker.mjs         # Local Codex CLI bridge invoked by native Swarm shell workers
+├── src/
+│   ├── models.mjs               # Newest-first version sorting & single-group catalog loader
+│   ├── router.mjs               # Hard global_fixed locks, Agent Auto effort & agent_auto router
+│   ├── store.mjs                # Settings, approval gate & per-conversation index persistence
+│   ├── codex-exec.mjs           # Shell-free codex exec / resume runner & JSONL event parser
+│   └── server.mjs               # MCP server & dual MCP App resource registration
+├── ui-src/
+│   ├── i18n.js                  # Extensible zh-CN / en localization dictionaries
+│   ├── tokens.css               # Smoked Obsidian / Daylight Crystal optical theme tokens
+│   ├── shared.js                # Single-group model picker & roster editor helpers
+│   ├── app.js                   # Keyed incremental DOM right-pane workbench
+│   └── approval-card.js         # Live-saving inline roster card with read-only retention
+├── ui/                          # Self-contained single-file HTML bundles (strict CSP safe)
+└── scripts/build-ui.mjs         # esbuild single-file HTML bundler
+```
+
+---
+
+## License
+
+[MIT](./LICENSE)

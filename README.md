@@ -1,32 +1,39 @@
 # Antigravity Codex Swarm (`codex-swarm`)
 
-> A lightweight, zero-intrusion **Google Antigravity** plugin that layers **local Codex CLI model groups**, **pre-spawn subagent approval / auto-selection modes**, and **Codex proxy workers** directly on top of Antigravity's native Swarm — while leaving the built-in `/swarm` command 100% untouched.
+**简体中文（当前）** | [English](./README.en.md)
+
+> 轻量、零侵入的 **Google Antigravity** 插件：在保持原版 `/swarm` 100% 不受影响的前提下，通过独立斜杠命令 **`/codex-swarm`** 与右侧辅助栏工作台，叠加 **本机 Codex CLI 单分组模型列表**、**启动审批 / 选模策略双正交开关**、**会话内实时保存审批卡** 以及 **严格按主会话隔离的子代理运行监控**。
 
 ---
 
-## Highlights / 核心特性
+## 核心特性
 
-- **原版 `/swarm` 零侵入**：不挂载任何针对原版 `swarm` 工具的 Hook，不劫持原版 `/swarm`；通过独立斜杠命令 **`/codex-swarm`**（`disable-model-invocation: true`）显式进入插件编排流程。
-- **直接复用本机 Codex CLI 登录态与全模型分组**：自动读取 `~/.codex/models_cache.json`（无需额外配置 API Key），按代际自动分组展示全部模型及各自支持的推理等级（`low` / `medium` / `high` / `xhigh` / `max` / `ultra`）与速度档位，支持与 Antigravity 原生模型混编。
-- **双模式子代理创建**：
-  1. **审核模式（默认，`confirm`）**：先生成待创建子代理清单（名称、模型来源、模型名、推理等级、工作区隔离策略），**自动在主对话流弹出内嵌式二次确认卡 + 在右侧辅助栏弹出毛玻璃模态确认框**，用户修改并点击「同意并创建」前由服务端硬门禁阻止创建。
-  2. **自动模式（`auto`）**：面板顶栏一键切换或单次执行 `/codex-swarm --auto <任务>`，按角色与复杂度动态匹配本机合法模型与推理等级直接并发创建。
-- **底层完全复用 Antigravity 原生 `swarm`**：完整保留原生 Swarm 的 Board 消息板、Members、Graph、`@mention` 协作与 `workspace: "share"` 独立工作副本；Codex 子代理通过无 shell 启动的轻量 CLI 桥接器 `bin/codex-worker.mjs` 调用本机 `codex exec --json` 与多轮 `codex exec resume`（支持中途热切模型与推理等级）。
-- **右侧辅助栏专属工作台（Smoked Obsidian / Daylight Crystal 双主题）**：仅锚定在 `Overview → Plugins → Codex Swarm` 右侧辅助栏，与主对话并排同屏运行；采用定点增量 DOM 更新与空闲零轮询，点选模型下方的推理等级按钮即刻生效。
+- **原版 `/swarm` 零侵入**：不挂载针对原版 `swarm` 工具的 Hook，不修改原生任务栏交互；仅在用户主动输入 `/codex-swarm` 时进入本插件编排流。
+- **单分组、按版本号由新到旧排列**：自动读取 `~/.codex/models_cache.json`（复用本机 Codex CLI 登录态，零额外 API Key），按 **主版本降序 → 次版本降序 → 官方 `priority` 升序 → `slug` 升序** 排列，全部可见模型统一收纳在单一 `Codex 模型` 分组中，隐藏/专用模型收纳在底部默认折叠栏。
+- **双正交开关 + 「主模型自动」推理等级（服务端硬锁定）**：
+  - **启动审批**：`审核（默认）` / `自动`
+  - **选模策略**：`全局统一（默认）` / `Agent自主`
+  - **推理等级支持 `主模型自动`（`auto`）**：配置为 `全局统一 + 主模型自动` 时，服务端硬锁定所有 Codex 子代理使用全局唯一模型，同时放权主 Agent 按子任务角色/复杂度挑选合法的具体推理等级；配置为具体档位时，模型与推理等级双重锁定；`auto` 永不透传给底层 `codex exec`。
+  - **手动审核优先**：用户在审批卡片里手动修改的任意行模型/推理等级始终优先生效，不被全局锁覆盖。
+- **对齐 `/grill-me` 的无超时会话内审批流**：
+  - 主对话直接渲染完整可编辑子代理清单卡片，所有修改实时自动落盘（下拉/增删即时保存，文本 200ms 防抖 + 失焦保存）；
+  - 通过 Antigravity 原生 `ask_question` 无限期挂起等待用户同意或取消（无超时、零伪造聊天消息、零确认废话）；
+  - 同意、自动通过或取消后原地保持完整只读清单预览，绝不折叠丢失信息。
+- **严格按主会话隔离**：每个主会话拥有独立的最新 Swarm 绑定映射，不同会话之间绝不串话；未运行过 `/codex-swarm` 的新会话打开右侧面板时子代理页保持干净空态，同一会话再次创建时自动替换为当次子代理。
+- **独立「Swarm 通信壳模型（原生）」卡片 + `?` 毛玻璃说明**：提供 `<datalist>` 候选补全与悬浮说明气泡，清晰解释原生“传话壳”机制。
+- **原生中英双语（`zh-CN` / `en`）+ 定点增量 DOM 更新**：顶栏 `中 / EN` 一键原地切换全界面语言，零 F5 整屏重绘、零空闲轮询。
 
 ---
 
-## Prerequisites / 环境要求
+## 环境要求
 
-- **Google Antigravity**（Desktop App / CLI，支持 Plugins & MCP Apps）
+- **Google Antigravity**（支持 Plugins & MCP Apps）
 - **Node.js** `>= 20`（推荐 `v22+` / `v24+`）
-- **OpenAI Codex CLI** 已安装并完成登录（`codex login`，本机存在 `~/.codex/models_cache.json`）
+- **OpenAI Codex CLI** 已安装并登录（`codex login`，本机存在 `~/.codex/models_cache.json`）
 
 ---
 
-## Installation / 安装方式
-
-### 1. 克隆到 Antigravity 全局插件目录并安装依赖
+## 安装方式
 
 **Windows (PowerShell):**
 ```powershell
@@ -42,46 +49,51 @@ cd ~/.gemini/config/plugins/codex-swarm
 npm install --omit=dev
 ```
 
-> 仓库已包含预构建好的单文件 UI 产物（`ui/app.html`、`ui/approval-card.html`），因此仅安装生产依赖即可直接运行。如自行修改 `ui-src/`，运行 `npm install && npm run build:ui` 即可重新打包。
+> 仓库已内含预构建的单文件 UI 产物（`ui/app.html`、`ui/approval-card.html`），安装生产依赖即可使用；如需二次开发前端，执行 `npm install && npm run build:ui` 重新打包。
 
-安装完成后无需重启 Antigravity，在 **Customizations → Plugins** 中即可看到 **Codex Swarm**，在对话右侧 **`Overview → Plugins → Codex Swarm`** 中打开侧边栏面板。
-
----
-
-## Usage / 日常使用
-
-1. **打开右侧面板配置默认模型与模式**
-   - 在对话右侧 **`Overview → Plugins → Codex Swarm`** 打开面板；
-   - 顶栏 `[审核 | 自动]` 一键切换默认子代理创建模式；
-   - 在 **Codex 分组** 中直接点击任意模型下的推理等级（`low` / `medium` / `high` / `xhigh` / `max` / `ultra`）立即设为默认；点击 **本次使用** 可在不改全局默认的前提下将指定模型附着到下一条消息。
-2. **默认审核模式发起多代理任务**
-   ```text
-   /codex-swarm 重构认证模块并补充测试，后端用 gpt-6.2-astra xhigh，其余按默认
-   ```
-   系统会立即在主对话与右侧栏弹出二次确认窗口，确认或调整模型/推理等级后点 **【同意并创建】**。
-3. **自动选型创建模式**
-   ```text
-   /codex-swarm --auto 并行修复 parser 与 formatter 的边界 bug 并安排异构模型交叉审查
-   ```
+安装后无需重启 Antigravity，在右侧 **`Overview → Plugins → Codex Swarm`** 打开面板即可配置与查看。
 
 ---
 
-## Project Structure / 项目结构
+## 日常使用
+
+1. **右侧面板配置策略与默认模型**：
+   - 顶部切换 **启动审批**（`审核 / 自动`）与 **选模策略**（`全局统一 / Agent自主`），右上角 `EN / 中` 随时切换界面语言；
+   - 在 **Codex 模型** 单分组列表中直接点击任意模型下的 **`主模型自动`** 或 `low / medium / high / xhigh / max / ultra` 立即生效；
+   - 在底部独立的 **Swarm 通信壳模型（原生）** 卡片中可配置原生传话壳（默认 `Gemini 4 Hydrogen`，悬浮 `?` 查看原理说明）。
+2. **手动审核模式（默认）**：
+   ```text
+   /codex-swarm 重构认证模块并补充测试
+   ```
+   主对话会渲染实时自动保存的审批清单卡片并弹出原生确认选项；确认后静默启动底层原生 `swarm` 并自动绑定右侧子代理监控页。
+3. **自动审核模式**：
+   ```text
+   /codex-swarm --auto 并行修复 parser 和 formatter 的边界 bug 并交叉审查
+   ```
+
+---
+
+## 项目结构
 
 ```text
 antigravity-codex-swarm/
 ├── plugin.json                  # Antigravity 插件清单
 ├── mcp_config.json              # stdio MCP Server 注册配置
-├── skills/codex-swarm/SKILL.md  # /codex-swarm 独立命令规范（与原版 /swarm 隔离）
+├── skills/codex-swarm/SKILL.md  # /codex-swarm 独立命令编排规范
 ├── bin/codex-worker.mjs         # 给原生 Swarm 壳节点调用的 Codex CLI 桥接器
 ├── src/
-│   ├── models.mjs               # ~/.codex/models_cache.json 解析、分组与参数校验
-│   ├── router.mjs               # 模式 2 动态选型路由与 Swarm 命名校验
-│   ├── store.mjs                # 持久化配置、审批门禁与子代理状态
+│   ├── models.mjs               # models_cache.json 版本号降序单分组解析与校验
+│   ├── router.mjs               # global_fixed / agent_auto 硬锁与自动选型路由
+│   ├── store.mjs                # 持久化配置、审批门禁与按会话隔离索引
 │   ├── codex-exec.mjs           # 跨平台无 shell 启动 codex exec / resume 与 JSONL 解析
 │   └── server.mjs               # MCP Server 与双 MCP App 资源注册
-├── ui-src/                      # 侧边栏与行内审批弹窗源码
-├── ui/                          # 单文件自包含 HTML 产物（符合默认严格 CSP）
+├── ui-src/
+│   ├── i18n.js                  # zh-CN / en 可扩展双语词典
+│   ├── tokens.css               # Smoked Obsidian / Daylight Crystal 光学样式
+│   ├── shared.js                # 共享单分组模型选择与审批行组件
+│   ├── app.js                   # 右侧 aux_pane 增量 DOM 工作台
+│   └── approval-card.js         # 会话内实时保存与只读保留审批卡片
+├── ui/                          # 单文件自包含 HTML 产物（符合严格 CSP）
 └── scripts/build-ui.mjs         # esbuild 单文件打包脚本
 ```
 

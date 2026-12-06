@@ -23,6 +23,11 @@ export function resolveDataDir(explicitDir) {
   );
 }
 
+export function normalizeConversationId(raw) {
+  if (raw === undefined || raw === null) return '';
+  return String(raw).trim();
+}
+
 function ensureDir(dirPath) {
   fs.mkdirSync(dirPath, { recursive: true });
 }
@@ -34,7 +39,7 @@ function writeJsonAtomic(filePath, data) {
   fs.writeFileSync(tmpPath, payload, 'utf8');
   try {
     fs.renameSync(tmpPath, filePath);
-  } catch (err) {
+  } catch {
     // Windows fallback when destination is briefly locked by reader
     fs.copyFileSync(tmpPath, filePath);
     try {
@@ -61,6 +66,10 @@ export class CodexSwarmStore {
     this.workersDir = path.join(this.dataDir, 'workers');
     this.tasksDir = path.join(this.dataDir, 'tasks');
     this.settingsPath = path.join(this.dataDir, 'settings.json');
+    this.conversationIndexPath = path.join(
+      this.dataDir,
+      'conversation-index.json',
+    );
     ensureDir(this.dataDir);
     ensureDir(this.plansDir);
     ensureDir(this.workersDir);
@@ -69,7 +78,7 @@ export class CodexSwarmStore {
 
   getSettings() {
     const saved = readJsonSafe(this.settingsPath, {});
-    return {
+    const merged = {
       ...DEFAULT_SETTINGS,
       ...(saved && typeof saved === 'object' ? saved : {}),
       roleOverrides: {
@@ -80,6 +89,14 @@ export class CodexSwarmStore {
         ? saved.nativeModelsSnapshot
         : [],
     };
+    merged.defaultApprovalMode =
+      merged.defaultApprovalMode === 'auto' ? 'auto' : 'confirm';
+    merged.modelSelectionMode =
+      merged.modelSelectionMode === 'agent_auto'
+        ? 'agent_auto'
+        : 'global_fixed';
+    merged.locale = merged.locale === 'en' ? 'en' : 'zh-CN';
+    return merged;
   }
 
   updateSettings(patch = {}) {
@@ -97,8 +114,60 @@ export class CodexSwarmStore {
           : current.nativeModelsSnapshot,
       updatedAt: new Date().toISOString(),
     };
+    next.defaultApprovalMode =
+      next.defaultApprovalMode === 'auto' ? 'auto' : 'confirm';
+    next.modelSelectionMode =
+      next.modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
+    next.locale = next.locale === 'en' ? 'en' : 'zh-CN';
     writeJsonAtomic(this.settingsPath, next);
     return next;
+  }
+
+  getConversationIndex() {
+    const idx = readJsonSafe(this.conversationIndexPath, {});
+    return idx && typeof idx === 'object' ? idx : {};
+  }
+
+  setConversationLatestPlan(conversationId, planId) {
+    const cid = normalizeConversationId(conversationId);
+    if (!cid || !planId) return;
+    const idx = this.getConversationIndex();
+    idx[cid] = planId;
+    writeJsonAtomic(this.conversationIndexPath, idx);
+  }
+
+  getLatestPlanForConversation(conversationId) {
+    const cid = normalizeConversationId(conversationId);
+    if (!cid) return null;
+
+    const idx = this.getConversationIndex();
+    const mappedId = idx[cid];
+    if (mappedId) {
+      const plan = this.getPlan(mappedId);
+      if (plan && normalizeConversationId(plan.conversationId) === cid) {
+        return plan;
+      }
+    }
+
+    // Fallback scan strictly scoped to the same conversationId
+    if (!fs.existsSync(this.plansDir)) return null;
+    const matches = [];
+    for (const f of fs.readdirSync(this.plansDir)) {
+      if (!f.endsWith('.json')) continue;
+      const p = readJsonSafe(path.join(this.plansDir, f), null);
+      if (p && normalizeConversationId(p.conversationId) === cid) {
+        matches.push(p);
+      }
+    }
+    if (!matches.length) return null;
+    matches.sort((a, b) =>
+      String(b.createdAt || b.updatedAt || '').localeCompare(
+        String(a.createdAt || a.updatedAt || ''),
+      ),
+    );
+    const latest = matches[0];
+    this.setConversationLatestPlan(cid, latest.id);
+    return latest;
   }
 
   planPath(planId) {
@@ -111,19 +180,26 @@ export class CodexSwarmStore {
     swarmTitle,
     goal,
     approvalMode,
+    modelSelectionMode,
     workers,
     nativeModels = [],
     cwd = '',
+    conversationId = '',
   }) {
     const id = `plan_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const now = new Date().toISOString();
     const mode = approvalMode === 'auto' ? 'auto' : 'confirm';
+    const selMode =
+      modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
+    const cid = normalizeConversationId(conversationId);
     const plan = {
       id,
+      conversationId: cid,
       swarmTitle: String(swarmTitle || 'Codex Swarm Task').trim(),
       goal: String(goal || '').trim(),
       cwd: String(cwd || '').trim(),
       approvalMode: mode,
+      modelSelectionMode: selMode,
       status: mode === 'auto' ? 'approved' : 'awaiting_approval',
       approvedBy: mode === 'auto' ? 'auto' : null,
       approvedAt: mode === 'auto' ? now : null,
@@ -133,6 +209,9 @@ export class CodexSwarmStore {
       updatedAt: now,
     };
     writeJsonAtomic(this.planPath(id), plan);
+    if (cid) {
+      this.setConversationLatestPlan(cid, id);
+    }
     if (nativeModels.length > 0) {
       this.updateSettings({ nativeModelsSnapshot: nativeModels });
     }
@@ -140,7 +219,12 @@ export class CodexSwarmStore {
   }
 
   getPlan(planId) {
-    return readJsonSafe(this.planPath(planId), null);
+    if (!planId) return null;
+    try {
+      return readJsonSafe(this.planPath(planId), null);
+    } catch {
+      return null;
+    }
   }
 
   savePlan(plan) {
@@ -202,7 +286,7 @@ export class CodexSwarmStore {
     }
     if (plan.status !== 'approved' && plan.status !== 'launched') {
       const err = new Error(
-        `APPROVAL_REQUIRED: Plan "${planId}" is currently "${plan.status}". Wait for explicit user approval (via chat confirmation or the Codex Swarm panel) before materializing briefs or spawning workers.`,
+        `APPROVAL_REQUIRED: Plan "${planId}" is currently "${plan.status}". Wait for explicit user approval via ask_question before materializing briefs or spawning workers.`,
       );
       err.code = 'APPROVAL_REQUIRED';
       throw err;

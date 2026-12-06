@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+export const AUTO_EFFORT = 'auto';
 
 export function getDefaultCodexHome() {
   return process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
@@ -12,25 +13,74 @@ export function getDefaultModelsCachePath() {
   return path.join(getDefaultCodexHome(), 'models_cache.json');
 }
 
+/**
+ * Extract major/minor version numbers from a model slug.
+ * Examples:
+ * - "gpt-6.2-sol"   -> { hasVersion: true, major: 6, minor: 2 }
+ * - "gpt-6.1-terra" -> { hasVersion: true, major: 6, minor: 1 }
+ * - "gpt-6-astra"   -> { hasVersion: true, major: 6, minor: 0 }
+ * - "gpt-5.6-luna"  -> { hasVersion: true, major: 5, minor: 6 }
+ * - "gpt-reserve"   -> { hasVersion: false, major: -1, minor: -1 }
+ */
+export function parseModelVersion(slug) {
+  const s = String(slug || '').trim().toLowerCase();
+  const gptMatch = s.match(/^gpt-(\d+)(?:\.(\d+))?(?=[-_]|$)/);
+  if (gptMatch) {
+    return {
+      hasVersion: true,
+      major: Number.parseInt(gptMatch[1], 10),
+      minor: gptMatch[2] !== undefined ? Number.parseInt(gptMatch[2], 10) : 0,
+    };
+  }
+  const genericMatch = s.match(/(?:^|[-_])(?:o|v)?(\d+)(?:\.(\d+))?(?=[-_]|$)/);
+  if (genericMatch) {
+    return {
+      hasVersion: true,
+      major: Number.parseInt(genericMatch[1], 10),
+      minor: genericMatch[2] !== undefined ? Number.parseInt(genericMatch[2], 10) : 0,
+    };
+  }
+  return { hasVersion: false, major: -1, minor: -1 };
+}
+
+/**
+ * Sort comparator:
+ * 1. Versioned models before unversioned
+ * 2. Major version DESC
+ * 3. Minor version DESC
+ * 4. Official priority ASC
+ * 5. Slug ASC
+ */
+export function compareModelsNewestFirst(a, b) {
+  const va = a.version || parseModelVersion(a.slug);
+  const vb = b.version || parseModelVersion(b.slug);
+
+  if (va.hasVersion !== vb.hasVersion) {
+    return va.hasVersion ? -1 : 1;
+  }
+  if (va.major !== vb.major) {
+    return vb.major - va.major;
+  }
+  if (va.minor !== vb.minor) {
+    return vb.minor - va.minor;
+  }
+  const pa = typeof a.priority === 'number' ? a.priority : 999;
+  const pb = typeof b.priority === 'number' ? b.priority : 999;
+  if (pa !== pb) {
+    return pa - pb;
+  }
+  return String(a.slug || '').localeCompare(String(b.slug || ''));
+}
+
 export function deriveModelGroup(slug, visibility = 'list') {
-  const s = String(slug || '').toLowerCase();
-  const verMatch = s.match(/^gpt-(\d+(?:\.\d+)?)/);
-  if (verMatch) {
-    return `GPT-${verMatch[1]}`;
-  }
-  if (s.startsWith('gpt-')) {
-    return visibility === 'hide' ? 'GPT Special' : 'GPT Other';
-  }
-  if (s.startsWith('o1') || s.startsWith('o3') || s.startsWith('o4')) {
-    return 'Reasoning O-Series';
-  }
-  return 'Codex Special';
+  return visibility === 'hide' ? 'Hidden / Special' : 'Codex';
 }
 
 function normalizeModel(raw) {
   const slug = String(raw.slug || '').trim();
   const displayName = String(raw.display_name || slug).trim();
   const visibility = raw.visibility === 'hide' ? 'hide' : 'list';
+  const version = parseModelVersion(slug);
   const supportedReasoningLevels = Array.isArray(raw.supported_reasoning_levels)
     ? raw.supported_reasoning_levels
         .map((r) => ({
@@ -64,6 +114,7 @@ function normalizeModel(raw) {
     description: String(raw.description || '').trim(),
     visibility,
     priority: typeof raw.priority === 'number' ? raw.priority : 999,
+    version,
     group: deriveModelGroup(slug, visibility),
     defaultReasoningLevel,
     supportedReasoningLevels,
@@ -106,38 +157,35 @@ export function loadCodexCatalog({
   }
 
   const rawModels = Array.isArray(parsed?.models) ? parsed.models : [];
-  const allModels = rawModels
-    .map(normalizeModel)
-    .filter((m) => m.slug)
-    .sort((a, b) => {
-      if (a.visibility !== b.visibility) return a.visibility === 'list' ? -1 : 1;
-      return a.priority - b.priority || a.slug.localeCompare(b.slug);
+  const normalized = rawModels.map(normalizeModel).filter((m) => m.slug);
+
+  const visibleModels = normalized
+    .filter((m) => m.visibility === 'list')
+    .sort(compareModelsNewestFirst);
+  const hiddenModels = normalized
+    .filter((m) => m.visibility === 'hide')
+    .sort(compareModelsNewestFirst);
+
+  const allModels = [...visibleModels, ...hiddenModels];
+  const models = includeHidden ? allModels : visibleModels;
+
+  const groups = [];
+  if (visibleModels.length > 0) {
+    groups.push({
+      id: 'visible',
+      name: 'Codex',
+      hidden: false,
+      models: visibleModels,
     });
-
-  const models = includeHidden
-    ? allModels
-    : allModels.filter((m) => m.visibility === 'list');
-
-  const groupMap = new Map();
-  for (const m of models) {
-    const groupKey = m.visibility === 'hide' ? 'Hidden / Special' : m.group;
-    if (!groupMap.has(groupKey)) {
-      groupMap.set(groupKey, {
-        name: groupKey,
-        hidden: m.visibility === 'hide',
-        minPriority: m.priority,
-        models: [],
-      });
-    }
-    const g = groupMap.get(groupKey);
-    g.minPriority = Math.min(g.minPriority, m.priority);
-    g.models.push(m);
   }
-
-  const groups = [...groupMap.values()].sort((a, b) => {
-    if (a.hidden !== b.hidden) return a.hidden ? 1 : -1;
-    return a.minPriority - b.minPriority || a.name.localeCompare(b.name);
-  });
+  if (includeHidden && hiddenModels.length > 0) {
+    groups.push({
+      id: 'hidden',
+      name: 'Hidden / Special',
+      hidden: true,
+      models: hiddenModels,
+    });
+  }
 
   return {
     ok: true,
@@ -149,8 +197,8 @@ export function loadCodexCatalog({
     allModels,
     groups,
     counts: {
-      visible: allModels.filter((m) => m.visibility === 'list').length,
-      hidden: allModels.filter((m) => m.visibility === 'hide').length,
+      visible: visibleModels.length,
+      hidden: hiddenModels.length,
       total: allModels.length,
     },
   };
@@ -178,7 +226,9 @@ export function pickNearestEffort(modelEntry, desiredEffort) {
     return modelEntry?.defaultReasoningLevel || 'medium';
   }
   const desired = String(desiredEffort || '').trim().toLowerCase();
-  if (desired && supported.includes(desired)) return desired;
+  if (desired && desired !== AUTO_EFFORT && supported.includes(desired)) {
+    return desired;
+  }
 
   const targetIdx = EFFORT_ORDER.indexOf(desired);
   if (targetIdx === -1) {
@@ -202,7 +252,7 @@ export function pickNearestEffort(modelEntry, desiredEffort) {
 
 export function validateCodexSelection(
   catalog,
-  { model, reasoningEffort, serviceTier } = {},
+  { model, reasoningEffort, serviceTier, allowAutoEffort = false } = {},
 ) {
   const errors = [];
   const found = findCodexModel(catalog, model);
@@ -214,11 +264,17 @@ export function validateCodexSelection(
     return { ok: false, errors };
   }
 
-  let resolvedEffort = reasoningEffort
+  const resolvedEffort = reasoningEffort
     ? String(reasoningEffort).trim().toLowerCase()
     : found.defaultReasoningLevel;
 
-  if (
+  if (resolvedEffort === AUTO_EFFORT) {
+    if (!allowAutoEffort) {
+      errors.push(
+        `Reasoning effort "auto" is a settings-only mode and must be resolved to a concrete supported effort before execution. Supported for "${found.slug}": ${found.supportedEfforts.join(', ')}`,
+      );
+    }
+  } else if (
     found.supportedEfforts.length > 0 &&
     !found.supportedEfforts.includes(resolvedEffort)
   ) {
@@ -258,7 +314,7 @@ export function validateCodexSelection(
     normalized: {
       model: found.slug,
       modelDisplayName: found.displayName,
-      modelGroup: found.visibility === 'hide' ? 'Hidden / Special' : found.group,
+      modelGroup: found.visibility === 'hide' ? 'Hidden / Special' : 'Codex',
       reasoningEffort: resolvedEffort,
       serviceTier: resolvedTier,
     },

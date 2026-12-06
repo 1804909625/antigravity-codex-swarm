@@ -1,7 +1,13 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadCodexCatalog, validateCodexSelection } from '../src/models.mjs';
+import {
+  AUTO_EFFORT,
+  findCodexModel,
+  loadCodexCatalog,
+  pickNearestEffort,
+  validateCodexSelection,
+} from '../src/models.mjs';
 import { runCodexTurn } from '../src/codex-exec.mjs';
 import { CodexSwarmStore } from '../src/store.mjs';
 
@@ -62,7 +68,11 @@ async function main() {
   const catalog = loadCodexCatalog({ includeHidden: true });
 
   const requestedModel = opts.model || workerPlan.model;
-  const requestedEffort = opts.effort || workerPlan.reasoningEffort;
+  let requestedEffort = opts.effort || workerPlan.reasoningEffort;
+  if (String(requestedEffort || '').trim().toLowerCase() === AUTO_EFFORT) {
+    const entry = findCodexModel(catalog, requestedModel);
+    requestedEffort = pickNearestEffort(entry, 'high');
+  }
   const requestedTier = opts.tier || workerPlan.serviceTier || 'default';
   const sandbox = opts.sandbox || workerPlan.sandbox || 'workspace-write';
 
@@ -70,6 +80,7 @@ async function main() {
     model: requestedModel,
     reasoningEffort: requestedEffort,
     serviceTier: requestedTier,
+    allowAutoEffort: false,
   });
   if (!check.ok) {
     console.error(`[codex-worker] Invalid model selection: ${check.errors.join('; ')}`);
