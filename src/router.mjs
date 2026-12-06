@@ -56,9 +56,11 @@ export const DEFAULT_NATIVE_MODEL_CATALOG = Object.freeze([
   }),
 ]);
 
-const KNOWN_NATIVE_DISPLAY_NAMES = new Map(
-  DEFAULT_NATIVE_MODEL_CATALOG.map((m) => [m.id, m.name]),
-);
+const KNOWN_NATIVE_DISPLAY_NAMES = new Map([
+  ...DEFAULT_NATIVE_MODEL_CATALOG.map((m) => [m.id, m.name]),
+  ['claude-sonnet-5-5', 'Claude Sonnet 5.5'],
+  ['claude-opus-5-5', 'Claude Opus 5.5'],
+]);
 
 export const DEFAULT_SETTINGS = Object.freeze({
   defaultApprovalMode: 'confirm', // 'confirm' (wait for user) | 'auto'
