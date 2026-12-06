@@ -33,22 +33,110 @@ export function normalizeConversationId(raw) {
   return String(raw).trim();
 }
 
+const TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY']);
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+export const DEFAULT_LEASE_MS = 60_000;
+
+function sleepSyncMs(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  try {
+    Atomics.wait(SLEEP_BUFFER, 0, 0, Math.round(ms));
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // fallback busy wait only if Atomics.wait unavailable
+    }
+  }
+}
+
+export function generateInstanceId() {
+  return `mcp_${process.pid}_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+}
+
+export function isProcessAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'EPERM') return true;
+    return false;
+  }
+}
+
+export function hasWorkerLeaseMetadata(st) {
+  if (!st || typeof st !== 'object') return false;
+  return Boolean(st.ownerInstanceId || st.ownerPid || st.heartbeatAt);
+}
+
+export function isWorkerLeaseAlive(
+  st,
+  { leaseMs = DEFAULT_LEASE_MS, nowMs = Date.now() } = {},
+) {
+  if (!st || typeof st !== 'object') return false;
+  if (!hasWorkerLeaseMetadata(st)) return false;
+  const effectiveLeaseMs =
+    Number.isFinite(Number(leaseMs)) && Number(leaseMs) > 0
+      ? Number(leaseMs)
+      : DEFAULT_LEASE_MS;
+  const hbMs = Date.parse(st.heartbeatAt || '');
+  const heartbeatFresh = Number.isFinite(hbMs) && nowMs - hbMs < effectiveLeaseMs;
+  if (heartbeatFresh) return true;
+  if (st.ownerPid && isProcessAlive(st.ownerPid)) return true;
+  return false;
+}
+
 function ensureDir(dirPath) {
   fs.mkdirSync(dirPath, { recursive: true });
 }
 
-function writeJsonAtomic(filePath, data) {
+export function writeJsonAtomic(filePath, data) {
   ensureDir(path.dirname(filePath));
-  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const uniqueSuffix = `${process.pid}.${Date.now().toString(36)}.${crypto.randomBytes(6).toString('hex')}`;
+  const tmpPath = `${filePath}.${uniqueSuffix}.tmp`;
   const payload = JSON.stringify(data, null, 2) + '\n';
   fs.writeFileSync(tmpPath, payload, 'utf8');
+
+  const maxRenameAttempts = 8;
+  let lastErr = null;
   try {
-    fs.renameSync(tmpPath, filePath);
-  } catch {
-    // Windows fallback when destination is briefly locked by reader
-    fs.copyFileSync(tmpPath, filePath);
+    for (let attempt = 0; attempt < maxRenameAttempts; attempt++) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (!err || !TRANSIENT_FS_CODES.has(err.code)) {
+          break;
+        }
+        sleepSyncMs(Math.min(100, 10 * (attempt + 1)));
+      }
+    }
+
+    // Windows last-resort fallback if destination remains briefly locked by a reader
+    if (lastErr && TRANSIENT_FS_CODES.has(lastErr.code)) {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          fs.copyFileSync(tmpPath, filePath);
+          return;
+        } catch (copyErr) {
+          lastErr = copyErr;
+          if (!copyErr || !TRANSIENT_FS_CODES.has(copyErr.code)) {
+            throw copyErr;
+          }
+          sleepSyncMs(Math.min(100, 15 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastErr;
+  } finally {
     try {
-      fs.unlinkSync(tmpPath);
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
     } catch {
       // ignore cleanup error
     }
@@ -57,11 +145,85 @@ function writeJsonAtomic(filePath, data) {
 
 function readJsonSafe(filePath, fallback = null) {
   if (!fs.existsSync(filePath)) return fallback;
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch {
-    return fallback;
+  const maxAttempts = 4;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch (err) {
+      const retryable =
+        (err && TRANSIENT_FS_CODES.has(err.code)) || err instanceof SyntaxError;
+      if (!retryable || attempt === maxAttempts - 1) {
+        return fallback;
+      }
+      sleepSyncMs(10 * (attempt + 1));
+    }
   }
+  return fallback;
+}
+
+function withFileLock(lockPath, fn, { timeoutMs = 2000, staleMs = 10_000 } = {}) {
+  ensureDir(path.dirname(lockPath));
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeSync(fd, `${process.pid}:${Date.now()}\n`);
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        try {
+          const stat = fs.statSync(lockPath);
+          if (Date.now() - stat.mtimeMs > staleMs) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          // lock vanished or busy; retry
+        }
+        sleepSyncMs(12);
+        continue;
+      }
+      if (err && TRANSIENT_FS_CODES.has(err.code)) {
+        sleepSyncMs(12);
+        continue;
+      }
+      break;
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // ignore unlock cleanup error
+      }
+    }
+  }
+}
+
+function sanitizeSafeFileStem(raw, fallback = 'item') {
+  const input = String(raw || '').trim();
+  let clean = input.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!clean) return fallback;
+  if (WINDOWS_RESERVED_NAME_RE.test(clean)) {
+    const hash = crypto
+      .createHash('sha256')
+      .update(input)
+      .digest('hex')
+      .slice(0, 8);
+    clean = `w_${clean.toLowerCase()}_${hash}`;
+  }
+  return clean;
 }
 
 /**
@@ -182,12 +344,26 @@ export class CodexSwarmStore {
     return idx && typeof idx === 'object' ? idx : {};
   }
 
+  updateConversationIndex(mutator) {
+    const lockPath = `${this.conversationIndexPath}.lock`;
+    return withFileLock(lockPath, () => {
+      const idx = this.getConversationIndex();
+      const changed = mutator(idx);
+      if (changed !== false) {
+        writeJsonAtomic(this.conversationIndexPath, idx);
+      }
+      return idx;
+    });
+  }
+
   setConversationLatestPlan(conversationId, planId) {
     const cid = normalizeConversationId(conversationId);
     if (!cid || !planId) return;
-    const idx = this.getConversationIndex();
-    idx[cid] = planId;
-    writeJsonAtomic(this.conversationIndexPath, idx);
+    this.updateConversationIndex((idx) => {
+      if (idx[cid] === planId) return false;
+      idx[cid] = planId;
+      return true;
+    });
   }
 
   getConversationLatestPlan(conversationId) {
@@ -360,28 +536,27 @@ export class CodexSwarmStore {
         // ignore
       }
     }
-    // Keep conversation-index.json clean of dangling pointers
+    // Keep conversation-index.json clean of dangling pointers (under lock)
     if (fs.existsSync(this.conversationIndexPath)) {
-      const idx = this.getConversationIndex();
-      let changed = false;
-      for (const [convKey, mappedPlanId] of Object.entries(idx)) {
-        if (mappedPlanId === safeId) {
-          delete idx[convKey];
-          changed = true;
+      this.updateConversationIndex((idx) => {
+        let changed = false;
+        for (const [convKey, mappedPlanId] of Object.entries(idx)) {
+          if (mappedPlanId === safeId) {
+            delete idx[convKey];
+            changed = true;
+          }
         }
-      }
-      if (cid && !idx[cid]) {
-        const remaining = this.listAllPlans().find(
-          (p) => normalizeConversationId(p.conversationId) === cid,
-        );
-        if (remaining) {
-          idx[cid] = remaining.id;
-          changed = true;
+        if (cid && !idx[cid]) {
+          const remaining = this.listAllPlans().find(
+            (p) => normalizeConversationId(p.conversationId) === cid,
+          );
+          if (remaining) {
+            idx[cid] = remaining.id;
+            changed = true;
+          }
         }
-      }
-      if (changed) {
-        writeJsonAtomic(this.conversationIndexPath, idx);
-      }
+        return changed;
+      });
     }
     return removed;
   }
@@ -490,8 +665,8 @@ export class CodexSwarmStore {
   }
 
   workerStatePath(planId, workerName) {
-    const safePlan = String(planId).replace(/[^a-zA-Z0-9_-]/g, '');
-    const safeWorker = String(workerName).replace(/[^a-zA-Z0-9_-]/g, '');
+    const safePlan = sanitizeSafeFileStem(planId, 'plan');
+    const safeWorker = sanitizeSafeFileStem(workerName, 'worker');
     return path.join(this.workersDir, safePlan, `${safeWorker}.json`);
   }
 
@@ -509,6 +684,9 @@ export class CodexSwarmStore {
       worktreePath: null,
       branch: null,
       repoRoot: null,
+      ownerInstanceId: null,
+      ownerPid: null,
+      heartbeatAt: null,
       currentActivity: '',
       lastMessage: '',
       turns: [],
@@ -540,7 +718,7 @@ export class CodexSwarmStore {
   }
 
   listWorkerStates(planId) {
-    const safePlan = String(planId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    const safePlan = sanitizeSafeFileStem(planId, '');
     const dir = path.join(this.workersDir, safePlan);
     if (!safePlan || !fs.existsSync(dir)) return [];
     return fs
@@ -551,14 +729,24 @@ export class CodexSwarmStore {
   }
 
   /**
-   * Called on MCP server startup: any stale "running" worker persisted on disk
-   * from a previous process crash/restart is transitioned to "interrupted" so
-   * the UI never hangs forever showing a dead worker as active.
+   * Called on MCP server startup: transitions stale "running" worker state to
+   * "interrupted" ONLY when safe across multiple concurrent MCP instances:
+   * - belongs to this `ownerInstanceId`, OR
+   * - has no lease metadata (legacy v2.5.0 state), OR
+   * - `heartbeatAt` is older than `leaseMs` AND `ownerPid` is confirmed not alive.
    */
-  recoverInterruptedWorkers() {
+  recoverInterruptedWorkers({
+    ownerInstanceId = null,
+    leaseMs = DEFAULT_LEASE_MS,
+    nowMs = Date.now(),
+  } = {}) {
     if (!fs.existsSync(this.workersDir)) return [];
     const recovered = [];
-    const now = new Date().toISOString();
+    const effectiveLeaseMs =
+      Number.isFinite(Number(leaseMs)) && Number(leaseMs) > 0
+        ? Number(leaseMs)
+        : DEFAULT_LEASE_MS;
+    const now = new Date(nowMs).toISOString();
     let planDirs = [];
     try {
       planDirs = fs.readdirSync(this.workersDir, { withFileTypes: true });
@@ -579,6 +767,24 @@ export class CodexSwarmStore {
         const filePath = path.join(planDir, file);
         const st = readJsonSafe(filePath, null);
         if (!st || st.status !== 'running') continue;
+
+        const hasLease = hasWorkerLeaseMetadata(st);
+        const ownedBySelf = Boolean(
+          ownerInstanceId &&
+            st.ownerInstanceId &&
+            st.ownerInstanceId === ownerInstanceId,
+        );
+        let shouldRecover = false;
+        if (ownedBySelf || !hasLease) {
+          shouldRecover = true;
+        } else {
+          const hbMs = Date.parse(st.heartbeatAt || '');
+          const heartbeatStale = !Number.isFinite(hbMs) || nowMs - hbMs >= effectiveLeaseMs;
+          const pidAlive = isProcessAlive(st.ownerPid);
+          shouldRecover = heartbeatStale && !pidAlive;
+        }
+        if (!shouldRecover) continue;
+
         const recentEvents = Array.isArray(st.recentEvents)
           ? st.recentEvents.slice(-39)
           : [];
@@ -590,6 +796,9 @@ export class CodexSwarmStore {
         const updated = {
           ...st,
           status: 'interrupted',
+          ownerInstanceId: null,
+          ownerPid: null,
+          heartbeatAt: null,
           currentActivity: 'Interrupted by server restart',
           error:
             st.error ||

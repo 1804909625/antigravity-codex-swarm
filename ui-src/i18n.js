@@ -115,7 +115,7 @@ export const DICTIONARIES = {
     reclaimConfirmSafeBtn: '确认回收',
     reclaimConfirmDirtyTitle: '高风险二次确认：强制清理未合并工作树',
     reclaimConfirmDirtyDesc:
-      '检测到 {count} 个工作树含尚未合并的代码改动或本地提交。确认强清将永久丢弃这些代码且无法恢复！',
+      '检测到 {count} 个工作树含尚未合并的代码改动或本地提交。确认强清将仅永久清理这些未合并工作树（保留无关已完成会话与任务历史），丢弃的代码无法恢复！',
     reclaimConfirmDirtyBtn: '确认永久清理',
     confirmYes: '确认',
     confirmCancel: '取消',
@@ -220,11 +220,13 @@ export const DICTIONARIES = {
     // Statuses
     statusAwaiting: '待确认',
     statusApproved: '已同意',
+    statusAutoApproved: '已自动放行',
     statusLaunched: '正在运行',
     statusCancelled: '已拒绝',
     statusRevisionRequested: '已退回修改',
     statusPending: '待启动',
     statusRunning: '正在运行',
+    statusStopping: '正在停止',
     statusCompleted: '已完成',
     statusWaiting: '已完成',
     statusFailed: '失败',
@@ -257,20 +259,30 @@ export const DICTIONARIES = {
     cardLoading: '正在加载子代理清单...',
     cardHeaderAwaiting: '待确认 · 即将创建 {count} 个子代理',
     cardSubAwaiting: '{title} · 可直接微调并自动保存，确认后点右下角启动或拒绝',
-    cardHeaderApproved: '已同意 · 执行中（{count} 个子代理）',
-    cardSubApproved: '{title} · 配置已锁定并开始直连 Codex 执行',
+    cardHeaderApproved: '已同意（{count} 个子代理）',
+    cardSubApproved: '{title} · 配置已锁定，等待启动执行',
+    cardHeaderLaunched: '已启动 · 执行中（{count} 个子代理）',
+    cardSubLaunched: '{title} · 配置已锁定并开始直连 Codex 执行',
     cardHeaderAuto: '已自动放行（{count} 个子代理）',
     cardSubAuto: '{title} · 已自动放行并直连 Codex 执行',
     cardHeaderCancelled: '已拒绝创建（{count} 个子代理）',
     cardSubCancelled: '{title} · 本次任务已停止',
     cardHeaderRevision: '已退回修改（{count} 个子代理）',
     cardSubRevision: '{title} · 已按你的回复意见重新发起申请',
+    cardHeaderLocked: '计划已锁定（{count} 个子代理）',
+    cardSubLocked: '{title} · 当前状态不可编辑',
+    cardHeaderUnavailable: '计划已失效或不可用',
+    cardSubUnavailable: '计划 {planId} 已过期、被回收或不属于当前会话',
+    cardUnavailableNotice:
+      '该确认卡对应的计划已不可用，所有审批与编辑操作已锁定，不会影响其他计划。',
     badgeAwaiting: '等待确认',
-    badgeApprovedRunning: '已同意 · 执行中',
+    badgeApproved: '已同意',
+    badgeLaunched: '已启动 · 执行中',
     badgeAutoApproved: '已自动放行',
     badgeCancelled: '已拒绝',
     badgeRevision: '已退回修改',
-    addWorkerBtn: '+ 添加子代理',
+    badgeLocked: '已锁定',
+    badgeUnavailable: '已失效',
     removeWorkerTitle: '移除子代理',
     removeWorkerConfirmTitle: '再次点击确认移除该子代理',
     workerNamePlaceholder: '子代理名称',
@@ -282,10 +294,13 @@ export const DICTIONARIES = {
     syncSaving: '正在保存...',
     syncSaved: '✓ 修改已实时保存',
     syncError: '保存失败：{error}',
-    readonlyFooterApproved: '配置已锁定（只读预览）',
+    readonlyFooterApproved: '已同意 · 配置已锁定（只读预览）',
+    readonlyFooterLaunched: '已启动 · 配置已锁定（只读预览）',
     readonlyFooterAuto: '已自动放行（只读预览）',
     readonlyFooterCancelled: '已拒绝本次创建，任务已停止（只读预览）',
     readonlyFooterRevision: '已按修改意见退回重新申请（只读预览）',
+    readonlyFooterLocked: '配置已锁定（只读预览）',
+    readonlyFooterUnavailable: '计划已过期或不可用，操作已锁定',
     cardRevisionNoteLabel: '修改意见：',
     cardApproveBtn: '✓ 同意并启动',
     cardApprovingBtn: '正在启动…',
@@ -419,7 +434,7 @@ export const DICTIONARIES = {
     reclaimConfirmSafeBtn: 'Confirm Reclaim',
     reclaimConfirmDirtyTitle: 'High-Risk Confirmation: Force Clean Unmerged Worktrees',
     reclaimConfirmDirtyDesc:
-      '{count} worktree(s) have uncommitted changes or unmerged local commits. Force cleaning will permanently discard them!',
+      '{count} worktree(s) have uncommitted changes or unmerged local commits. Force cleaning will permanently remove only those unmerged worktrees (unrelated finished sessions and histories stay intact)!',
     reclaimConfirmDirtyBtn: 'Force Delete Permanently',
     confirmYes: 'Confirm',
     confirmCancel: 'Cancel',
@@ -525,11 +540,13 @@ export const DICTIONARIES = {
     // Statuses
     statusAwaiting: 'Pending',
     statusApproved: 'Approved',
+    statusAutoApproved: 'Auto-Approved',
     statusLaunched: 'Running',
     statusCancelled: 'Rejected',
     statusRevisionRequested: 'Revision Requested',
     statusPending: 'Queued',
     statusRunning: 'Running',
+    statusStopping: 'Stopping',
     statusCompleted: 'Completed',
     statusWaiting: 'Completed',
     statusFailed: 'Failed',
@@ -562,20 +579,31 @@ export const DICTIONARIES = {
     cardLoading: 'Loading subagent roster...',
     cardHeaderAwaiting: 'Pending · Creating {count} Subagents',
     cardSubAwaiting: '{title} · Edits auto-save live; click Approve & Launch or Reject below',
-    cardHeaderApproved: 'Approved · Running ({count} Subagents)',
-    cardSubApproved: '{title} · Roster locked and launching directly via Codex SDK',
-    cardHeaderAuto: 'Auto-Run ({count} Subagents)',
-    cardSubAuto: '{title} · Auto-run launched directly via Codex SDK',
+    cardHeaderApproved: 'Approved ({count} Subagents)',
+    cardSubApproved: '{title} · Roster locked and approved, ready to launch',
+    cardHeaderLaunched: 'Launched · Running ({count} Subagents)',
+    cardSubLaunched: '{title} · Roster locked and launching directly via Codex SDK',
+    cardHeaderAuto: 'Auto-Approved ({count} Subagents)',
+    cardSubAuto: '{title} · Auto-approved and launching directly via Codex SDK',
     cardHeaderCancelled: 'Rejected ({count} Subagents)',
     cardSubCancelled: '{title} · Task stopped',
     cardHeaderRevision: 'Revision Requested ({count} Subagents)',
     cardSubRevision: '{title} · Sent feedback to Coordinator for a revised roster',
+    cardHeaderLocked: 'Plan Locked ({count} Subagents)',
+    cardSubLocked: '{title} · Roster is locked in its current state',
+    cardHeaderUnavailable: 'Plan Expired or Unavailable',
+    cardSubUnavailable:
+      'Plan {planId} is expired, reclaimed, or belongs to another conversation',
+    cardUnavailableNotice:
+      'The plan for this approval card is no longer available. All actions are locked so no other plan can be affected.',
     badgeAwaiting: 'Pending',
-    badgeApprovedRunning: 'Approved · Running',
-    badgeAutoApproved: 'Auto-Run',
+    badgeApproved: 'Approved',
+    badgeLaunched: 'Launched · Running',
+    badgeAutoApproved: 'Auto-Approved',
     badgeCancelled: 'Rejected',
-    badgeRevision: 'Revision Sent',
-    addWorkerBtn: '+ Add Worker',
+    badgeRevision: 'Revision Requested',
+    badgeLocked: 'Locked',
+    badgeUnavailable: 'Unavailable',
     removeWorkerTitle: 'Remove worker',
     removeWorkerConfirmTitle: 'Click again to confirm removing this worker',
     workerNamePlaceholder: 'worker-name',
@@ -587,10 +615,13 @@ export const DICTIONARIES = {
     syncSaving: 'Saving...',
     syncSaved: '✓ Saved live',
     syncError: 'Save failed: {error}',
-    readonlyFooterApproved: 'Roster locked (read-only)',
-    readonlyFooterAuto: 'Auto-run launched (read-only)',
+    readonlyFooterApproved: 'Approved — roster locked (read-only)',
+    readonlyFooterLaunched: 'Launched — roster locked (read-only)',
+    readonlyFooterAuto: 'Auto-approved (read-only)',
     readonlyFooterCancelled: 'Rejected — task stopped (read-only)',
     readonlyFooterRevision: 'Returned with revision feedback (read-only)',
+    readonlyFooterLocked: 'Roster locked (read-only)',
+    readonlyFooterUnavailable: 'Plan expired or unavailable — actions locked',
     cardRevisionNoteLabel: 'Revision feedback: ',
     cardApproveBtn: '✓ Approve & Launch',
     cardApprovingBtn: 'Launching…',
@@ -610,17 +641,20 @@ export const DICTIONARIES = {
 };
 
 export function normalizeLocale(locale) {
-  return locale === 'en' ? 'en' : DEFAULT_LOCALE;
+  const raw = String(locale || '').trim().toLowerCase();
+  if (raw === 'en' || raw.startsWith('en-') || raw.startsWith('en_')) return 'en';
+  if (raw === 'zh' || raw.startsWith('zh-') || raw.startsWith('zh_')) return 'zh-CN';
+  return DEFAULT_LOCALE;
 }
 
 export function t(locale, key, vars = {}) {
   const loc = normalizeLocale(locale);
   const dict = DICTIONARIES[loc] || DICTIONARIES[DEFAULT_LOCALE];
-  let template = dict[key] ?? DICTIONARIES[DEFAULT_LOCALE][key] ?? key;
-  for (const [k, v] of Object.entries(vars || {})) {
-    template = template.replaceAll(`{${k}}`, String(v ?? ''));
-  }
-  return template;
+  const template = dict[key] ?? DICTIONARIES[DEFAULT_LOCALE][key] ?? key;
+  // Callback replacements keep user-provided "$&" and "{otherKey}" literal.
+  return template.replace(/\{(\w+)\}/g, (match, name) =>
+    vars && Object.hasOwn(vars, name) ? String(vars[name] ?? '') : match,
+  );
 }
 
 export function formatEffortLabel(locale, effort) {

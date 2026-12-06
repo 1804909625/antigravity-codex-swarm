@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -6,12 +7,20 @@ import path from 'node:path';
 import { Codex } from '@openai/codex-sdk';
 import { AUTO_EFFORT, findCodexModel, pickNearestEffort } from './models.mjs';
 import { pickEffortForRole } from './router.mjs';
+import {
+  DEFAULT_LEASE_MS,
+  generateInstanceId,
+  isWorkerLeaseAlive,
+} from './store.mjs';
 
 const MAX_RECENT_EVENTS = 50;
 const MAX_TURN_TEXT_CHARS = 12000;
 const DISK_FLUSH_THROTTLE_MS = 250;
 const DEFAULT_WAIT_TIMEOUT_SEC = 45;
 const MAX_WAIT_TIMEOUT_SEC = 45;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
+const DEFAULT_STOP_TIMEOUT_MS = 4_000;
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 const moduleRequire = createRequire(import.meta.url);
 
@@ -139,13 +148,182 @@ export function detectGitChangedFiles(cwd) {
   return files.slice(0, 100);
 }
 
-function sanitizeSegment(raw, fallback = 'x') {
-  const clean = String(raw || '')
-    .trim()
-    .replace(/[^a-zA-Z0-9_-]/g, '-')
-    .replace(/-+/g, '-')
+function normalizeForPathCompare(p) {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function tryRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+export function isSamePath(a, b) {
+  if (!a || !b) return false;
+  if (normalizeForPathCompare(a) === normalizeForPathCompare(b)) return true;
+  return normalizeForPathCompare(tryRealpath(a)) === normalizeForPathCompare(tryRealpath(b));
+}
+
+export function isPathInsideDir(targetPath, rootDir) {
+  if (!targetPath || !rootDir) return false;
+  const checkRel = (base, candidate) => {
+    const normBase = normalizeForPathCompare(base);
+    const normCandidate = normalizeForPathCompare(candidate);
+    if (normBase === normCandidate) return false;
+    const rel = path.relative(normBase, normCandidate);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || rel.startsWith('../') || path.isAbsolute(rel)) {
+      return false;
+    }
+    return true;
+  };
+
+  if (!checkRel(rootDir, targetPath)) return false;
+  // Also resolve symlinks/junctions when paths exist so symlinks cannot escape rootDir
+  const realRoot = tryRealpath(rootDir);
+  const realTarget = tryRealpath(targetPath);
+  return checkRel(realRoot, realTarget);
+}
+
+/**
+ * Tri-state conservative worktree state inspection:
+ * - 'missing' (`exists: false, dirty: false`)
+ * - 'clean'   (`exists: true, dirty: false`)
+ * - 'dirty'   (`exists: true, dirty: true`)
+ * - 'unknown' (`exists: true, dirty: true` — conservatively protected so it is NEVER auto-removed as clean)
+ */
+export function inspectWorktreeState(
+  worktreePath,
+  { repoRoot = null, branch = null, worktreesRoot = null } = {},
+) {
+  if (!worktreePath) {
+    return { exists: false, dirty: false, state: 'missing' };
+  }
+  try {
+    fs.lstatSync(worktreePath);
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+      return { exists: false, dirty: false, state: 'missing' };
+    }
+    return { exists: true, dirty: true, state: 'unknown', reason: 'stat_error' };
+  }
+
+  if (worktreesRoot && !isPathInsideDir(worktreePath, worktreesRoot)) {
+    return {
+      exists: true,
+      dirty: true,
+      state: 'unknown',
+      reason: 'outside_managed_root',
+    };
+  }
+
+  if (repoRoot && isSamePath(worktreePath, repoRoot)) {
+    return {
+      exists: true,
+      dirty: true,
+      state: 'unknown',
+      reason: 'is_repo_root',
+    };
+  }
+
+  const res = spawnSync('git', ['-C', worktreePath, 'status', '--porcelain'], {
+    encoding: 'utf8',
+    timeout: 5000,
+    windowsHide: true,
+    shell: false,
+  });
+  if (res.error || res.status !== 0) {
+    return { exists: true, dirty: true, state: 'unknown', reason: 'git_error' };
+  }
+  if (res.stdout && res.stdout.trim().length > 0) {
+    return { exists: true, dirty: true, state: 'dirty', reason: 'uncommitted' };
+  }
+
+  if (!repoRoot) {
+    return { exists: true, dirty: true, state: 'unknown', reason: 'missing_repo' };
+  }
+  try {
+    if (!fs.existsSync(repoRoot)) {
+      return { exists: true, dirty: true, state: 'unknown', reason: 'missing_repo' };
+    }
+    if (!branch) {
+      return { exists: true, dirty: true, state: 'unknown', reason: 'missing_branch' };
+    }
+
+    const ref = spawnSync('git', ['-C', worktreePath, 'symbolic-ref', '--quiet', 'HEAD'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true,
+      shell: false,
+    });
+    if (ref.error || ref.status !== 0 || String(ref.stdout || '').trim() !== `refs/heads/${branch}`) {
+      return { exists: true, dirty: true, state: 'unknown', reason: 'checkout_changed' };
+    }
+
+    const revRes = spawnSync(
+      'git',
+      ['-C', repoRoot, 'rev-list', '--count', `HEAD..${branch}`],
+      {
+        encoding: 'utf8',
+        timeout: 5000,
+        windowsHide: true,
+        shell: false,
+      },
+    );
+    const revOut = String(revRes.stdout || '').trim();
+    if (revRes.error || revRes.status !== 0 || !/^\d+$/.test(revOut)) {
+      return { exists: true, dirty: true, state: 'unknown', reason: 'rev_list_error' };
+    }
+    const aheadCount = Number(revOut);
+    if (aheadCount > 0) {
+      return {
+        exists: true,
+        dirty: true,
+        state: 'dirty',
+        reason: 'unmerged_commits',
+        aheadCount,
+      };
+    }
+  } catch {
+    return { exists: true, dirty: true, state: 'unknown', reason: 'rev_list_error' };
+  }
+
+  return {
+    exists: true,
+    dirty: false,
+    state: 'clean',
+  };
+}
+
+export function sanitizeWorktreeSegment(raw, fallback = 'x') {
+  const input = String(raw ?? '').trim();
+  if (!input) return fallback;
+  const lowered = input.toLowerCase();
+  let clean = lowered
+    .replace(/[^a-z0-9_-]/g, '-')
     .replace(/^-+|-+$/g, '');
-  return clean || fallback;
+  if (!clean) clean = fallback;
+
+  const isReserved = WINDOWS_RESERVED_NAME_RE.test(clean);
+  const needsDisambiguation =
+    clean !== input || clean.includes('--') || isReserved;
+
+  if (isReserved) {
+    clean = `w-${clean}`;
+  }
+  if (needsDisambiguation) {
+    const hash = crypto
+      .createHash('sha256')
+      .update(input)
+      .digest('hex')
+      .slice(0, 8);
+    const readable =
+      clean.replace(/-+/g, '-').slice(0, 40).replace(/-+$/, '') || fallback;
+    return `${readable}-${hash}`;
+  }
+  return clean;
 }
 
 export function prepareWorkerWorkspace({ plan, worker, worktreesDir }) {
@@ -166,32 +344,34 @@ export function prepareWorkerWorkspace({ plan, worker, worktreesDir }) {
 
   const repoRoot = detectGitRepoRoot(planCwd);
   if (!repoRoot) {
-    return {
-      workingDirectory: planCwd,
-      worktreePath: null,
-      branch: null,
-      repoRoot: null,
-      note: 'Target directory is not a Git repository with commits; running directly in cwd',
-    };
+    const err = new Error(
+      `WORKTREE_CREATION_FAILED: Worker "${worker.name}" requested isolated workspace (${wsMode}), but "${planCwd}" is not a Git repository with commits. Refusing to fall back to main cwd (set workspace: "inherit" to run directly in cwd).`,
+    );
+    err.code = 'WORKTREE_CREATION_FAILED';
+    throw err;
   }
 
-  const safePlan = sanitizeSegment(plan.id, 'plan');
-  const planShort = sanitizeSegment(
+  const safePlan = sanitizeWorktreeSegment(plan.id, 'plan');
+  const planShort = sanitizeWorktreeSegment(
     String(plan.id || '').replace(/^plan_/, '').slice(-10),
     'run',
   );
-  const safeWorker = sanitizeSegment(worker.name, 'worker');
+  const safeWorker = sanitizeWorktreeSegment(worker.name, 'worker');
   const baseBranch = `codex-swarm/${planShort}-${safeWorker}`;
   const worktreePath = path.resolve(worktreesDir, safePlan, safeWorker);
 
-  // If worktree already exists at this exact path, reuse it cleanly
+  // If worktree already exists at this exact path, reuse it cleanly after verifying git health
   if (fs.existsSync(path.join(worktreePath, '.git'))) {
     const curBranch = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, 5000);
-    const branch =
-      curBranch.status === 0 && curBranch.stdout?.trim()
-        ? curBranch.stdout.trim()
-        : baseBranch;
-    const workingDirectory = resolveSubdirInsideWorktree(repoRoot, planCwd, worktreePath);
+    if (curBranch.error || curBranch.status !== 0) {
+      const err = new Error(
+        `WORKTREE_CREATION_FAILED: Existing worktree at "${worktreePath}" for worker "${worker.name}" is corrupted or unreadable.`,
+      );
+      err.code = 'WORKTREE_CREATION_FAILED';
+      throw err;
+    }
+    const branch = curBranch.stdout?.trim() || baseBranch;
+    const workingDirectory = resolveSubdirInsideWorktree(planCwd, worktreePath);
     return {
       workingDirectory,
       worktreePath,
@@ -210,7 +390,7 @@ export function prepareWorkerWorkspace({ plan, worker, worktreesDir }) {
     runGit(['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], repoRoot, 5000)
       .status === 0;
   if (branchExists) {
-    branch = `${baseBranch}-${Date.now().toString(36).slice(-4)}`;
+    branch = `${baseBranch}-${Date.now().toString(36).slice(-4)}-${crypto.randomBytes(2).toString('hex')}`;
   }
 
   const addRes = runGit(
@@ -218,17 +398,19 @@ export function prepareWorkerWorkspace({ plan, worker, worktreesDir }) {
     repoRoot,
     20000,
   );
-  if (addRes.status !== 0) {
-    return {
-      workingDirectory: planCwd,
-      worktreePath: null,
-      branch: null,
-      repoRoot,
-      note: `Git worktree creation failed (${compactText(addRes.stderr || addRes.stdout, 140)}); fell back to cwd`,
-    };
+  if (addRes.error || addRes.status !== 0) {
+    const detail = compactText(
+      addRes.stderr || addRes.stdout || addRes.error?.message || 'git worktree add failed',
+      180,
+    );
+    const err = new Error(
+      `WORKTREE_CREATION_FAILED: Failed to create isolated git worktree (${wsMode}) for worker "${worker.name}": ${detail}. Refusing to fall back to main repository.`,
+    );
+    err.code = 'WORKTREE_CREATION_FAILED';
+    throw err;
   }
 
-  const workingDirectory = resolveSubdirInsideWorktree(repoRoot, planCwd, worktreePath);
+  const workingDirectory = resolveSubdirInsideWorktree(planCwd, worktreePath);
   return {
     workingDirectory,
     worktreePath,
@@ -238,16 +420,66 @@ export function prepareWorkerWorkspace({ plan, worker, worktreesDir }) {
   };
 }
 
-function resolveSubdirInsideWorktree(repoRoot, planCwd, worktreePath) {
-  const rel = path.relative(repoRoot, planCwd);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+function resolveSubdirInsideWorktree(planCwd, worktreePath) {
+  const prefix = runGit(['rev-parse', '--show-prefix'], planCwd, 5000);
+  if (prefix.error || prefix.status !== 0) return worktreePath;
+  const rel = String(prefix.stdout || '')
+    .replace(/[\r\n]+$/, '')
+    .replace(/\/+$/, '');
+  if (
+    !rel ||
+    rel.split('/').includes('..') ||
+    rel.split('\\').includes('..') ||
+    path.isAbsolute(rel)
+  ) {
     return worktreePath;
   }
   const nested = path.join(worktreePath, rel);
   return fs.existsSync(nested) ? nested : worktreePath;
 }
 
-export function cleanupWorkerWorktree({ repoRoot, worktreePath, branch }) {
+function isRegisteredWorktree(gitRoot, targetPath) {
+  const listRes = runGit(['worktree', 'list', '--porcelain'], gitRoot, 5000);
+  if (listRes.error || listRes.status !== 0) {
+    // Conservative: assume still registered if git cannot list worktrees
+    return true;
+  }
+  for (const line of String(listRes.stdout || '').split(/\r?\n/)) {
+    if (line.startsWith('worktree ')) {
+      const wt = line.slice('worktree '.length).trim();
+      if (wt && isSamePath(wt, targetPath)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function tryRemoveSafeOrphanStub(targetPath, worktreesRoot) {
+  if (!worktreesRoot || !isPathInsideDir(targetPath, worktreesRoot)) {
+    return false;
+  }
+  if (fs.existsSync(path.join(targetPath, '.git'))) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (!st.isDirectory()) return false;
+    if (fs.readdirSync(targetPath).length !== 0) return false;
+    fs.rmdirSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function cleanupWorkerWorktree({
+  repoRoot,
+  worktreePath,
+  branch,
+  worktreesRoot = null,
+  force = false,
+}) {
   const result = {
     worktreeRemoved: false,
     branchDeleted: false,
@@ -256,47 +488,73 @@ export function cleanupWorkerWorktree({ repoRoot, worktreePath, branch }) {
   if (!worktreePath) return result;
 
   const resolvedWt = path.resolve(worktreePath);
-  const gitRoot = repoRoot && fs.existsSync(repoRoot) ? repoRoot : null;
+  if (worktreesRoot && !isPathInsideDir(resolvedWt, worktreesRoot)) {
+    result.errors.push(
+      `Refusing to remove worktree path outside managed worktrees root: ${resolvedWt}`,
+    );
+    return result;
+  }
+
+  const gitRoot = repoRoot && fs.existsSync(repoRoot) ? path.resolve(repoRoot) : null;
+  if (gitRoot && isSamePath(resolvedWt, gitRoot)) {
+    result.errors.push('Refusing to remove main git repository root');
+    return result;
+  }
 
   if (gitRoot) {
-    const rmRes = runGit(['worktree', 'remove', '--force', resolvedWt], gitRoot, 15000);
-    if (rmRes.status === 0) {
+    if (!fs.existsSync(resolvedWt)) {
       result.worktreeRemoved = true;
-    } else if (fs.existsSync(resolvedWt)) {
-      try {
-        fs.rmSync(resolvedWt, { recursive: true, force: true });
-        result.worktreeRemoved = true;
-      } catch (err) {
-        result.errors.push(`Failed to remove worktree directory: ${err.message}`);
-      }
     } else {
-      result.worktreeRemoved = true;
+      const rmArgs = force
+        ? ['worktree', 'remove', '--force', resolvedWt]
+        : ['worktree', 'remove', resolvedWt];
+      const rmRes = runGit(rmArgs, gitRoot, 15000);
+      if (!rmRes.error && rmRes.status === 0) {
+        result.worktreeRemoved = true;
+      } else if (!fs.existsSync(resolvedWt)) {
+        result.worktreeRemoved = true;
+      } else if (
+        !isRegisteredWorktree(gitRoot, resolvedWt) &&
+        tryRemoveSafeOrphanStub(resolvedWt, worktreesRoot)
+      ) {
+        result.worktreeRemoved = true;
+      } else {
+        const reason = compactText(
+          rmRes.stderr || rmRes.stdout || rmRes.error?.message || 'git worktree remove refused',
+          220,
+        );
+        result.errors.push(`git worktree remove refused: ${reason}`);
+      }
     }
     runGit(['worktree', 'prune'], gitRoot, 5000);
 
-    if (branch && String(branch).startsWith('codex-swarm/')) {
-      const delRes = runGit(['branch', '-D', branch], gitRoot, 5000);
-      if (delRes.status === 0) {
+    if (result.worktreeRemoved && branch && String(branch).startsWith('codex-swarm/')) {
+      const delRes = runGit(['branch', force ? '-D' : '-d', branch], gitRoot, 5000);
+      if (!delRes.error && delRes.status === 0) {
         result.branchDeleted = true;
       }
     }
-  } else if (fs.existsSync(resolvedWt)) {
-    try {
-      fs.rmSync(resolvedWt, { recursive: true, force: true });
-      result.worktreeRemoved = true;
-    } catch (err) {
-      result.errors.push(`Failed to remove worktree directory: ${err.message}`);
-    }
+  } else if (!fs.existsSync(resolvedWt)) {
+    result.worktreeRemoved = true;
+  } else if (tryRemoveSafeOrphanStub(resolvedWt, worktreesRoot)) {
+    result.worktreeRemoved = true;
+  } else {
+    result.errors.push(
+      'Cannot safely remove worktree: git repository root is missing or unreachable',
+    );
   }
 
-  // Remove empty parent plan worktree folder if clean
-  try {
-    const parent = path.dirname(resolvedWt);
-    if (fs.existsSync(parent) && fs.readdirSync(parent).length === 0) {
-      fs.rmdirSync(parent);
+  // Remove empty parent plan worktree folder only when safe
+  if (result.worktreeRemoved) {
+    try {
+      const parent = path.dirname(resolvedWt);
+      const safeParent = !worktreesRoot || isPathInsideDir(parent, worktreesRoot);
+      if (safeParent && fs.existsSync(parent) && fs.readdirSync(parent).length === 0) {
+        fs.rmdirSync(parent);
+      }
+    } catch {
+      // ignore cleanup errors
     }
-  } catch {
-    // ignore cleanup errors
   }
 
   return result;
@@ -521,16 +779,37 @@ export class CodexSwarmRunner {
    * @param {import('./store.mjs').CodexSwarmStore} opts.store
    * @param {() => object} [opts.getCatalog]
    * @param {(codexOptions: object) => Codex} [opts.createCodexClient]
+   * @param {string} [opts.ownerInstanceId]
+   * @param {number} [opts.leaseMs]
+   * @param {number} [opts.heartbeatIntervalMs]
    */
-  constructor({ store, getCatalog = null, createCodexClient = null }) {
+  constructor({
+    store,
+    getCatalog = null,
+    createCodexClient = null,
+    ownerInstanceId = null,
+    leaseMs = DEFAULT_LEASE_MS,
+    heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+  }) {
     this.store = store;
     this.getCatalog = getCatalog;
     this.createCodexClient =
       createCodexClient || ((codexOptions) => new Codex(codexOptions));
+    this.ownerInstanceId = ownerInstanceId || generateInstanceId();
+    this.leaseMs =
+      Number.isFinite(Number(leaseMs)) && Number(leaseMs) > 0
+        ? Number(leaseMs)
+        : DEFAULT_LEASE_MS;
+    this.heartbeatIntervalMs =
+      Number.isFinite(Number(heartbeatIntervalMs)) && Number(heartbeatIntervalMs) > 0
+        ? Number(heartbeatIntervalMs)
+        : DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.events = new EventEmitter();
     this.events.setMaxListeners(100);
-    /** @type {Map<string, { planId: string, workerName: string, controller: AbortController, promise: Promise<any>, startedAt: number }>} */
+    /** @type {Map<string, { planId: string, workerName: string, controller: AbortController, promise: Promise<any> | null, startedAt: number }>} */
     this.activeRuns = new Map();
+    /** @type {Set<string>} */
+    this.launchingWorkers = new Set();
   }
 
   runKey(planId, workerName) {
@@ -595,6 +874,7 @@ export class CodexSwarmRunner {
    */
   startPlan(planId) {
     const plan = this.store.assertPlanApproved(planId);
+    const wasAlreadyLaunched = plan.status === 'launched';
     let planModified = false;
 
     for (const w of plan.workers || []) {
@@ -608,60 +888,120 @@ export class CodexSwarmRunner {
       this.store.savePlan(plan);
     }
 
-    const launchedPlan = this.store.markPlanLaunched(plan.id);
+    const launchedPlan =
+      wasAlreadyLaunched && plan.launchedAt
+        ? plan
+        : this.store.markPlanLaunched(plan.id);
     const workerSummaries = [];
 
     for (const w of launchedPlan.workers || []) {
       const key = this.runKey(launchedPlan.id, w.name);
-      if (this.activeRuns.has(key)) {
-        workerSummaries.push(
-          formatWorkerSummary(this.store.getWorkerState(launchedPlan.id, w.name)),
+      const existingState = this.store.getWorkerState(launchedPlan.id, w.name);
+      const alreadyStarted =
+        this.activeRuns.has(key) ||
+        this.launchingWorkers.has(key) ||
+        (wasAlreadyLaunched && Boolean(existingState)) ||
+        Boolean(
+          existingState &&
+            ((Array.isArray(existingState.turns) && existingState.turns.length > 0) ||
+              existingState.threadId ||
+              ['running', 'stopping', 'completed', 'failed', 'cancelled', 'interrupted'].includes(
+                existingState.status,
+              )),
         );
+      if (alreadyStarted) {
+        if (existingState) {
+          workerSummaries.push(formatWorkerSummary(existingState));
+        }
         continue;
       }
 
-      const workspaceInfo = prepareWorkerWorkspace({
-        plan: launchedPlan,
-        worker: w,
-        worktreesDir: this.store.worktreesDir,
-      });
+      this.launchingWorkers.add(key);
+      try {
+        let workspaceInfo;
+        try {
+          workspaceInfo = prepareWorkerWorkspace({
+            plan: launchedPlan,
+            worker: w,
+            worktreesDir: this.store.worktreesDir,
+          });
+        } catch (err) {
+          const failNow = new Date().toISOString();
+          const errMsg = err?.message || String(err);
+          this.store.upsertWorkerState(launchedPlan.id, w.name, {
+            status: 'failed',
+            model: w.model,
+            modelDisplayName: w.modelDisplayName || w.model,
+            reasoningEffort: w.reasoningEffort,
+            serviceTier: w.serviceTier || 'default',
+            sandbox: w.sandbox || 'workspace-write',
+            workspace: w.workspace || 'share',
+            workingDirectory: '',
+            worktreePath: null,
+            branch: null,
+            repoRoot: null,
+            ownerInstanceId: null,
+            ownerPid: null,
+            heartbeatAt: null,
+            currentActivity: `Failed: ${compactText(errMsg, 90)}`,
+            finishedAt: failNow,
+            error: errMsg,
+            recentEvents: [
+              {
+                ts: failNow,
+                type: 'error',
+                text: errMsg,
+              },
+            ],
+          });
+          throw err;
+        }
 
-      const prompt = buildInitialWorkerPrompt(launchedPlan, w, workspaceInfo);
-      const initialEvents = [
-        {
-          ts: new Date().toISOString(),
-          type: 'workspace',
-          text: workspaceInfo.note,
-        },
-      ];
+        const prompt = buildInitialWorkerPrompt(launchedPlan, w, workspaceInfo);
+        const nowIso = new Date().toISOString();
+        const initialEvents = [
+          {
+            ts: nowIso,
+            type: 'workspace',
+            text: workspaceInfo.note,
+          },
+        ];
 
-      const initialState = this.store.upsertWorkerState(launchedPlan.id, w.name, {
-        status: 'running',
-        model: w.model,
-        modelDisplayName: w.modelDisplayName || w.model,
-        reasoningEffort: w.reasoningEffort,
-        serviceTier: w.serviceTier || 'default',
-        sandbox: w.sandbox || 'workspace-write',
-        workspace: w.workspace || 'share',
-        workingDirectory: workspaceInfo.workingDirectory,
-        worktreePath: workspaceInfo.worktreePath,
-        branch: workspaceInfo.branch,
-        repoRoot: workspaceInfo.repoRoot,
-        currentActivity: 'Starting Codex thread...',
-        finishedAt: null,
-        error: null,
-        recentEvents: initialEvents,
-      });
+        const initialState = this.store.upsertWorkerState(launchedPlan.id, w.name, {
+          status: 'running',
+          model: w.model,
+          modelDisplayName: w.modelDisplayName || w.model,
+          reasoningEffort: w.reasoningEffort,
+          serviceTier: w.serviceTier || 'default',
+          sandbox: w.sandbox || 'workspace-write',
+          workspace: w.workspace || 'share',
+          workingDirectory: workspaceInfo.workingDirectory,
+          worktreePath: workspaceInfo.worktreePath,
+          branch: workspaceInfo.branch,
+          repoRoot: workspaceInfo.repoRoot,
+          ownerInstanceId: this.ownerInstanceId,
+          ownerPid: process.pid,
+          heartbeatAt: nowIso,
+          currentActivity: 'Starting Codex thread...',
+          finishedAt: null,
+          error: null,
+          recentEvents: initialEvents,
+        });
 
-      this.#launchTurn({
-        plan: launchedPlan,
-        worker: w,
-        prompt,
-        resumeThreadId: null,
-        workingDirectory: workspaceInfo.workingDirectory,
-      });
+        this.#launchTurn({
+          plan: launchedPlan,
+          worker: w,
+          prompt,
+          resumeThreadId: null,
+          workingDirectory: workspaceInfo.workingDirectory,
+        });
 
-      workerSummaries.push(formatWorkerSummary(initialState));
+        const currentState =
+          this.store.getWorkerState(launchedPlan.id, w.name) || initialState;
+        workerSummaries.push(formatWorkerSummary(currentState));
+      } finally {
+        this.launchingWorkers.delete(key);
+      }
     }
 
     return {
@@ -702,7 +1042,11 @@ export class CodexSwarmRunner {
       err.code = 'SESSION_RECLAIMED';
       throw err;
     }
-    if (this.isWorkerActive(planId, workerName)) {
+    const key = this.runKey(planId, workerName);
+    const remoteActive =
+      (existing.status === 'running' || existing.status === 'stopping') &&
+      isWorkerLeaseAlive(existing, { leaseMs: this.leaseMs });
+    if (this.isWorkerActive(planId, workerName) || this.launchingWorkers.has(key) || remoteActive) {
       const err = new Error(
         `Worker "${workerName}" is currently running. Wait via codex_swarm_wait or stop it first.`,
       );
@@ -710,29 +1054,56 @@ export class CodexSwarmRunner {
       throw err;
     }
 
-    const workingDirectory =
-      existing.workingDirectory && fs.existsSync(existing.workingDirectory)
-        ? existing.workingDirectory
-        : plan.cwd && fs.existsSync(plan.cwd)
-          ? path.resolve(plan.cwd)
-          : process.cwd();
+    const effectiveWorkspace = existing.workspace || worker.workspace || 'share';
+    const requiresIsolatedWorktree = Boolean(
+      existing.worktreePath ||
+        existing.worktreeReclaimedAt ||
+        effectiveWorkspace === 'share' ||
+        effectiveWorkspace === 'branch',
+    );
+    let workingDirectory;
+    if (requiresIsolatedWorktree) {
+      const wtExists = Boolean(existing.worktreePath && fs.existsSync(existing.worktreePath));
+      const cwdExists = Boolean(
+        existing.workingDirectory && fs.existsSync(existing.workingDirectory),
+      );
+      if (existing.worktreeReclaimedAt || !wtExists || !cwdExists) {
+        const err = new Error(
+          `WORKTREE_MISSING: Isolated worktree for worker "${workerName}" no longer exists (${existing.worktreePath || existing.workingDirectory || 'reclaimed'}). Refusing to fall back to main repository.`,
+        );
+        err.code = 'WORKTREE_MISSING';
+        throw err;
+      }
+      workingDirectory = existing.workingDirectory;
+    } else {
+      workingDirectory =
+        existing.workingDirectory && fs.existsSync(existing.workingDirectory)
+          ? existing.workingDirectory
+          : plan.cwd && fs.existsSync(plan.cwd)
+            ? path.resolve(plan.cwd)
+            : process.cwd();
+    }
 
     const concreteEffort = this.ensureConcreteEffort({
       ...worker,
       reasoningEffort: existing.reasoningEffort || worker.reasoningEffort,
     });
 
+    const nowIso = new Date().toISOString();
     const recentEvents = Array.isArray(existing.recentEvents)
       ? existing.recentEvents.slice(-(MAX_RECENT_EVENTS - 1))
       : [];
     recentEvents.push({
-      ts: new Date().toISOString(),
+      ts: nowIso,
       type: 'followup',
       text: `Follow-up sent: ${compactText(message, 100)}`,
     });
 
     const updatedState = this.store.upsertWorkerState(planId, workerName, {
       status: 'running',
+      ownerInstanceId: this.ownerInstanceId,
+      ownerPid: process.pid,
+      heartbeatAt: nowIso,
       currentActivity: 'Resuming thread...',
       finishedAt: null,
       error: null,
@@ -747,7 +1118,9 @@ export class CodexSwarmRunner {
       workingDirectory,
     });
 
-    return formatWorkerSummary(updatedState);
+    return formatWorkerSummary(
+      this.store.getWorkerState(planId, workerName) || updatedState,
+    );
   }
 
   #launchTurn({ plan, worker, prompt, resumeThreadId, workingDirectory }) {
@@ -755,207 +1128,255 @@ export class CodexSwarmRunner {
     const controller = new AbortController();
     const startedAt = Date.now();
 
+    // Register runEntry BEFORE starting the async IIFE so even synchronous throws
+    // inside buildCodexClient()/startThread() cleanly delete from activeRuns in finally.
+    const runEntry = {
+      planId: plan.id,
+      workerName: worker.name,
+      controller,
+      promise: null,
+      startedAt,
+    };
+    this.activeRuns.set(key, runEntry);
+
     const promise = (async () => {
-      const existing = this.store.getWorkerState(plan.id, worker.name) || {};
-      let threadId = resumeThreadId || existing.threadId || null;
-      let lastMessage = existing.lastMessage || '';
-      let turnUsage = null;
-      let totalUsage = existing.totalUsage || emptyUsage();
-      let turnError = null;
-      let currentActivity = resumeThreadId ? 'Resuming thread...' : 'Starting Codex thread...';
-      const changedFilesSet = new Set(
-        Array.isArray(existing.changedFiles) ? existing.changedFiles : [],
-      );
-      const recentEvents = Array.isArray(existing.recentEvents)
-        ? [...existing.recentEvents]
-        : [];
-      let lastFlushAt = 0;
-
-      const pushEvent = (type, text) => {
-        if (!text) return;
-        recentEvents.push({ ts: new Date().toISOString(), type, text });
-        if (recentEvents.length > MAX_RECENT_EVENTS) {
-          recentEvents.splice(0, recentEvents.length - MAX_RECENT_EVENTS);
+      let heartbeatTimer = null;
+      try {
+        heartbeatTimer = setInterval(() => {
+          if (this.activeRuns.get(key) !== runEntry) return;
+          try {
+            this.store.upsertWorkerState(plan.id, worker.name, {
+              ownerInstanceId: this.ownerInstanceId,
+              ownerPid: process.pid,
+              heartbeatAt: new Date().toISOString(),
+            });
+          } catch {
+            // ignore transient heartbeat flush error
+          }
+        }, this.heartbeatIntervalMs);
+        if (typeof heartbeatTimer.unref === 'function') {
+          heartbeatTimer.unref();
         }
-      };
 
-      const flushProgress = (force = false) => {
-        const now = Date.now();
-        if (!force && now - lastFlushAt < DISK_FLUSH_THROTTLE_MS) return;
-        lastFlushAt = now;
-        this.store.upsertWorkerState(plan.id, worker.name, {
-          status: 'running',
+        const existing = this.store.getWorkerState(plan.id, worker.name) || {};
+        let threadId = resumeThreadId || existing.threadId || null;
+        let lastMessage = existing.lastMessage || '';
+        let turnUsage = null;
+        let totalUsage = existing.totalUsage || emptyUsage();
+        let turnError = null;
+        let currentActivity = resumeThreadId ? 'Resuming thread...' : 'Starting Codex thread...';
+        const changedFilesSet = new Set(
+          Array.isArray(existing.changedFiles) ? existing.changedFiles : [],
+        );
+        const recentEvents = Array.isArray(existing.recentEvents)
+          ? [...existing.recentEvents]
+          : [];
+        let lastFlushAt = 0;
+
+        const pushEvent = (type, text) => {
+          if (!text) return;
+          recentEvents.push({ ts: new Date().toISOString(), type, text });
+          if (recentEvents.length > MAX_RECENT_EVENTS) {
+            recentEvents.splice(0, recentEvents.length - MAX_RECENT_EVENTS);
+          }
+        };
+
+        const flushProgress = (force = false) => {
+          if (controller.signal.aborted) return;
+          const now = Date.now();
+          if (!force && now - lastFlushAt < DISK_FLUSH_THROTTLE_MS) return;
+          lastFlushAt = now;
+          this.store.upsertWorkerState(plan.id, worker.name, {
+            status: 'running',
+            ownerInstanceId: this.ownerInstanceId,
+            ownerPid: process.pid,
+            heartbeatAt: new Date(now).toISOString(),
+            threadId,
+            currentActivity,
+            lastMessage,
+            changedFiles: [...changedFilesSet],
+            usage: turnUsage,
+            totalUsage,
+            recentEvents,
+          });
+        };
+
+        try {
+          const codex = this.buildCodexClient(worker.serviceTier || 'default');
+          const threadOptions = {
+            model: worker.model,
+            modelReasoningEffort: worker.reasoningEffort,
+            sandboxMode:
+              worker.sandbox === 'read-only' ? 'read-only' : 'workspace-write',
+            workingDirectory,
+            skipGitRepoCheck: true,
+            approvalPolicy: 'never',
+          };
+
+          const thread = resumeThreadId
+            ? codex.resumeThread(resumeThreadId, threadOptions)
+            : codex.startThread(threadOptions);
+
+          const streamed = await thread.runStreamed(prompt, {
+            signal: controller.signal,
+          });
+
+          // Race iterator.next() with abort signal so stop returns promptly and triggers SDK cleanup
+          const iterator = streamed.events[Symbol.asyncIterator]();
+          const abortPromise = new Promise((_, reject) => {
+            if (controller.signal.aborted) {
+              reject(controller.signal.reason || new Error('Aborted'));
+              return;
+            }
+            controller.signal.addEventListener(
+              'abort',
+              () => reject(controller.signal.reason || new Error('Aborted')),
+              { once: true },
+            );
+          });
+          abortPromise.catch(() => {});
+
+          try {
+            while (true) {
+              const nextPromise = iterator.next();
+              nextPromise.catch(() => {});
+              const step = await Promise.race([nextPromise, abortPromise]);
+              if (step.done) break;
+              const ev = step.value;
+              const summary = summarizeSdkEvent(ev);
+              if (!summary) continue;
+
+              if (summary.threadId) threadId = summary.threadId;
+              if (summary.activity) currentActivity = summary.activity;
+              if (summary.agentMessage !== undefined && summary.agentMessage) {
+                lastMessage = summary.agentMessage;
+              }
+              if (Array.isArray(summary.files)) {
+                for (const f of summary.files) changedFilesSet.add(f);
+              }
+              if (summary.usage) {
+                turnUsage = summary.usage;
+                totalUsage = addUsage(totalUsage, summary.usage);
+              }
+              if (summary.error) {
+                turnError = summary.error;
+              }
+              if (summary.text) {
+                pushEvent(summary.type, summary.text);
+              }
+              flushProgress(Boolean(summary.milestone));
+            }
+          } catch (iterErr) {
+            if (controller.signal.aborted) {
+              try {
+                await iterator.return?.();
+              } catch {
+                // ignore cleanup error
+              }
+            }
+            throw iterErr;
+          }
+
+          // Capture threadId from thread instance if available
+          if (!threadId && thread.id) {
+            threadId = thread.id;
+          }
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            const errMsg = err?.message || String(err);
+            const isGenericCliExit = /^Codex Exec exited with code \d+/i.test(errMsg);
+            if (!turnError) {
+              turnError = errMsg;
+              pushEvent('error', `Execution error: ${errMsg}`);
+            } else if (!isGenericCliExit && !turnError.includes(errMsg.trim())) {
+              turnError = `${turnError} (${errMsg.trim()})`;
+              pushEvent('error', `Execution error: ${errMsg}`);
+            }
+          }
+        }
+
+        const durationMs = Date.now() - startedAt;
+        if (worker.sandbox !== 'read-only') {
+          for (const f of detectGitChangedFiles(workingDirectory)) {
+            changedFilesSet.add(f);
+          }
+        }
+
+        const aborted = controller.signal.aborted;
+        const finalStatus = aborted
+          ? 'cancelled'
+          : turnError
+            ? 'failed'
+            : 'completed';
+        const finalActivity = aborted
+          ? 'Stopped by user'
+          : turnError
+            ? `Failed: ${compactText(turnError, 90)}`
+            : 'Completed';
+
+        if (aborted) {
+          pushEvent('cancelled', 'Worker stopped by user');
+        }
+
+        const completedAt = new Date().toISOString();
+        const latest = this.store.getWorkerState(plan.id, worker.name) || {};
+        const turns = Array.isArray(latest.turns) ? [...latest.turns] : [];
+        turns.push({
+          turnIndex: turns.length + 1,
+          ts: new Date(startedAt).toISOString(),
+          resumed: Boolean(resumeThreadId),
+          prompt: truncateTurnText(prompt, MAX_TURN_TEXT_CHARS),
+          response: truncateTurnText(lastMessage, MAX_TURN_TEXT_CHARS),
+          promptPreview: compactText(prompt, 120),
+          durationMs,
+          ok: finalStatus === 'completed',
+          status: finalStatus,
+          usage: turnUsage,
+          lastMessagePreview: compactText(lastMessage, 200),
+          error: aborted ? null : turnError,
+          completedAt,
+        });
+
+        const finalState = this.store.upsertWorkerState(plan.id, worker.name, {
+          status: finalStatus,
+          ownerInstanceId: null,
+          ownerPid: null,
+          heartbeatAt: null,
           threadId,
-          currentActivity,
+          currentActivity: finalActivity,
           lastMessage,
           changedFiles: [...changedFilesSet],
           usage: turnUsage,
           totalUsage,
+          turns,
+          lastDurationMs: durationMs,
+          finishedAt: completedAt,
           recentEvents,
-        });
-      };
-
-      try {
-        const codex = this.buildCodexClient(worker.serviceTier || 'default');
-        const threadOptions = {
-          model: worker.model,
-          modelReasoningEffort: worker.reasoningEffort,
-          sandboxMode:
-            worker.sandbox === 'read-only' ? 'read-only' : 'workspace-write',
-          workingDirectory,
-          skipGitRepoCheck: true,
-          approvalPolicy: 'never',
-        };
-
-        const thread = resumeThreadId
-          ? codex.resumeThread(resumeThreadId, threadOptions)
-          : codex.startThread(threadOptions);
-
-        const streamed = await thread.runStreamed(prompt, {
-          signal: controller.signal,
+          error: aborted ? null : turnError,
         });
 
-        // Race iterator.next() with abort signal so stop returns promptly and triggers SDK cleanup
-        const iterator = streamed.events[Symbol.asyncIterator]();
-        const abortPromise = new Promise((_, reject) => {
-          if (controller.signal.aborted) {
-            reject(controller.signal.reason || new Error('Aborted'));
-            return;
-          }
-          controller.signal.addEventListener(
-            'abort',
-            () => reject(controller.signal.reason || new Error('Aborted')),
-            { once: true },
-          );
+        if (this.activeRuns.get(key) === runEntry) {
+          this.activeRuns.delete(key);
+        }
+        this.events.emit('worker:settled', {
+          planId: plan.id,
+          workerName: worker.name,
+          status: finalStatus,
+          state: finalState,
         });
-        abortPromise.catch(() => {});
-
-        try {
-          while (true) {
-            const nextPromise = iterator.next();
-            nextPromise.catch(() => {});
-            const step = await Promise.race([nextPromise, abortPromise]);
-            if (step.done) break;
-            const ev = step.value;
-            const summary = summarizeSdkEvent(ev);
-            if (!summary) continue;
-
-            if (summary.threadId) threadId = summary.threadId;
-            if (summary.activity) currentActivity = summary.activity;
-            if (summary.agentMessage !== undefined && summary.agentMessage) {
-              lastMessage = summary.agentMessage;
-            }
-            if (Array.isArray(summary.files)) {
-              for (const f of summary.files) changedFilesSet.add(f);
-            }
-            if (summary.usage) {
-              turnUsage = summary.usage;
-              totalUsage = addUsage(totalUsage, summary.usage);
-            }
-            if (summary.error) {
-              turnError = summary.error;
-            }
-            if (summary.text) {
-              pushEvent(summary.type, summary.text);
-            }
-            flushProgress(Boolean(summary.milestone));
-          }
-        } catch (iterErr) {
-          if (controller.signal.aborted) {
-            try {
-              await iterator.return?.();
-            } catch {
-              // ignore cleanup error
-            }
-          }
-          throw iterErr;
+        return finalState;
+      } finally {
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = null;
         }
-
-        // Capture threadId from thread instance if available
-        if (!threadId && thread.id) {
-          threadId = thread.id;
-        }
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          turnError = err?.message || String(err);
-          pushEvent('error', `Execution error: ${turnError}`);
+        if (this.activeRuns.get(key) === runEntry) {
+          this.activeRuns.delete(key);
         }
       }
-
-      const durationMs = Date.now() - startedAt;
-      if (worker.sandbox !== 'read-only') {
-        for (const f of detectGitChangedFiles(workingDirectory)) {
-          changedFilesSet.add(f);
-        }
-      }
-
-      const aborted = controller.signal.aborted;
-      const finalStatus = aborted
-        ? 'cancelled'
-        : turnError
-          ? 'failed'
-          : 'completed';
-      const finalActivity = aborted
-        ? 'Stopped by user'
-        : turnError
-          ? `Failed: ${compactText(turnError, 90)}`
-          : 'Completed';
-
-      if (aborted) {
-        pushEvent('cancelled', 'Worker stopped by user');
-      }
-
-      const completedAt = new Date().toISOString();
-      const latest = this.store.getWorkerState(plan.id, worker.name) || {};
-      const turns = Array.isArray(latest.turns) ? [...latest.turns] : [];
-      turns.push({
-        turnIndex: turns.length + 1,
-        ts: new Date(startedAt).toISOString(),
-        resumed: Boolean(resumeThreadId),
-        prompt: truncateTurnText(prompt, MAX_TURN_TEXT_CHARS),
-        response: truncateTurnText(lastMessage, MAX_TURN_TEXT_CHARS),
-        promptPreview: compactText(prompt, 120),
-        durationMs,
-        ok: finalStatus === 'completed',
-        status: finalStatus,
-        usage: turnUsage,
-        lastMessagePreview: compactText(lastMessage, 200),
-        error: aborted ? null : turnError,
-        completedAt,
-      });
-
-      const finalState = this.store.upsertWorkerState(plan.id, worker.name, {
-        status: finalStatus,
-        threadId,
-        currentActivity: finalActivity,
-        lastMessage,
-        changedFiles: [...changedFilesSet],
-        usage: turnUsage,
-        totalUsage,
-        turns,
-        lastDurationMs: durationMs,
-        finishedAt: completedAt,
-        recentEvents,
-        error: aborted ? null : turnError,
-      });
-
-      this.activeRuns.delete(key);
-      this.events.emit('worker:settled', {
-        planId: plan.id,
-        workerName: worker.name,
-        status: finalStatus,
-        state: finalState,
-      });
-      return finalState;
     })();
 
-    this.activeRuns.set(key, {
-      planId: plan.id,
-      workerName: worker.name,
-      controller,
-      promise,
-      startedAt,
-    });
+    runEntry.promise = promise;
   }
 
   /**
@@ -976,9 +1397,10 @@ export class CodexSwarmRunner {
     );
 
     const buildSnapshot = ({ timedOut, triggeredBy, triggeredStatus }) => {
+      const currentPlan = this.store.getPlan(planId) || plan;
       const activeWorkers = this.getActiveWorkerNames(planId);
       const states = this.store.listWorkerStates(planId);
-      const ordered = (plan.workers || []).map((w) => {
+      const ordered = (currentPlan.workers || []).map((w) => {
         const st = states.find((x) => x.workerName === w.name);
         return st
           ? formatWorkerSummary(st)
@@ -997,10 +1419,23 @@ export class CodexSwarmRunner {
               error: null,
             };
       });
+      const planClosed =
+        currentPlan.status === 'cancelled' ||
+        currentPlan.status === 'revision_requested';
+      const planUnlaunched =
+        currentPlan.status === 'awaiting_approval' ||
+        currentPlan.status === 'approved';
+      const hasUnfinishedWorker = ordered.some(
+        (w) =>
+          w.status === 'running' ||
+          w.status === 'stopping' ||
+          (!planClosed && w.status === 'pending'),
+      );
       return {
-        planId: plan.id,
-        swarmTitle: plan.swarmTitle,
-        settled: activeWorkers.length === 0,
+        planId: currentPlan.id,
+        planStatus: currentPlan.status,
+        swarmTitle: currentPlan.swarmTitle,
+        settled: activeWorkers.length === 0 && !planUnlaunched && !hasUnfinishedWorker,
         timedOut,
         triggeredBy,
         triggeredStatus,
@@ -1048,17 +1483,24 @@ export class CodexSwarmRunner {
           }),
         );
       }, clampedSec * 1000);
-      if (typeof timer.unref === 'function') {
-        timer.unref();
-      }
     });
   }
 
   /**
    * Immediately abort a single worker (or all workers in planId if workerName is omitted).
-   * Optionally cleans up git worktree(s) once process termination completes.
+   * - If abort wait times out (4s), marks worker as 'stopping' (NOT 'cancelled') and keeps worktree intact.
+   * - When cleanupWorktree is true, removes worktree only after confirmed exit and clean check
+   *   (unless forceDirtyWorktrees: true is explicitly passed).
    */
-  async stopWorkers(planId, { workerName = null, cleanupWorktree = false } = {}) {
+  async stopWorkers(
+    planId,
+    {
+      workerName = null,
+      cleanupWorktree = false,
+      forceDirtyWorktrees = false,
+      stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS,
+    } = {},
+  ) {
     const plan = this.store.getPlan(planId);
     if (!plan) {
       const err = new Error(`Plan "${planId}" not found.`);
@@ -1076,26 +1518,69 @@ export class CodexSwarmRunner {
       throw err;
     }
 
+    const waitMs =
+      Number.isFinite(Number(stopTimeoutMs)) && Number(stopTimeoutMs) > 0
+        ? Number(stopTimeoutMs)
+        : DEFAULT_STOP_TIMEOUT_MS;
     const results = [];
+    let skippedDirtyWorktrees = 0;
+
     await Promise.all(
       targets.map(async (w) => {
         const key = this.runKey(plan.id, w.name);
         const active = this.activeRuns.get(key);
         let wasRunning = false;
+        let timedOut = false;
 
         if (active) {
           wasRunning = true;
           active.controller.abort(new Error('Stopped by user'));
-          await Promise.race([
-            active.promise.catch(() => {}),
-            new Promise((r) => setTimeout(r, 4000)),
+          const TIMEOUT_SENTINEL = Symbol('stop_timeout');
+          let timer = null;
+          const outcome = await Promise.race([
+            (active.promise || Promise.resolve()).then(
+              () => 'exited',
+              () => 'exited',
+            ),
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve(TIMEOUT_SENTINEL), waitMs);
+            }),
           ]);
+          if (timer) clearTimeout(timer);
+          if (outcome === TIMEOUT_SENTINEL) {
+            timedOut = true;
+          }
         }
 
         let st = this.store.getWorkerState(plan.id, w.name);
-        if (st && (st.status === 'running' || st.status === 'pending')) {
+        const ownedRemotely = Boolean(
+          !active &&
+            st &&
+            (st.status === 'running' || st.status === 'stopping') &&
+            st.ownerInstanceId &&
+            st.ownerInstanceId !== this.ownerInstanceId &&
+            isWorkerLeaseAlive(st, { leaseMs: this.leaseMs }),
+        );
+
+        if (timedOut || ownedRemotely) {
+          timedOut = true;
+          if (st && st.status !== 'stopping') {
+            st = this.store.upsertWorkerState(plan.id, w.name, {
+              status: 'stopping',
+              currentActivity: ownedRemotely
+                ? 'Running in another MCP instance (cannot abort locally)'
+                : 'Stopping (waiting for process exit)...',
+            });
+          }
+        } else if (
+          st &&
+          (st.status === 'running' || st.status === 'pending' || st.status === 'stopping')
+        ) {
           st = this.store.upsertWorkerState(plan.id, w.name, {
             status: 'cancelled',
+            ownerInstanceId: null,
+            ownerPid: null,
+            heartbeatAt: null,
             currentActivity: 'Stopped by user',
             finishedAt: st.finishedAt || new Date().toISOString(),
             error: null,
@@ -1103,26 +1588,70 @@ export class CodexSwarmRunner {
         }
 
         let cleanupResult = null;
-        if (cleanupWorktree && st?.worktreePath) {
-          cleanupResult = cleanupWorkerWorktree({
+        let skippedDirtyWorktree = false;
+        const confirmedExited =
+          !timedOut &&
+          !this.activeRuns.has(key) &&
+          st?.status !== 'running' &&
+          st?.status !== 'stopping';
+
+        if (cleanupWorktree && confirmedExited && st?.worktreePath) {
+          const wt = inspectWorktreeState(st.worktreePath, {
             repoRoot: st.repoRoot,
-            worktreePath: st.worktreePath,
             branch: st.branch,
+            worktreesRoot: this.store.worktreesDir,
           });
-          if (cleanupResult.worktreeRemoved) {
-            st = this.store.upsertWorkerState(plan.id, w.name, {
-              worktreePath: null,
-              worktreeCleaned: true,
-              worktreeReclaimedAt: new Date().toISOString(),
+          if (!wt.exists) {
+            cleanupResult = cleanupWorkerWorktree({
+              repoRoot: st.repoRoot,
+              worktreePath: st.worktreePath,
+              branch: st.branch,
+              worktreesRoot: this.store.worktreesDir,
+              force: Boolean(forceDirtyWorktrees),
             });
+            if (cleanupResult.worktreeRemoved) {
+              st = this.store.upsertWorkerState(plan.id, w.name, {
+                worktreePath: null,
+                worktreeCleaned: true,
+                worktreeReclaimedAt: new Date().toISOString(),
+              });
+            }
+          } else if (wt.dirty && !forceDirtyWorktrees) {
+            skippedDirtyWorktree = true;
+            skippedDirtyWorktrees++;
+            cleanupResult = {
+              worktreeRemoved: false,
+              branchDeleted: false,
+              skippedDirty: true,
+              dirtyReason: wt.reason || 'dirty',
+              state: wt.state || 'dirty',
+              errors: [],
+            };
+          } else {
+            cleanupResult = cleanupWorkerWorktree({
+              repoRoot: st.repoRoot,
+              worktreePath: st.worktreePath,
+              branch: st.branch,
+              worktreesRoot: this.store.worktreesDir,
+              force: Boolean(forceDirtyWorktrees),
+            });
+            if (cleanupResult.worktreeRemoved) {
+              st = this.store.upsertWorkerState(plan.id, w.name, {
+                worktreePath: null,
+                worktreeCleaned: true,
+                worktreeReclaimedAt: new Date().toISOString(),
+              });
+            }
           }
         }
 
         results.push({
           workerName: w.name,
           wasRunning,
-          status: st?.status || 'cancelled',
+          timedOut,
+          status: st?.status || (timedOut ? 'stopping' : 'cancelled'),
           cleanup: cleanupResult,
+          skippedDirtyWorktree,
         });
       }),
     );
@@ -1131,6 +1660,7 @@ export class CodexSwarmRunner {
       planId: plan.id,
       stopped: results,
       activeWorkers: this.getActiveWorkerNames(plan.id),
+      skippedDirtyWorktrees,
     };
   }
 

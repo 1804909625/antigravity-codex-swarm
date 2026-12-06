@@ -69,9 +69,9 @@ export function renderRosterEditorRows(
 ) {
   const loc = normalizeLocale(locale);
   const avStatus =
-    planStatus === 'cancelled' || planStatus === 'revision_requested'
+    planStatus === 'cancelled' || planStatus === 'revision_requested' || planStatus === 'unavailable'
       ? 'interrupted'
-      : planStatus === 'approved' || planStatus === 'launched'
+      : planStatus === 'approved' || planStatus === 'auto_approved' || planStatus === 'launched'
         ? 'running'
         : 'pending';
 
@@ -134,6 +134,7 @@ export function bindRosterInputs(
     onImmediateSave = () => {},
     onDebouncedSave = () => {},
     onBlurSave = () => {},
+    getLocale = () => dashboard?.settings?.locale,
   } = typeof callbacks === 'function' ? { onRerender: callbacks } : callbacks;
 
   container.querySelectorAll('[data-field]').forEach((el) => {
@@ -178,13 +179,13 @@ export function bindRosterInputs(
         btn.dataset.armed = '1';
         btn.classList.add('is-armed');
         btn.textContent = '?';
-        btn.title = t(dashboard?.settings?.locale, 'removeWorkerConfirmTitle');
+        btn.title = t(getLocale(), 'removeWorkerConfirmTitle');
         setTimeout(() => {
           if (btn.isConnected && btn.dataset.armed === '1') {
             btn.dataset.armed = '0';
             btn.classList.remove('is-armed');
             btn.textContent = '×';
-            btn.title = t(dashboard?.settings?.locale, 'removeWorkerTitle');
+            btn.title = t(getLocale(), 'removeWorkerTitle');
           }
         }, 4000);
         return;

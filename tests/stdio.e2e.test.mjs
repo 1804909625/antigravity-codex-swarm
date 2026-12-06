@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { openApp } from './helpers/browser-host.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(process.env.SWARM_E2E_ROOT || path.join(here, '..'));
+const requireFromPlugin = createRequire(path.join(root, 'package.json'));
+const { Client } = requireFromPlugin('@modelcontextprotocol/sdk/client/index.js');
+const { StdioClientTransport } = requireFromPlugin('@modelcontextprotocol/sdk/client/stdio.js');
+const thread = '00000000-1111-4222-8333-000000000009';
+const worker = { name: 'reviewer', role: 'verifier', sandbox: 'read-only', workspace: 'inherit', task: 'Check the fixture' };
+const model = (slug) => ({
+  slug, default_reasoning_level: 'medium',
+  supported_reasoning_levels: ['low', 'medium', 'high'].map(effort => ({ effort })),
+  service_tiers: [{ id: 'priority' }],
+});
+
+// Only the native Codex program is replaced. The manifest entry point, MCP
+// serialization, worker runner, official Codex SDK and its OS pipes are real.
+// CODEX_PATH_OVERRIDE=node makes "codex exec ..." run this extensionless JS
+// script in the temporary server cwd (portable to Windows without a shell).
+const fakeExec = `
+const fs = require('node:fs');
+const emit = obj => console.log(JSON.stringify(obj));
+const args = process.argv.slice(2);
+const prompt = fs.readFileSync(0, 'utf8');
+fs.appendFileSync('exec.jsonl', JSON.stringify({args, prompt, pid: process.pid}) + '\\n');
+emit({type:'thread.started', thread_id:'${thread}'});
+emit({type:'turn.started'});
+const finish = () => {
+  emit({type:'item.completed', item:{id:'m1',type:'agent_message',text: args.includes('resume') ? 'Follow-up complete' : 'Review complete'}});
+  emit({type:'turn.completed', usage:{input_tokens:7,output_tokens:3,cached_input_tokens:0}});
+};
+if (prompt === 'Hold for stop test') setTimeout(finish, 6000); else finish();
+`;
+
+async function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(here, '.stdio-'));
+  let client, serverPid;
+  t.after(async () => {
+    try {
+      await client?.close();
+      if (serverPid) assert.throws(() => process.kill(serverPid, 0), { code: 'ESRCH' }, 'stdio server did not exit');
+    } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }); }
+  });
+  const home = path.join(dir, 'home');
+  const codex = path.join(home, '.codex');
+  const data = path.join(dir, 'data');
+  fs.mkdirSync(codex, { recursive: true });
+  fs.writeFileSync(path.join(codex, 'models_cache.json'), JSON.stringify({
+    models: [model('fixture-a'), model('fixture-b'), { ...model('fixture-hidden'), visibility: 'hide' }],
+  }));
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"commonjs"}');
+  fs.writeFileSync(path.join(dir, 'exec'), fakeExec);
+  // An offline status probe cannot contact a real account, including after a worker settles.
+  fs.writeFileSync(path.join(dir, 'app-server'), 'process.stdin.resume(); process.exit(0);');
+  // Capture native delete arguments only; this script never touches session files.
+  fs.writeFileSync(path.join(dir, 'delete'), "require('node:fs').appendFileSync('delete.jsonl', JSON.stringify(process.argv.slice(2)) + '\\n');");
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'mcp_config.json'), 'utf8')).mcpServers.codex_swarm;
+  assert.equal(manifest.command, 'node');
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: manifest.args.map(a => a.replaceAll('${PLUGIN_ROOT}', root).replaceAll('${PLUGIN_DATA}', data)),
+    cwd: dir, stderr: 'pipe',
+    env: {
+      CODEX_PATH_OVERRIDE: process.execPath, CODEX_HOME: codex, HOME: home, USERPROFILE: home,
+      GIT_CEILING_DIRECTORIES: path.dirname(dir),
+    },
+  });
+  let stderr = '';
+  transport.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+  client = new Client({ name: 'swarm-test', version: '1' });
+  try { await client.connect(transport, { timeout: 10000 }); }
+  catch (error) { throw new Error('MCP connection failed: ' + stderr, { cause: error }); }
+  serverPid = transport.pid;
+  const raw = (name, args = {}) => client.callTool({ name, arguments: args }, undefined, { timeout: 12000 });
+  const call = async (name, args = {}) => {
+    const result = await raw(name, args);
+    assert.ok(!result.isError, name + ': ' + result.content?.[0]?.text);
+    return result.structuredContent;
+  };
+  await call('codex_set_settings', { autoReclaimEnabled: false, defaultCodexModel: 'fixture-a', defaultCodexEffort: 'high' });
+  const plan = async (args = {}) => (await call('codex_plan_create', {
+    conversationId: 'room-A', swarmTitle: 'Fixture', goal: 'Verify behavior', cwd: dir, workers: [worker], ...args,
+  })).plan;
+  const wait = async id => {
+    const result = await call('codex_swarm_wait', { planId: id, timeoutSec: 8 });
+    assert.equal(result.settled, true, JSON.stringify(result));
+    return result.workers[0];
+  };
+  const calls = () => fs.readFileSync(path.join(dir, 'exec.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  return { client, manifest, call, raw, plan, wait, calls, dir, data };
+}
+
+test('stdio: discovery, inline/panel resources, settings and both routing policies', async t => {
+  const { client, manifest, call, raw, plan } = await fixture(t);
+  assert.equal(client.getServerVersion().name, 'codex-swarm');
+  const { tools } = await client.listTools();
+  for (const name of Object.keys(manifest.tools)) assert.ok(tools.some(tool => tool.name === name), name);
+  const { resources } = await client.listResources();
+  for (const [name, file] of [['codex_plan_create', 'approval-card.html'], ['open_codex_swarm_panel', 'app.html']]) {
+    const uri = 'ui://codex-swarm/' + file;
+    assert.equal(tools.find(tool => tool.name === name)._meta.ui.resourceUri, uri);
+    assert.ok(resources.some(resource => resource.uri === uri));
+    const { contents } = await client.readResource({ uri });
+    assert.equal(contents[0].mimeType, 'text/html;profile=mcp-app');
+    assert.equal(contents[0].text, fs.readFileSync(path.join(root, 'ui', file), 'utf8'));
+  }
+  assert.equal((await call('codex_get_settings')).settings.defaultApprovalMode, 'confirm');
+  const { codexStatus } = await call('app_refresh_codex_status');
+  assert.equal(codexStatus.source, 'local_cache');
+  assert.equal(codexStatus.account.loggedIn, false);
+  const visible = (await call('codex_list_models')).catalog.models;
+  assert.deepEqual(visible.map(m => m.slug), ['fixture-a', 'fixture-b']);
+  const fixed = await plan({ workers: [{ ...worker, model: 'fixture-b', reasoningEffort: 'low' }] });
+  assert.deepEqual([fixed.workers[0].model, fixed.workers[0].reasoningEffort], ['fixture-a', 'high']);
+  await call('codex_set_settings', { defaultCodexEffort: 'auto' });
+  const dynamic = await plan({ workers: [{ ...worker, model: 'fixture-b', reasoningEffort: 'low' }] });
+  assert.deepEqual([dynamic.workers[0].model, dynamic.workers[0].reasoningEffort], ['fixture-a', 'low']);
+  await call('codex_set_settings', {
+    modelSelectionMode: 'agent_auto', agentAllowedModels: ['fixture-b'], agentModelEfforts: { 'fixture-b': 'medium' },
+  });
+  assert.equal((await raw('codex_set_settings', { agentAllowedModels: [] })).isError, true);
+  const snapshot = await call('codex_list_models');
+  assert.deepEqual(snapshot.effectiveAgentAllowedModels, ['fixture-b']);
+  assert.deepEqual(snapshot.effectiveAgentModelEfforts, { 'fixture-b': 'medium' });
+  for (const requested of ['fixture-b', 'fixture-hidden', undefined]) {
+    const p = await plan({ workers: [{ ...worker, model: requested, reasoningEffort: 'high' }] });
+    assert.deepEqual([p.workers[0].model, p.workers[0].reasoningEffort], ['fixture-b', 'medium']);
+  }
+  await call('codex_set_settings', { agentModelEfforts: { 'fixture-b': 'auto' } });
+  const auto = await plan({ approvalMode: 'auto', workers: [{ ...worker, reasoningEffort: 'low' }] });
+  assert.equal(auto.status, 'approved');
+  assert.deepEqual([auto.workers[0].model, auto.workers[0].reasoningEffort], ['fixture-b', 'low']);
+});
+
+test('stdio: confirm, manual override, locked roster, real SDK start/resume/stop, usage & dashboard', async t => {
+  const { call, raw, plan, wait, calls, dir } = await fixture(t);
+  const { id } = await plan();
+  const ref = { planId: id };
+  assert.equal((await raw('codex_swarm_run', ref)).isError, true);
+  const edit = { ...worker, model: 'fixture-b', reasoningEffort: 'low', serviceTier: 'priority' };
+  await call('codex_plan_update', { ...ref, workers: [edit] });
+  const approval = await call('codex_plan_approve', { ...ref, decision: 'approve', actor: 'panel' });
+  assert.equal(approval.plan.workers[0].model, edit.model);
+  assert.equal((await raw('codex_plan_update', { ...ref, workers: [worker] })).isError, true);
+  await call('codex_swarm_run', ref);
+  const initial = await wait(id);
+  assert.equal(initial.status, 'completed', initial.error);
+  assert.equal(initial.threadId, thread);
+  assert.equal(initial.lastMessage, 'Review complete');
+  assert.equal(initial.usage.input_tokens, 7);
+  const [launch] = calls();
+  assert.ok(launch.prompt.includes(worker.task));
+  for (const [flag, value] of [['--model', edit.model], ['--sandbox', 'read-only'], ['--cd', dir]]) {
+    assert.equal(launch.args[launch.args.indexOf(flag) + 1], value);
+  }
+  for (const option of ['model_reasoning_effort="low"', 'service_tier="priority"', 'approval_policy="never"']) {
+    assert.ok(launch.args.includes(option), option);
+  }
+  const target = { ...ref, workerName: worker.name };
+  await call('codex_worker_send', { ...target, message: 'Explain result' });
+  const followUp = await wait(id);
+  assert.equal(followUp.threadId, thread);
+  assert.equal(followUp.lastMessage, 'Follow-up complete');
+  assert.equal(followUp.turnsCount, 2);
+  assert.equal(followUp.totalUsage.output_tokens, 6);
+  const resume = calls()[1];
+  assert.equal(resume.prompt, 'Explain result');
+  assert.equal(resume.args[resume.args.indexOf('resume') + 1], thread);
+  assert.equal((await call('open_codex_swarm_panel', { conversationId: 'room-A', tab: 'swarm' })).planId, id);
+  assert.equal((await call('codex_worker_status', { conversationId: 'room-B' })).plan, null);
+  const state = await call('app_get_dashboard_state', { conversationId: 'room-A' });
+  assert.equal(state.workerStates[0].turns[1].resumed, true);
+  assert.equal(state.workerStates[0].turns[1].response, followUp.lastMessage);
+  await call('codex_worker_send', { ...target, message: 'Hold for stop test' });
+  assert.equal((await raw('codex_worker_send', { ...target, message: 'Duplicate' })).isError, true);
+  // Wait until the spawned process has consumed the follow-up, instead of
+  // testing cancellation only in the short window before the SDK child starts.
+  const waiting = await call('codex_swarm_wait', { ...ref, timeoutSec: 1 });
+  assert.equal(waiting.timedOut, true);
+  const held = calls().find(entry => entry.prompt === 'Hold for stop test');
+  assert.ok(held?.pid, 'native fixture never started the held turn');
+  const stopped = await call('codex_worker_stop', target);
+  assert.equal(stopped.stopped[0].wasRunning, true);
+  assert.equal((await wait(id)).status, 'cancelled');
+  assert.throws(() => process.kill(held.pid, 0), { code: 'ESRCH' }, 'native child is still alive after stop');
+  const reclaimArgs = { ...ref, protectPlanId: id, forceAllFinished: true };
+  assert.equal((await call('codex_reclaim_resources', reclaimArgs)).summary.reclaimedSessions, 1);
+  assert.equal((await call('codex_reclaim_resources', reclaimArgs)).summary.reclaimedSessions, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'delete.jsonl'), 'utf8')), ['--force', thread]);
+  const expired = await raw('codex_worker_send', { ...target, message: 'Cannot resume a reclaimed session' });
+  assert.equal(expired.isError, true);
+  assert.match(expired.content[0].text, /SESSION_RECLAIMED/);
+});
+
+test('stdio: cancel/revise persist decisions, survive polling and prevent launch', async t => {
+  const { call, raw, plan } = await fixture(t);
+  for (const [decision, expected] of [['cancel', 'cancelled'], ['revise', 'revision_requested']]) {
+    const { id: planId } = await plan();
+    const note = 'Only inspect the selected files';
+    const { plan: closed } = await call('codex_plan_approve', { planId, decision, note });
+    assert.equal(closed.status, expected);
+    assert.equal(closed.approvalNote, note);
+    if (decision === 'revise') assert.equal(closed.revisionNote, note);
+    assert.equal((await call('app_get_plan_status', { planId })).status, expected);
+    assert.equal((await raw('codex_swarm_run', { planId })).isError, true);
+  }
+});
+
+test('browser + stdio: card approval starts the real SDK, then panel Ctrl+Enter resumes the same worker', async t => {
+  const { client, raw, call, wait, calls, dir } = await fixture(t);
+  await call('codex_set_settings', { locale: 'en' });
+  const apps = [];
+  try {
+    const mountResult = async (tool, args) => {
+      const descriptor = (await client.listTools()).tools.find(d => d.name === tool);
+      const uri = descriptor._meta.ui.resourceUri;
+      const result = await raw(tool, args);
+      assert.ok(!result.isError, result.content[0]?.text);
+      const resource = (await client.readResource({ uri })).contents[0];
+      assert.equal(resource.mimeType, 'text/html;profile=mcp-app');
+      const htmlPath = path.join(dir, tool + '.html');
+      fs.writeFileSync(htmlPath, resource.text);
+      const app = await openApp({ htmlPath, toolResult: result, onTool: raw });
+      apps.push(app);
+      return { app, result: result.structuredContent };
+    };
+    const cid = 'browser-turn';
+    const { app: card, result: { plan: roster } } = await mountResult('codex_plan_create', {
+      conversationId: cid, swarmTitle: 'Browser mission', goal: 'Validate UI to worker', cwd: dir, workers: [worker],
+    });
+    assert.equal(roster.status, 'awaiting_approval');
+    await card.frame.locator('#btn-approve-launch').click();
+    await card.frame.locator('.inline-dialog.readonly').waitFor();
+    assert.deepEqual(card.calls.filter(c => c.name === 'codex_plan_approve').map(c => c.arguments),
+      [{ planId: roster.id, decision: 'approve', actor: 'user', launch: true }]);
+    assert.equal((await wait(roster.id)).status, 'completed');
+    const { app: panel } = await mountResult('open_codex_swarm_panel', { conversationId: cid, planId: roster.id, tab: 'swarm' });
+    await panel.frame.getByText('Validate UI to worker', { exact: true }).waitFor();
+    await panel.frame.locator('[data-subview="feed"]').click();
+    await panel.frame.locator('[data-bf="reviewer"]').click();
+    await panel.frame.locator('#board-stream .md-body', { hasText: 'Review complete' }).first().waitFor();
+    const message = 'Explain this review from the browser';
+    const input = panel.frame.locator('#native-composer-input');
+    await input.fill(message);
+    await input.press('Control+Enter');
+    await panel.frame.locator('#board-stream .md-body', { hasText: 'Follow-up complete' }).first().waitFor({ timeout: 10000 });
+    assert.equal(await input.inputValue(), '');
+    assert.deepEqual(panel.calls.filter(c => c.name === 'codex_worker_send').map(c => c.arguments),
+      [{ planId: roster.id, workerName: worker.name, message }]);
+    const [initial, followUp] = calls();
+    assert.ok(initial.prompt.includes(worker.task));
+    assert.equal(followUp.prompt, message);
+    assert.equal(followUp.args[followUp.args.indexOf('resume') + 1], thread);
+    assert.equal((await wait(roster.id)).turnsCount, 2);
+    for (const app of apps) assert.deepEqual(app.errors, [], 'unhandled page errors');
+  } finally {
+    await Promise.all(apps.map(app => app.close()));
+  }
+});
+
+test('stdio regression: rejected stale approval does not rewrite a closed roster', async t => {
+  const { call, raw, plan } = await fixture(t);
+  const { id: planId, workers } = await plan();
+  await call('codex_plan_approve', { planId, decision: 'cancel' });
+  assert.equal((await raw('codex_plan_approve', {
+    planId, decision: 'approve', workers: [{ ...worker, task: 'Stale form submission' }],
+  })).isError, true);
+  const { plan: closed } = await call('codex_worker_status', { planId });
+  assert.deepEqual(closed.workers.map(w => w.task), workers.map(w => w.task));
+});
+
+test('stdio regression: replay of one-step approval does not rerun a finished worker', async t => {
+  const { call, plan, wait, calls } = await fixture(t);
+  const { id: planId } = await plan();
+  const click = { planId, decision: 'approve', launch: true };
+  await call('codex_plan_approve', click);
+  assert.equal((await wait(planId)).status, 'completed');
+  await call('codex_plan_approve', click);
+  await wait(planId);
+  assert.equal(calls().length, 1, 'number of native SDK exec invocations for one approval');
+});

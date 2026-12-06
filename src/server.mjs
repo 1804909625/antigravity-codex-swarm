@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { CodexSwarmRunner, formatWorkerSummary } from './codex-runner.mjs';
 import { CodexDeviceStatusService } from './codex-status.mjs';
@@ -50,20 +52,30 @@ function parseCliFlags(argv) {
 }
 
 export function extractConversationId(args, extra) {
-  const meta = extra?._meta || extra?.requestInfo?.headers || {};
-  const candidates = [
-    args?.conversationId,
-    meta?.conversationId,
-    meta?.['com.google.antigravity/conversationId'],
-    meta?.['antigravity/conversationId'],
-    meta?.sessionId,
+  const meta = extra?._meta && typeof extra._meta === 'object' ? extra._meta : {};
+  const headers =
+    extra?.requestInfo?.headers && typeof extra.requestInfo.headers === 'object'
+      ? extra.requestInfo.headers
+      : {};
+  // Trusted host metadata ALWAYS takes precedence over caller-supplied args.conversationId
+  const trustedCandidates = [
+    meta.conversationId,
+    meta['com.google.antigravity/conversationId'],
+    meta['antigravity/conversationId'],
+    meta.sessionId,
+    headers.conversationId,
+    headers['com.google.antigravity/conversationId'],
+    headers['antigravity/conversationId'],
+    headers['x-conversation-id'],
+    headers['X-Conversation-Id'],
+    headers.sessionId,
     extra?.sessionId,
   ];
-  for (const c of candidates) {
+  for (const c of trustedCandidates) {
     const clean = normalizeConversationId(c);
     if (clean) return clean;
   }
-  return '';
+  return normalizeConversationId(args?.conversationId);
 }
 
 export function formatPlanMarkdownTable(plan) {
@@ -123,10 +135,26 @@ function formatWorkersSummaryText(header, workers) {
   return lines.join('\n');
 }
 
+function makeDedupedWorkerName(baseName, seen) {
+  if (!seen.has(baseName)) return baseName;
+  let suffix = 2;
+  while (true) {
+    const suffixStr = `-${suffix}`;
+    const maxPrefixLen = Math.max(1, 24 - suffixStr.length);
+    const prefix = baseName.slice(0, maxPrefixLen).replace(/[-_]+$/, '') || 'w';
+    const candidate = `${prefix}${suffixStr}`;
+    if (!seen.has(candidate)) return candidate;
+    suffix++;
+  }
+}
+
 function uniqueWorkers(workers, catalog, settings, options = {}) {
   const seen = new Set();
   const resolved = [];
   const errors = [];
+  const warnings = [];
+  const seenWarnings = new Set();
+  let fallbackNotice = null;
 
   for (let i = 0; i < workers.length; i++) {
     const res = resolveWorkerDraft(catalog, workers[i], i, settings, options);
@@ -134,13 +162,19 @@ function uniqueWorkers(workers, catalog, settings, options = {}) {
       errors.push(...res.errors.map((e) => `Worker #${i + 1}: ${e}`));
       continue;
     }
-    let name = res.worker.name;
-    if (seen.has(name)) {
-      let suffix = 2;
-      while (seen.has(`${name.slice(0, 21)}-${suffix}`)) suffix++;
-      name = `${name.slice(0, 21)}-${suffix}`;
-      res.worker.name = name;
+    if (Array.isArray(res.warnings)) {
+      for (const w of res.warnings) {
+        if (w && !seenWarnings.has(w)) {
+          seenWarnings.add(w);
+          warnings.push(w);
+        }
+      }
     }
+    if (!fallbackNotice && res.fallbackNotice) {
+      fallbackNotice = res.fallbackNotice;
+    }
+    const name = makeDedupedWorkerName(res.worker.name, seen);
+    res.worker.name = name;
     const nameCheck = validateWorkerName(name);
     if (!nameCheck.ok) {
       errors.push(nameCheck.error);
@@ -150,7 +184,13 @@ function uniqueWorkers(workers, catalog, settings, options = {}) {
     resolved.push(res.worker);
   }
 
-  return { ok: errors.length === 0, workers: resolved, errors };
+  return {
+    ok: errors.length === 0,
+    workers: resolved,
+    errors,
+    warnings,
+    fallbackNotice,
+  };
 }
 
 export function createCodexSwarmServer({
@@ -161,10 +201,19 @@ export function createCodexSwarmServer({
   deleteSessionFn,
   disableScheduler = false,
   nowFn,
+  ownerInstanceId,
+  leaseMs,
 } = {}) {
+  const instanceId =
+    String(ownerInstanceId || '').trim() ||
+    `mcp_${process.pid}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const store = new CodexSwarmStore(dataDir);
-  // Recover any stale "running" worker state left on disk from an earlier server restart
-  store.recoverInterruptedWorkers();
+  // Recover stale "running" worker state left from dead/crashed processes while respecting active leases
+  store.recoverInterruptedWorkers(
+    leaseMs !== undefined
+      ? { ownerInstanceId: instanceId, leaseMs }
+      : { ownerInstanceId: instanceId },
+  );
 
   const uiHtmlPath =
     process.env.CODEX_SWARM_APP_HTML || path.join(pluginRoot, 'ui', 'app.html');
@@ -174,7 +223,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '2.5.0',
+    version: '2.5.1',
   });
 
   function getCatalog(includeHidden) {
@@ -191,6 +240,8 @@ export function createCodexSwarmServer({
     store,
     getCatalog: () => loadCodexCatalog({ cachePath: modelsCachePath, includeHidden: true }),
     createCodexClient,
+    ownerInstanceId: instanceId,
+    ...(leaseMs !== undefined ? { leaseMs } : {}),
   });
 
   const reclaimer = new CodexResourceReclaimer({
@@ -198,6 +249,8 @@ export function createCodexSwarmServer({
     runner,
     deleteSessionFn,
     nowFn,
+    ownerInstanceId: instanceId,
+    ...(leaseMs !== undefined ? { leaseMs } : {}),
   });
   if (!disableScheduler) {
     reclaimer.startScheduler();
@@ -213,33 +266,76 @@ export function createCodexSwarmServer({
   }
 
   /**
-   * STRICT conversation isolation:
-   * - If planId is provided -> load that specific plan
+   * STRICT conversation isolation & pinned planId resolution:
+   * - If an explicit planId is provided -> load ONLY that plan, verify conversation ownership if cid is bound,
+   *   and NEVER fall back to a different plan when missing/reclaimed or owned by another conversation!
    * - Else if conversationId is provided -> load ONLY that conversation's latest plan
    * - Else -> return activePlan: null (NEVER fall back to another conversation's plan!)
    */
   function resolveScopedPlan({ planId, conversationId } = {}) {
     const cid = normalizeConversationId(conversationId);
-    if (planId) {
-      const p = store.getPlan(planId);
-      if (p) {
+    const cleanPlanId = String(planId || '').trim();
+    if (cleanPlanId) {
+      const p = store.getPlan(cleanPlanId);
+      if (!p) {
         return {
-          activePlan: p,
-          boundConversationId: normalizeConversationId(p.conversationId) || cid || null,
+          activePlan: null,
+          boundConversationId: cid || null,
+          requestedPlanMissing: true,
         };
       }
+      const pCid = normalizeConversationId(p.conversationId);
+      if (cid && pCid && pCid !== cid) {
+        return {
+          activePlan: null,
+          boundConversationId: cid,
+          requestedPlanMissing: true,
+        };
+      }
+      return {
+        activePlan: p,
+        boundConversationId: pCid || cid || null,
+        requestedPlanMissing: false,
+      };
     }
     if (cid) {
       const p = store.getLatestPlanForConversation(cid);
       return {
         activePlan: p,
         boundConversationId: cid,
+        requestedPlanMissing: false,
       };
     }
     return {
       activePlan: null,
       boundConversationId: null,
+      requestedPlanMissing: false,
     };
+  }
+
+  function readUiBundleOrThrow(filePath, label) {
+    if (!filePath || !fs.existsSync(filePath)) {
+      throw new McpError(
+        ErrorCode.InternalError,
+        `${label} HTML bundle is missing at "${filePath}". Run "npm run build:ui" to build the UI bundles.`,
+      );
+    }
+    try {
+      const html = fs.readFileSync(filePath, 'utf8');
+      if (!html.trim()) {
+        throw new McpError(
+          ErrorCode.InternalError,
+          `${label} HTML bundle at "${filePath}" is empty. Run "npm run build:ui" to rebuild the UI bundles.`,
+        );
+      }
+      return html;
+    } catch (err) {
+      if (err instanceof McpError) throw err;
+      throw new McpError(
+        ErrorCode.InternalError,
+        `Failed to read ${label} HTML bundle at "${filePath}": ${err.message}. Run "npm run build:ui" to rebuild the UI bundles.`,
+      );
+    }
   }
 
   function summarizeRecentPlan(p) {
@@ -279,12 +375,23 @@ export function createCodexSwarmServer({
       includeHidden: true,
     });
     const effectiveAgentPool = resolveAgentAllowedPool(catalog, settings);
-    const { activePlan, boundConversationId } = resolveScopedPlan({
+    const requestCid = normalizeConversationId(conversationId);
+    const { activePlan, boundConversationId, requestedPlanMissing } = resolveScopedPlan({
       planId,
-      conversationId,
+      conversationId: requestCid,
     });
     const workerStates = activePlan ? store.listWorkerStates(activePlan.id) : [];
-    const recentPlans = store.listPlans(10).map(summarizeRecentPlan);
+    // Cross-conversation recentPlans are returned ONLY for global view (no bound request conversationId).
+    // When scoped to a conversationId (aux_pane), strictly filter to that conversation so no other
+    // conversation's goals or working directories leak.
+    const recentPlans = (
+      requestCid
+        ? store
+            .listAllPlans()
+            .filter((p) => normalizeConversationId(p.conversationId) === requestCid)
+            .slice(0, 10)
+        : store.listPlans(10)
+    ).map(summarizeRecentPlan);
     const reclaimStats = reclaimer.getReclaimStats({
       protectedPlanIds: activePlan ? [activePlan.id] : [],
     });
@@ -297,6 +404,7 @@ export function createCodexSwarmServer({
       catalog,
       effectiveAgentAllowedModels: effectiveAgentPool.slugs,
       activePlan,
+      requestedPlanMissing: Boolean(requestedPlanMissing),
       workerStates,
       recentPlans,
       reclaimStats,
@@ -319,9 +427,7 @@ export function createCodexSwarmServer({
       _meta: { ui: { prefersBorder: false } },
     },
     async () => {
-      const html = fs.existsSync(uiHtmlPath)
-        ? fs.readFileSync(uiHtmlPath, 'utf8')
-        : `<!doctype html><html><body><h3>Codex Swarm UI not built</h3><p>Missing ${uiHtmlPath}. Run <code>npm run build:ui</code>.</p></body></html>`;
+      const html = readUiBundleOrThrow(uiHtmlPath, 'Codex Swarm Side Pane');
       return {
         contents: [
           {
@@ -345,9 +451,7 @@ export function createCodexSwarmServer({
       _meta: { ui: { prefersBorder: false } },
     },
     async () => {
-      const html = fs.existsSync(approvalCardHtmlPath)
-        ? fs.readFileSync(approvalCardHtmlPath, 'utf8')
-        : `<!doctype html><html><body><h3>Approval Card UI not built</h3><p>Missing ${approvalCardHtmlPath}. Run <code>npm run build:ui</code>.</p></body></html>`;
+      const html = readUiBundleOrThrow(approvalCardHtmlPath, 'Codex Swarm Approval Card');
       return {
         contents: [
           {
@@ -392,7 +496,7 @@ export function createCodexSwarmServer({
       const settings = store.getSettings();
       const catalog = getCatalog(settings.showHiddenModels);
       const cid = extractConversationId(args, extra);
-      const { activePlan, boundConversationId } = resolveScopedPlan({
+      const { activePlan, boundConversationId, requestedPlanMissing } = resolveScopedPlan({
         planId: args.planId,
         conversationId: cid,
       });
@@ -410,6 +514,7 @@ export function createCodexSwarmServer({
         structuredContent: {
           conversationId: boundConversationId,
           planId: activePlan?.id || null,
+          requestedPlanMissing: Boolean(requestedPlanMissing),
           tab,
           explicitTab: requestedTab || null,
           defaultApprovalMode: settings.defaultApprovalMode,
@@ -751,7 +856,7 @@ export function createCodexSwarmServer({
     role: z
       .string()
       .optional()
-      .describe('Role: architect | coder | refactor | debugger | tester | verifier | researcher'),
+      .describe('Role: architect | coder | refactor | debugger | tester | verifier | reviewer | auditor | researcher | explorer | docs'),
     complexity: z.enum(['low', 'medium', 'high', 'critical']).optional(),
     model: z.string().optional().describe('Codex model slug (e.g. gpt-6.2-sol)'),
     reasoningEffort: z.string().optional().describe('Concrete Codex reasoning effort (low/medium/high/xhigh/max/ultra)'),
@@ -829,14 +934,27 @@ export function createCodexSwarmServer({
       });
 
       const md = formatPlanMarkdownTable(plan);
+      const warningsNote =
+        resolved.warnings && resolved.warnings.length > 0
+          ? `\n\n> **Warning**: ${resolved.warnings.join(' ')}`
+          : '';
       const nextStepNote =
         plan.status === 'awaiting_approval'
           ? '\n\nSTOP HERE AND END YOUR TURN NOW. Do NOT call `ask_question`, `codex_plan_approve`, `codex_swarm_run`, or any other tool. Wait for the user to click Approve or Reject directly on the inline roster card.'
           : '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}` + `open_codex_swarm_panel{conversationId, planId, tab: "swarm"}`.';
 
       return {
-        content: [{ type: 'text', text: md + nextStepNote }],
-        structuredContent: { plan, conversationId: plan.conversationId || null },
+        content: [{ type: 'text', text: md + warningsNote + nextStepNote }],
+        structuredContent: {
+          plan,
+          conversationId: plan.conversationId || null,
+          ...(resolved.warnings && resolved.warnings.length > 0
+            ? {
+                warnings: resolved.warnings,
+                fallbackNotice: resolved.fallbackNotice,
+              }
+            : {}),
+        },
       };
     },
   );
@@ -849,14 +967,19 @@ export function createCodexSwarmServer({
       description:
         'Update workers (name, model, reasoningEffort, serviceTier, workspace, sandbox, task) on an existing plan. Always honors explicit user edits even when global_fixed mode is active.',
       inputSchema: {
+        conversationId: z.string().optional(),
         planId: z.string(),
         swarmTitle: z.string().optional(),
         approvalMode: z.enum(['confirm', 'auto']).optional(),
         workers: z.array(workerInputSchema).min(1),
       },
     },
-    async (args) => {
-      const plan = store.getPlan(args.planId);
+    async (args, extra) => {
+      const cid = extractConversationId(args, extra);
+      const { activePlan: plan } = resolveScopedPlan({
+        planId: args.planId,
+        conversationId: cid,
+      });
       if (!plan) {
         return {
           isError: true,
@@ -922,6 +1045,7 @@ export function createCodexSwarmServer({
       description:
         'Idempotently approve, reject/cancel, or return for revision ("revise") a Codex Swarm plan. Omit `workers` to preserve live card edits. Set `launch: true` with decision="approve" to approve and immediately start all Codex workers in one step.',
       inputSchema: {
+        conversationId: z.string().optional(),
         planId: z.string(),
         decision: z.enum(['approve', 'cancel', 'revise']).default('approve'),
         actor: z.enum(['user', 'panel', 'hook']).optional(),
@@ -935,8 +1059,12 @@ export function createCodexSwarmServer({
         workers: z.array(workerInputSchema).min(1).optional(),
       },
     },
-    async (args) => {
-      const existing = store.getPlan(args.planId);
+    async (args, extra) => {
+      const cid = extractConversationId(args, extra);
+      const { activePlan: existing } = resolveScopedPlan({
+        planId: args.planId,
+        conversationId: cid,
+      });
       if (!existing) {
         return {
           isError: true,
@@ -944,7 +1072,8 @@ export function createCodexSwarmServer({
         };
       }
 
-      if (args.workers && existing.status !== 'launched') {
+      // B3: ONLY apply/save args.workers while plan is still awaiting_approval
+      if (args.workers && existing.status === 'awaiting_approval') {
         const settings = store.getSettings();
         const catalog = loadCodexCatalog({
           cachePath: modelsCachePath,
@@ -1037,10 +1166,24 @@ export function createCodexSwarmServer({
       description:
         'Validate that a plan is approved, allocate isolated git worktrees for share/branch workers, and immediately launch all Codex workers concurrently via @openai/codex-sdk in the background (returns in <1s; follow up with codex_swarm_wait).',
       inputSchema: {
+        conversationId: z.string().optional(),
         planId: z.string().describe('Approved plan ID from codex_plan_create'),
       },
     },
-    async (args) => {
+    async (args, extra) => {
+      const cid = extractConversationId(args, extra);
+      if (cid) {
+        const { activePlan } = resolveScopedPlan({
+          planId: args.planId,
+          conversationId: cid,
+        });
+        if (!activePlan) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
+          };
+        }
+      }
       let launched;
       try {
         launched = runner.startPlan(args.planId);
@@ -1074,6 +1217,7 @@ export function createCodexSwarmServer({
       description:
         'Event-driven wait (zero polling) that returns immediately as soon as any running worker in the plan finishes/fails, when all workers are already settled, or at timeoutSec (default & max 45s).',
       inputSchema: {
+        conversationId: z.string().optional(),
         planId: z.string().describe('Plan ID to wait on'),
         timeoutSec: z
           .number()
@@ -1083,7 +1227,20 @@ export function createCodexSwarmServer({
           .describe('Max wait duration in seconds (default 45, max 45)'),
       },
     },
-    async (args) => {
+    async (args, extra) => {
+      const cid = extractConversationId(args, extra);
+      if (cid) {
+        const { activePlan } = resolveScopedPlan({
+          planId: args.planId,
+          conversationId: cid,
+        });
+        if (!activePlan) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
+          };
+        }
+      }
       let result;
       try {
         result = await runner.waitForPlan(args.planId, {
@@ -1122,12 +1279,26 @@ export function createCodexSwarmServer({
       description:
         'Resume an existing Codex worker thread via official codex.resumeThread(threadId) to send follow-up instructions or review feedback. Starts in background and returns immediately; use codex_swarm_wait to collect results.',
       inputSchema: {
+        conversationId: z.string().optional(),
         planId: z.string().describe('Plan ID'),
         workerName: z.string().describe('Target worker name'),
         message: z.string().min(1).describe('Follow-up prompt or review feedback'),
       },
     },
-    async (args) => {
+    async (args, extra) => {
+      const cid = extractConversationId(args, extra);
+      if (cid) {
+        const { activePlan } = resolveScopedPlan({
+          planId: args.planId,
+          conversationId: cid,
+        });
+        if (!activePlan) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
+          };
+        }
+      }
       let workerSummary;
       try {
         workerSummary = runner.sendWorkerMessage(
@@ -1160,8 +1331,9 @@ export function createCodexSwarmServer({
     {
       title: 'Stop Codex Worker(s)',
       description:
-        'Immediately abort a running Codex worker (or all workers in the plan when workerName is omitted) via AbortController. Optionally pass cleanupWorktree: true to safely remove its git worktree(s).',
+        'Immediately abort a running Codex worker (or all workers in the plan when workerName is omitted) via AbortController. Optionally pass cleanupWorktree: true to safely remove its clean git worktree(s) (pass forceDirtyWorktrees: true to force-remove dirty worktrees after exit).',
       inputSchema: {
+        conversationId: z.string().optional(),
         planId: z.string().describe('Plan ID'),
         workerName: z
           .string()
@@ -1171,14 +1343,32 @@ export function createCodexSwarmServer({
           .boolean()
           .optional()
           .describe('When true, remove the worker git worktree(s) and temporary codex-swarm/* branch after stopping'),
+        forceDirtyWorktrees: z
+          .boolean()
+          .optional()
+          .describe('When true alongside cleanupWorktree, also force-remove dirty worktrees once the worker has exited'),
       },
     },
-    async (args) => {
+    async (args, extra) => {
+      const cid = extractConversationId(args, extra);
+      if (cid) {
+        const { activePlan } = resolveScopedPlan({
+          planId: args.planId,
+          conversationId: cid,
+        });
+        if (!activePlan) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
+          };
+        }
+      }
       let res;
       try {
         res = await runner.stopWorkers(args.planId, {
           workerName: args.workerName || null,
           cleanupWorktree: Boolean(args.cleanupWorktree),
+          forceDirtyWorktrees: Boolean(args.forceDirtyWorktrees),
         });
       } catch (err) {
         return {
@@ -1189,7 +1379,7 @@ export function createCodexSwarmServer({
 
       const lines = res.stopped.map(
         (s) =>
-          `- \`${s.workerName}\`: status=${s.status} (wasRunning=${s.wasRunning}${s.cleanup ? `, worktreeRemoved=${s.cleanup.worktreeRemoved}, branchDeleted=${s.cleanup.branchDeleted}` : ''})`,
+          `- \`${s.workerName}\`: status=${s.status} (wasRunning=${s.wasRunning}${s.cleanup ? `, worktreeRemoved=${s.cleanup.worktreeRemoved}, branchDeleted=${s.cleanup.branchDeleted}${s.cleanup.skippedDirty ? ', skippedDirty=true' : ''}` : ''})`,
       );
       return {
         content: [
@@ -1218,14 +1408,25 @@ export function createCodexSwarmServer({
     },
     async (args = {}, extra) => {
       const cid = extractConversationId(args, extra);
-      const { activePlan: plan } = resolveScopedPlan({
+      const { activePlan: plan, requestedPlanMissing } = resolveScopedPlan({
         planId: args.planId,
         conversationId: cid,
       });
       if (!plan) {
         return {
-          content: [{ type: 'text', text: 'No Codex Swarm plan found for this conversation.' }],
-          structuredContent: { plan: null, workers: [] },
+          content: [
+            {
+              type: 'text',
+              text: requestedPlanMissing
+                ? `Codex Swarm plan "${args.planId}" not found for this conversation.`
+                : 'No Codex Swarm plan found for this conversation.',
+            },
+          ],
+          structuredContent: {
+            plan: null,
+            workers: [],
+            requestedPlanMissing: Boolean(requestedPlanMissing),
+          },
         };
       }
       const states = store.listWorkerStates(plan.id);
@@ -1244,7 +1445,7 @@ export function createCodexSwarmServer({
             ),
           },
         ],
-        structuredContent: { plan, workers: filtered },
+        structuredContent: { plan, workers: filtered, requestedPlanMissing: false },
       };
     },
   );
@@ -1255,7 +1456,7 @@ export function createCodexSwarmServer({
     {
       title: 'Reclaim Finished Codex Sessions & Worktrees',
       description:
-        'Safely reclaim finished Codex worker sessions (via native `codex delete --force <UUID>` on registered plugin worker UUIDs only), clean unused git worktrees (protecting uncommitted changes unless forceDirtyWorktrees is true), and prune old plan history. Never touches running workers.',
+        'Safely reclaim finished Codex worker sessions (via native `codex delete --force <UUID>` on registered plugin worker UUIDs only), clean unused git worktrees (protecting uncommitted changes unless forceDirtyWorktrees is true; set dirtyWorktreesOnly: true to clean only dirty worktrees without wiping finished sessions/plan history), and prune old plan history. Never touches running workers.',
       inputSchema: {
         forceAllFinished: z
           .boolean()
@@ -1265,10 +1466,18 @@ export function createCodexSwarmServer({
           .boolean()
           .optional()
           .describe('Explicitly remove worktrees even if they contain uncommitted changes'),
+        dirtyWorktreesOnly: z
+          .boolean()
+          .optional()
+          .describe('When true, only clean dirty worktrees of finished workers without deleting unrelated finished sessions or plan history'),
         planId: z
           .string()
           .optional()
           .describe('Optional specific planId to reclaim'),
+        planIds: z
+          .array(z.string())
+          .optional()
+          .describe('Optional list of specific planIds to scope reclamation'),
         protectPlanId: z
           .string()
           .optional()
@@ -1277,11 +1486,17 @@ export function createCodexSwarmServer({
     },
     async (args = {}) => {
       const protectedPlanIds = args.protectPlanId ? [args.protectPlanId] : [];
+      const planIds = Array.isArray(args.planIds)
+        ? args.planIds.map((id) => String(id || '').trim()).filter(Boolean)
+        : null;
       const result = await reclaimer.reclaim({
         mode: 'manual',
         forceAllFinished: Boolean(args.forceAllFinished),
         forceDirtyWorktrees: Boolean(args.forceDirtyWorktrees),
+        dirtyWorktreesOnly: Boolean(args.dirtyWorktreesOnly),
         planId: args.planId || null,
+        planIds,
+        protectPlanId: args.protectPlanId || null,
         protectedPlanIds,
       });
       const reclaimStats = reclaimer.getReclaimStats({ protectedPlanIds });
@@ -1353,14 +1568,19 @@ export function createCodexSwarmServer({
       description:
         'Ultra-fast app-only status check reading a single plan JSON file to return { id, status, approvalMode, approvedBy, updatedAt } without scanning model caches or history.',
       inputSchema: {
+        conversationId: z.string().optional(),
         planId: z.string(),
       },
       _meta: {
         ui: { visibility: ['app'] },
       },
     },
-    async (args) => {
-      const plan = store.getPlan(args.planId);
+    async (args, extra) => {
+      const cid = extractConversationId(args, extra);
+      const { activePlan: plan, requestedPlanMissing } = resolveScopedPlan({
+        planId: args.planId,
+        conversationId: cid,
+      });
       if (!plan) {
         return {
           content: [{ type: 'text', text: 'Plan not found.' }],
@@ -1370,6 +1590,7 @@ export function createCodexSwarmServer({
             approvalMode: null,
             approvedBy: null,
             updatedAt: null,
+            requestedPlanMissing: Boolean(requestedPlanMissing),
           },
         };
       }
@@ -1379,6 +1600,7 @@ export function createCodexSwarmServer({
         approvalMode: plan.approvalMode || 'confirm',
         approvedBy: plan.approvedBy || null,
         updatedAt: plan.updatedAt || null,
+        requestedPlanMissing: false,
       };
       return {
         content: [{ type: 'text', text: `${plan.id}: ${plan.status}` }],
@@ -1408,7 +1630,14 @@ export function createCodexSwarmServer({
     },
   );
 
-  return { server, store, runner, reclaimer, statusService };
+  return {
+    server,
+    store,
+    runner,
+    reclaimer,
+    statusService,
+    ownerInstanceId: instanceId,
+  };
 }
 
 async function main() {

@@ -9,15 +9,18 @@ import {
   applyThemeToDocument,
   bindRosterInputs,
   escapeHtml,
-  findModelEntry,
   renderRosterEditorRows,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm Approval', version: '2.5.0' }, {});
+const app = new App({ name: 'Codex Swarm Approval', version: '2.5.1' }, {});
 
 const state = {
   planId: null,
+  planUnavailable: false,
   dashboard: null,
+  hostLocale: null,
+  localeOverride: null,
+  lastDashboardLocale: null,
   draftWorkers: [],
   expandedTasks: new Set(),
   syncStatus: 'ready', // 'ready' | 'saving' | 'saved' | 'error'
@@ -36,7 +39,80 @@ const state = {
 };
 
 function getLocale() {
-  return normalizeLocale(state.dashboard?.settings?.locale);
+  if (state.localeOverride) return normalizeLocale(state.localeOverride);
+  if (state.dashboard?.settings?.locale) {
+    return normalizeLocale(state.dashboard.settings.locale);
+  }
+  if (state.hostLocale) return normalizeLocale(state.hostLocale);
+  return normalizeLocale(null);
+}
+
+function getMatchedPlan() {
+  const plan = state.dashboard?.activePlan || null;
+  if (!plan) return null;
+  if (state.planUnavailable || state.dashboard?.requestedPlanMissing) return null;
+  if (state.planId && plan.id && plan.id !== state.planId) return null;
+  return plan;
+}
+
+function isPinnedPlanUnavailable() {
+  if (!state.planId) return false;
+  if (state.planUnavailable) return true;
+  if (!state.dashboard) return false;
+  if (state.dashboard.requestedPlanMissing) return true;
+  const plan = state.dashboard.activePlan;
+  if (!plan) return true;
+  if (plan.id && plan.id !== state.planId) return true;
+  return false;
+}
+
+function captureFocusState() {
+  const el = document.activeElement;
+  if (!el || el === document.body || el === document.documentElement) return null;
+  return {
+    id: el.id || null,
+    field: el.dataset?.field || null,
+    idx: el.dataset?.idx ?? null,
+    selectionStart: typeof el.selectionStart === 'number' ? el.selectionStart : null,
+    selectionEnd: typeof el.selectionEnd === 'number' ? el.selectionEnd : null,
+  };
+}
+
+function restoreFocusState(info) {
+  if (!info) return;
+  let target = null;
+  if (info.id) {
+    target = document.getElementById(info.id);
+  } else if (info.field && info.idx !== null) {
+    const fieldSel =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(info.field)
+        : info.field;
+    const idxSel =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(String(info.idx))
+        : String(info.idx);
+    target = document.querySelector(`[data-field="${fieldSel}"][data-idx="${idxSel}"]`);
+  }
+  if (!target || target.disabled || target.closest('[inert]')) return;
+  try {
+    target.focus({ preventScroll: true });
+    if (
+      info.selectionStart !== null &&
+      info.selectionEnd !== null &&
+      typeof target.setSelectionRange === 'function'
+    ) {
+      target.setSelectionRange(info.selectionStart, info.selectionEnd);
+    }
+  } catch {
+    // Non-text inputs/selects do not support setSelectionRange
+  }
+}
+
+function rerenderPreservingFocus() {
+  const focusInfo = captureFocusState();
+  render();
+  restoreFocusState(focusInfo);
 }
 
 function syncDraft(plan) {
@@ -66,7 +142,8 @@ function updateSyncNoteDom() {
 }
 
 async function persistDraftNow() {
-  const plan = state.dashboard?.activePlan;
+  if (isPinnedPlanUnavailable()) return false;
+  const plan = getMatchedPlan();
   if (!plan || plan.status !== 'awaiting_approval') return true;
   if (state.debounceTimer) {
     clearTimeout(state.debounceTimer);
@@ -97,12 +174,15 @@ async function persistDraftNow() {
         throw new Error(res.content?.[0]?.text || 'Update failed');
       }
       if (res?.structuredContent?.plan && state.dashboard) {
-        state.dashboard.activePlan = res.structuredContent.plan;
+        if (!state.planId || res.structuredContent.plan.id === state.planId) {
+          state.dashboard.activePlan = res.structuredContent.plan;
+        }
       }
       state.syncStatus = 'saved';
       state.syncError = '';
     } catch (err) {
       ok = false;
+      state.dirty = true; // A failed autosave must still be flushed before launch.
       state.syncStatus = 'error';
       state.syncError = err?.message || String(err);
     } finally {
@@ -135,7 +215,8 @@ function scheduleStatusPoll() {
     clearTimeout(state.pollTimer);
     state.pollTimer = null;
   }
-  const plan = state.dashboard?.activePlan;
+  if (isPinnedPlanUnavailable()) return;
+  const plan = getMatchedPlan();
   // Lightweight 600ms status check ONLY while awaiting_approval; stops immediately once settled
   if (plan && plan.status === 'awaiting_approval' && !state.submitting) {
     state.pollTimer = setTimeout(() => pollPlanStatus(), 600);
@@ -144,8 +225,14 @@ function scheduleStatusPoll() {
 
 async function pollPlanStatus() {
   state.pollTimer = null;
-  const plan = state.dashboard?.activePlan;
-  if (!state.planId || !plan || plan.status !== 'awaiting_approval' || state.submitting) {
+  const plan = getMatchedPlan();
+  if (
+    !state.planId ||
+    isPinnedPlanUnavailable() ||
+    !plan ||
+    plan.status !== 'awaiting_approval' ||
+    state.submitting
+  ) {
     return;
   }
 
@@ -154,9 +241,16 @@ async function pollPlanStatus() {
       name: 'app_get_plan_status',
       arguments: { planId: state.planId },
     });
-    const nextStatus = res?.structuredContent?.status;
-    if (nextStatus && nextStatus !== 'awaiting_approval') {
+    const sc = res?.structuredContent;
+    if (sc && (sc.status === null || sc.missing === true || (sc.status && sc.status !== 'awaiting_approval'))) {
       await refresh(state.planId, false);
+      return;
+    }
+    if (
+      sc?.locale &&
+      normalizeLocale(sc.locale) !== normalizeLocale(state.dashboard?.settings?.locale)
+    ) {
+      await refresh(state.planId, true);
       return;
     }
   } catch {
@@ -165,23 +259,45 @@ async function pollPlanStatus() {
   scheduleStatusPoll();
 }
 
+let refreshRequestId = 0;
 async function refresh(planId = state.planId, isBackground = false) {
   if (!planId) return;
+  const requestId = ++refreshRequestId;
   try {
     const res = await app.callServerTool({
       name: 'app_get_dashboard_state',
       arguments: { planId },
     });
     const sc = res?.structuredContent;
-    if (!sc) return;
+    if (requestId !== refreshRequestId || !sc) return;
+    if (state.planId && planId !== state.planId) return;
 
+    const prevEffectiveLocale = getLocale();
     const prevStatus = state.dashboard?.activePlan?.status;
-    const prevLocale = state.dashboard?.settings?.locale;
-    const nextPlan = sc.activePlan;
-    const statusChanged = prevStatus !== nextPlan?.status;
-    const localeChanged = prevLocale !== sc.settings?.locale;
+    const prevUnavailable = state.planUnavailable;
 
-    // Never disrupt active typing or open reject drawer during background poll unless status settled
+    const nextDashLocale = sc.settings?.locale ? normalizeLocale(sc.settings.locale) : null;
+    if (nextDashLocale && state.lastDashboardLocale && nextDashLocale !== state.lastDashboardLocale) {
+      state.localeOverride = null;
+    }
+    if (nextDashLocale) {
+      state.lastDashboardLocale = nextDashLocale;
+    }
+
+    const rawNextPlan = sc.activePlan || null;
+    const planMismatch = Boolean(
+      state.planId && rawNextPlan?.id && rawNextPlan.id !== state.planId,
+    );
+    const unavailable = Boolean(sc.requestedPlanMissing || !rawNextPlan || planMismatch);
+    const nextPlan = unavailable ? null : rawNextPlan;
+
+    const statusChanged = prevStatus !== nextPlan?.status || prevUnavailable !== unavailable;
+    const nextEffectiveLocale = state.localeOverride
+      ? normalizeLocale(state.localeOverride)
+      : nextDashLocale || state.hostLocale || normalizeLocale(null);
+    const localeChanged = prevEffectiveLocale !== nextEffectiveLocale;
+
+    // Never disrupt active typing or open reject drawer during background poll unless status settled or locale changed
     const activeEl = document.activeElement;
     const isEditing =
       isBackground &&
@@ -193,9 +309,24 @@ async function refresh(planId = state.planId, isBackground = false) {
       return;
     }
 
-    state.dashboard = sc;
+    state.planUnavailable = unavailable;
+    state.dashboard = unavailable
+      ? { ...sc, activePlan: null, requestedPlanMissing: true }
+      : sc;
+
+    if (unavailable) {
+      if (state.debounceTimer) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
+      state.rejectOpen = false;
+      state.submitting = null;
+      render();
+      return;
+    }
+
     if (!isBackground || statusChanged) {
-      if (!state.dirty && !state.saveInFlight) {
+      if (!state.dirty && !state.saveInFlight && !state.debounceTimer) {
         syncDraft(nextPlan);
       }
       if (statusChanged && nextPlan?.status !== 'awaiting_approval') {
@@ -203,12 +334,16 @@ async function refresh(planId = state.planId, isBackground = false) {
       }
     }
 
-    if (!isEditing || statusChanged) {
+    if (statusChanged) {
+      render();
+    } else if (localeChanged) {
+      rerenderPreservingFocus();
+    } else if (!isEditing) {
       render();
     }
     scheduleStatusPoll();
   } catch {
-    if (!isBackground) render();
+    if (requestId === refreshRequestId && !isBackground) render();
     scheduleStatusPoll();
   }
 }
@@ -230,8 +365,10 @@ async function wakeConversation(text) {
 }
 
 async function handleApproveAndLaunch() {
-  const plan = state.dashboard?.activePlan;
-  if (!plan || plan.status !== 'awaiting_approval' || state.submitting) return;
+  const plan = getMatchedPlan();
+  if (!plan || isPinnedPlanUnavailable() || plan.status !== 'awaiting_approval' || state.submitting) {
+    return;
+  }
   const loc = getLocale();
 
   state.submitting = 'approve';
@@ -257,18 +394,36 @@ async function handleApproveAndLaunch() {
         launch: true,
       },
     });
+    if (res?.structuredContent?.requestedPlanMissing) {
+      state.submitting = null;
+      await refresh(state.planId, false);
+      return;
+    }
     if (res?.isError) {
       throw new Error(res.content?.[0]?.text || 'Approve & launch failed');
     }
 
-    const updatedPlan = res?.structuredContent?.plan || { ...plan, status: 'launched' };
+    const returnedPlan = res?.structuredContent?.plan;
+    if (returnedPlan?.id && state.planId && returnedPlan.id !== state.planId) {
+      state.planUnavailable = true;
+      if (state.dashboard) {
+        state.dashboard.activePlan = null;
+        state.dashboard.requestedPlanMissing = true;
+      }
+      state.rejectOpen = false;
+      state.submitting = null;
+      render();
+      return;
+    }
+
+    const updatedPlan = returnedPlan || { ...plan, status: 'launched' };
     if (state.dashboard) state.dashboard.activePlan = updatedPlan;
     state.rejectOpen = false;
     state.submitting = null;
     render();
 
     // 3. Wake up Coordinator in the owning conversation to open monitor & wait for workers
-    await wakeConversation(t(loc, 'cardWakeMsgApproved', { planId: plan.id }));
+    await wakeConversation(t(getLocale(), 'cardWakeMsgApproved', { planId: plan.id }));
   } catch (err) {
     state.submitting = null;
     state.actionError = t(loc, 'cardActionError', { error: err?.message || String(err) });
@@ -277,9 +432,45 @@ async function handleApproveAndLaunch() {
   }
 }
 
+// Older MCP servers may have a two-value decision enum. Do not convert
+// unrelated validation or workflow errors into a destructive cancel request.
+function isLegacyDecisionEnumError(message) {
+  const text = String(message || '').trim();
+  // Current SDK flattens a single Zod issue into "message at path".
+  if (
+    /(?:^|Invalid arguments for tool codex_plan_approve: )Invalid option: expected one of (?:"approve"\|"cancel"|"cancel"\|"approve") at decision$/.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  const idx = text.indexOf('[');
+  if (idx < 0) return false;
+  try {
+    const issues = JSON.parse(text.slice(idx));
+    if (!Array.isArray(issues) || issues.length !== 1) return false;
+    const [issue] = issues;
+    const allowed = issue?.options ?? issue?.values;
+    return (
+      ['invalid_enum_value', 'invalid_value'].includes(issue?.code) &&
+      Array.isArray(issue?.path) &&
+      issue.path.length === 1 &&
+      issue.path[0] === 'decision' &&
+      Array.isArray(allowed) &&
+      allowed.includes('approve') &&
+      allowed.includes('cancel') &&
+      !allowed.includes('revise')
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function handleRejectOrRevise() {
-  const plan = state.dashboard?.activePlan;
-  if (!plan || plan.status !== 'awaiting_approval' || state.submitting) return;
+  const plan = getMatchedPlan();
+  if (!plan || isPinnedPlanUnavailable() || plan.status !== 'awaiting_approval' || state.submitting) {
+    return;
+  }
   const loc = getLocale();
   const feedback = String(state.rejectDraft || '').trim();
   const hasFeedback = feedback.length > 0;
@@ -302,7 +493,7 @@ async function handleRejectOrRevise() {
     // Graceful fallback if an older pre-restart MCP server rejects decision="revise"
     if (res?.isError && hasFeedback) {
       const errTxt = String(res.content?.[0]?.text || '');
-      if (/invalid|enum|decision|-32602/i.test(errTxt)) {
+      if (isLegacyDecisionEnumError(errTxt)) {
         res = await app.callServerTool({
           name: 'codex_plan_approve',
           arguments: {
@@ -315,12 +506,31 @@ async function handleRejectOrRevise() {
       }
     }
 
+    if (res?.structuredContent?.requestedPlanMissing) {
+      state.submitting = null;
+      await refresh(state.planId, false);
+      return;
+    }
+
     if (res?.isError) {
       throw new Error(res.content?.[0]?.text || 'Reject failed');
     }
 
+    const returnedPlan = res?.structuredContent?.plan;
+    if (returnedPlan?.id && state.planId && returnedPlan.id !== state.planId) {
+      state.planUnavailable = true;
+      if (state.dashboard) {
+        state.dashboard.activePlan = null;
+        state.dashboard.requestedPlanMissing = true;
+      }
+      state.rejectOpen = false;
+      state.submitting = null;
+      render();
+      return;
+    }
+
     const updatedPlan =
-      res?.structuredContent?.plan || {
+      returnedPlan || {
         ...plan,
         status: hasFeedback ? 'revision_requested' : 'cancelled',
         revisionNote: hasFeedback ? feedback : undefined,
@@ -334,7 +544,7 @@ async function handleRejectOrRevise() {
     // ONLY wake Coordinator when the user provided revision feedback!
     // Empty feedback = pure reject -> silently stop task (0 extra turns, 0 wasted tokens).
     if (hasFeedback) {
-      await wakeConversation(t(loc, 'cardWakeMsgRevise', { planId: plan.id, feedback }));
+      await wakeConversation(t(getLocale(), 'cardWakeMsgRevise', { planId: plan.id, feedback }));
     }
   } catch (err) {
     state.submitting = null;
@@ -372,7 +582,55 @@ function render() {
   const loc = getLocale();
   document.documentElement.lang = loc;
 
-  const plan = state.dashboard?.activePlan;
+  if (isPinnedPlanUnavailable()) {
+    const headerTitle = t(loc, 'cardHeaderUnavailable');
+    const headerSub = t(loc, 'cardSubUnavailable', { planId: state.planId || '' });
+    const badgeText = t(loc, 'badgeUnavailable');
+    const statusPopped =
+      state.lastRenderedStatus !== null && state.lastRenderedStatus !== 'unavailable';
+    state.lastRenderedStatus = 'unavailable';
+
+    const hasPreviewWorkers = state.draftWorkers.length > 0;
+    const bodyHtml = hasPreviewWorkers
+      ? renderRosterEditorRows(
+          state.dashboard,
+          state.draftWorkers,
+          state.expandedTasks,
+          false,
+          loc,
+          'unavailable',
+        )
+      : '';
+
+    root.innerHTML = `
+      <div class="inline-shell">
+        <div class="inline-dialog readonly" data-card-state="unavailable" role="region" aria-label="${escapeHtml(headerTitle)}">
+          <div class="card-header">
+            <div class="card-title-wrap truncate">
+              ${renderQueenBeeLogo(26)}
+              <div class="truncate">
+                <div class="card-title truncate">${escapeHtml(headerTitle)}</div>
+                <div class="tiny truncate">${escapeHtml(headerSub)}</div>
+              </div>
+            </div>
+            <span class="chip danger${statusPopped ? ' is-pop' : ''}">${escapeHtml(badgeText)}</span>
+          </div>
+          ${bodyHtml ? `<div class="card-body" id="inline-roster">${bodyHtml}</div>` : ''}
+          <div class="revision-quote-box">${escapeHtml(t(loc, 'cardUnavailableNotice'))}</div>
+          <div class="card-footer">
+            <div class="card-footer-bar"><span class="sync-note error">${escapeHtml(t(loc, 'readonlyFooterUnavailable'))}</span></div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    if (hasPreviewWorkers) {
+      bindReadonlyTaskToggles(document.getElementById('inline-roster'));
+    }
+    return;
+  }
+
+  const plan = getMatchedPlan();
   if (!plan) {
     root.innerHTML = `<div class="inline-shell"><div class="done-strip"><span class="tiny">${escapeHtml(t(loc, 'cardLoading'))}</span></div></div>`;
     return;
@@ -384,6 +642,11 @@ function render() {
   const revisionNote = String(plan.revisionNote || plan.approvalNote || '').trim();
   const isRevision =
     plan.status === 'revision_requested' || (plan.status === 'cancelled' && Boolean(revisionNote));
+  const isAutoApproved =
+    plan.status === 'auto_approved' ||
+    (!editable &&
+      plan.approvalMode === 'auto' &&
+      (plan.status === 'approved' || plan.status === 'launched'));
 
   let tone = 'warn';
   let headerTitle = t(loc, 'cardHeaderAwaiting', { count });
@@ -403,24 +666,35 @@ function render() {
     headerSub = t(loc, 'cardSubCancelled', { title: plan.swarmTitle });
     badgeText = t(loc, 'badgeCancelled');
     footerHtml = `<div class="card-footer-bar"><span class="sync-note">${escapeHtml(t(loc, 'readonlyFooterCancelled'))}</span></div>`;
-  } else if (!editable && plan.approvalMode === 'auto') {
+  } else if (isAutoApproved) {
     tone = 'ok';
     headerTitle = t(loc, 'cardHeaderAuto', { count });
     headerSub = t(loc, 'cardSubAuto', { title: plan.swarmTitle });
     badgeText = t(loc, 'badgeAutoApproved');
     footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterAuto'))}</span></div>`;
-  } else if (!editable) {
+  } else if (plan.status === 'launched') {
+    tone = 'ok';
+    headerTitle = t(loc, 'cardHeaderLaunched', { count });
+    headerSub = t(loc, 'cardSubLaunched', { title: plan.swarmTitle });
+    badgeText = t(loc, 'badgeLaunched');
+    footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterLaunched'))}</span></div>`;
+  } else if (plan.status === 'approved') {
     tone = 'ok';
     headerTitle = t(loc, 'cardHeaderApproved', { count });
     headerSub = t(loc, 'cardSubApproved', { title: plan.swarmTitle });
-    badgeText = t(loc, 'badgeApprovedRunning');
+    badgeText = t(loc, 'badgeApproved');
     footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterApproved'))}</span></div>`;
+  } else if (!editable) {
+    tone = 'warn';
+    headerTitle = t(loc, 'cardHeaderLocked', { count });
+    headerSub = t(loc, 'cardSubLocked', { title: plan.swarmTitle });
+    badgeText = t(loc, 'badgeLocked');
+    footerHtml = `<div class="card-footer-bar"><span class="sync-note">${escapeHtml(t(loc, 'readonlyFooterLocked'))}</span></div>`;
   } else {
     const busy = Boolean(state.submitting);
     footerHtml = `
       <div class="card-footer-bar">
         <div class="card-footer-left">
-          <button type="button" class="dala-ghost-pill dala-trans" style="padding:5px 13px;color:var(--fg);" id="btn-add" ${busy ? 'disabled' : ''}>${escapeHtml(t(loc, 'addWorkerBtn'))}</button>
           <span class="sync-note" id="sync-note"></span>
         </div>
         <div class="card-footer-actions">
@@ -431,7 +705,7 @@ function render() {
         </div>
       </div>
       ${state.actionError ? `<div class="card-action-err">${escapeHtml(state.actionError)}</div>` : ''}
-      <div id="reject-drawer-acc" class="acc-wrap${state.rejectOpen ? ' is-open' : ''}" aria-hidden="${state.rejectOpen ? 'false' : 'true'}">
+      <div id="reject-drawer-acc" ${state.rejectOpen ? '' : 'inert'} class="acc-wrap${state.rejectOpen ? ' is-open' : ''}" aria-hidden="${state.rejectOpen ? 'false' : 'true'}">
         <div class="acc-inner">
           <div class="reject-drawer-box">
             <div class="reject-drawer-title">${escapeHtml(t(loc, 'cardRejectDrawerTitle'))}</div>
@@ -491,35 +765,9 @@ function render() {
         onBlurSave: () => {
           if (state.dirty || state.debounceTimer) persistDraftNow();
         },
+        getLocale,
       });
     }
-
-    document.getElementById('btn-add')?.addEventListener('click', () => {
-      const s = state.dashboard?.settings || {};
-      const defSlug = s.defaultCodexModel || 'gpt-6.2-sol';
-      const entry = findModelEntry(state.dashboard, defSlug);
-      const concreteEff =
-        s.defaultCodexEffort &&
-        s.defaultCodexEffort !== 'auto' &&
-        entry?.supportedEfforts?.includes(s.defaultCodexEffort)
-          ? s.defaultCodexEffort
-          : entry?.supportedEfforts?.includes('high')
-            ? 'high'
-            : entry?.defaultReasoningLevel || 'high';
-      state.draftWorkers.push({
-        name: `worker-${state.draftWorkers.length + 1}`,
-        role: 'coder',
-        model: defSlug,
-        modelDisplayName: entry?.displayName || defSlug,
-        reasoningEffort: concreteEff,
-        serviceTier: 'default',
-        workspace: 'share',
-        sandbox: 'workspace-write',
-        task: '',
-      });
-      render();
-      persistDraftNow();
-    });
 
     document.getElementById('btn-approve-launch')?.addEventListener('click', () => {
       handleApproveAndLaunch();
@@ -531,6 +779,7 @@ function render() {
       const acc = document.getElementById('reject-drawer-acc');
       if (acc) {
         acc.classList.toggle('is-open', nextOpen);
+        acc.inert = !nextOpen;
         acc.setAttribute('aria-hidden', nextOpen ? 'false' : 'true');
         if (nextOpen) {
           setTimeout(() => document.getElementById('reject-feedback-input')?.focus(), 120);
@@ -554,7 +803,7 @@ function render() {
       syncRejectSubmitButton();
     });
     rejectInput?.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         handleRejectOrRevise();
       }
@@ -564,38 +813,54 @@ function render() {
       handleRejectOrRevise();
     });
   } else {
-    const body = document.getElementById('inline-roster');
-    body?.querySelectorAll('[data-action="toggle-task"]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const idx = Number(el.dataset.idx);
-        const willOpen = !expandedTasksHas(idx);
-        if (willOpen) state.expandedTasks.add(idx);
-        else state.expandedTasks.delete(idx);
-
-        el.classList.toggle('is-open', willOpen);
-        el.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-        const wrap = body.querySelector(`[data-task-wrap="${idx}"]`);
-        if (wrap) {
-          wrap.classList.toggle('is-open', willOpen);
-          wrap.setAttribute('aria-hidden', willOpen ? 'false' : 'true');
-          const ta = wrap.querySelector('textarea');
-          if (ta) ta.tabIndex = willOpen ? 0 : -1;
-        }
-      });
-    });
+    bindReadonlyTaskToggles(document.getElementById('inline-roster'));
   }
+}
+
+function bindReadonlyTaskToggles(body) {
+  body?.querySelectorAll('[data-action="toggle-task"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const idx = Number(el.dataset.idx);
+      const willOpen = !expandedTasksHas(idx);
+      if (willOpen) state.expandedTasks.add(idx);
+      else state.expandedTasks.delete(idx);
+
+      el.classList.toggle('is-open', willOpen);
+      el.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      const wrap = body.querySelector(`[data-task-wrap="${idx}"]`);
+      if (wrap) {
+        wrap.classList.toggle('is-open', willOpen);
+        wrap.setAttribute('aria-hidden', willOpen ? 'false' : 'true');
+        const ta = wrap.querySelector('textarea');
+        if (ta) ta.tabIndex = willOpen ? 0 : -1;
+      }
+    });
+  });
 }
 
 function expandedTasksHas(idx) {
   return state.expandedTasks.has(idx);
 }
 
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && state.planId && !state.submitting) {
+    refresh(state.planId, true);
+  }
+});
+
 app.ontoolresult = (result) => {
-  const plan = result?.structuredContent?.plan;
-  if (plan?.id) {
-    state.planId = plan.id;
-    syncDraft(plan);
-    refresh(plan.id, false);
+  const sc = result?.structuredContent;
+  const plan = sc?.plan;
+  const incomingPlanId = plan?.id || sc?.planId || null;
+  if (incomingPlanId) {
+    state.planId = incomingPlanId;
+    state.planUnavailable = false;
+    if (plan) {
+      syncDraft(plan);
+    } else {
+      state.draftWorkers = [];
+    }
+    refresh(incomingPlanId, false);
   }
 };
 
@@ -605,6 +870,18 @@ app.onhostcontextchanged = (ctx) => {
     applyThemeToDocument(ctx.theme);
   }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx?.locale) {
+    const nextLoc = normalizeLocale(ctx.locale);
+    const prevHostLoc = state.hostLocale;
+    const prevEffLoc = getLocale();
+    state.hostLocale = nextLoc;
+    if ((prevHostLoc && nextLoc !== prevHostLoc) || (state.dashboard && nextLoc !== prevEffLoc)) {
+      state.localeOverride = nextLoc;
+      rerenderPreservingFocus();
+    } else if (nextLoc !== prevEffLoc) {
+      rerenderPreservingFocus();
+    }
+  }
 };
 
 async function init() {
@@ -616,6 +893,13 @@ async function init() {
     applyThemeToDocument(ctx.theme);
   }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx?.locale) {
+    const prevEffLoc = getLocale();
+    state.hostLocale = normalizeLocale(ctx.locale);
+    if (getLocale() !== prevEffLoc && !state.dashboard) {
+      render();
+    }
+  }
   if (state.planId) await refresh(state.planId, false);
 }
 

@@ -1,8 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { resolveNativeCodexBinary } from './codex-runner.mjs';
+import { getDefaultCodexHome } from './models.mjs';
 
 const DEFAULT_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const LIVE_RPC_TIMEOUT_MS = 5000;
@@ -336,20 +336,21 @@ export function computeCodexAlerts(statusObj) {
 }
 
 export function readLocalCodexSnapshot({
-  codexHome = path.join(os.homedir(), '.codex'),
+  codexHome = null,
   modelsCachePath = null,
   cliVersion = null,
 } = {}) {
-  const cachePath = modelsCachePath || path.join(codexHome, 'models_cache.json');
+  const resolvedHome = codexHome || getDefaultCodexHome();
+  const cachePath = modelsCachePath || path.join(resolvedHome, 'models_cache.json');
   const cacheJson = readJsonSafe(cachePath, null);
-  const auth = readLocalAuthSummary(codexHome);
-  const config = readLocalConfigSummary(codexHome);
-  const sessionSnap = readLatestSessionRateLimits(codexHome);
+  const auth = readLocalAuthSummary(resolvedHome);
+  const config = readLocalConfigSummary(resolvedHome);
+  const sessionSnap = readLatestSessionRateLimits(resolvedHome);
 
   const planType = sessionSnap?.rateLimits?.planType || auth.planType || null;
   const quota = sessionSnap?.rateLimits || normalizeRateLimitsPayload(null);
 
-  const diskFreeBytes = readDiskFreeBytes(codexHome);
+  const diskFreeBytes = readDiskFreeBytes(resolvedHome);
   const proxyConfigured = Boolean(
     process.env.HTTPS_PROXY ||
       process.env.https_proxy ||
@@ -398,16 +399,21 @@ export function readLocalCodexSnapshot({
 
 export function queryLiveCodexAppServer({
   codexBinary = null,
+  codexHome = null,
   timeoutMs = LIVE_RPC_TIMEOUT_MS,
 } = {}) {
   return new Promise((resolve) => {
     const bin = codexBinary || resolveNativeCodexBinary(process.env);
+    const spawnEnv = codexHome
+      ? { ...process.env, CODEX_HOME: codexHome }
+      : process.env;
     let child;
     try {
       child = spawn(bin, ['app-server'], {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         shell: false,
+        env: spawnEnv,
       });
     } catch (err) {
       resolve({ ok: false, error: err?.message || 'Failed to spawn codex app-server' });
@@ -513,7 +519,7 @@ export function queryLiveCodexAppServer({
           jsonrpc: '2.0',
           id: 1,
           method: 'initialize',
-          params: { clientInfo: { name: 'codex-swarm', version: '2.5.0' } },
+          params: { clientInfo: { name: 'codex-swarm', version: '2.5.1' } },
         }) + '\n',
       );
     } catch (err) {
@@ -524,14 +530,18 @@ export function queryLiveCodexAppServer({
 
 export class CodexDeviceStatusService {
   constructor({
-    codexHome = path.join(os.homedir(), '.codex'),
+    codexHome = null,
     modelsCachePath = null,
     codexBinary = null,
     cacheTtlMs = DEFAULT_CACHE_TTL_MS,
     liveFetcher = null,
   } = {}) {
-    this.codexHome = codexHome;
-    this.modelsCachePath = modelsCachePath || path.join(codexHome, 'models_cache.json');
+    this.explicitCodexHome = codexHome || null;
+    this.explicitModelsCachePath = modelsCachePath || null;
+    this.codexHome = this.explicitCodexHome || getDefaultCodexHome();
+    this.modelsCachePath =
+      this.explicitModelsCachePath ||
+      path.join(this.codexHome, 'models_cache.json');
     this.codexBinary = codexBinary;
     this.cacheTtlMs = cacheTtlMs;
     this.liveFetcher = liveFetcher || ((opts) => queryLiveCodexAppServer(opts));
@@ -541,6 +551,19 @@ export class CodexDeviceStatusService {
     this.lastAttemptAt = 0;
     this.lastError = null;
     this.inFlight = null;
+  }
+
+  resolveCodexHome() {
+    const home = this.explicitCodexHome || getDefaultCodexHome();
+    this.codexHome = home;
+    return home;
+  }
+
+  resolveModelsCachePath(codexHome) {
+    const cachePath =
+      this.explicitModelsCachePath || path.join(codexHome, 'models_cache.json');
+    this.modelsCachePath = cachePath;
+    return cachePath;
   }
 
   resolveCliVersionOnce() {
@@ -564,7 +587,10 @@ export class CodexDeviceStatusService {
 
   getCachedOrSnapshot({ triggerBackgroundRefresh = true } = {}) {
     const now = Date.now();
-    const isFresh = Boolean(this.cachedLive) && now - this.lastLiveAt < this.cacheTtlMs;
+    const isFresh =
+      Boolean(this.cachedLive) &&
+      !this.lastError &&
+      now - this.lastLiveAt < this.cacheTtlMs;
 
     if (
       triggerBackgroundRefresh &&
@@ -575,17 +601,17 @@ export class CodexDeviceStatusService {
       this.refreshNow().catch(() => {});
     }
 
-    if (this.cachedLive) {
-      const merged = {
+    if (isFresh) {
+      return {
         ...this.cachedLive,
         refreshing: Boolean(this.inFlight),
       };
-      return merged;
     }
 
+    const resolvedHome = this.resolveCodexHome();
     const snap = readLocalCodexSnapshot({
-      codexHome: this.codexHome,
-      modelsCachePath: this.modelsCachePath,
+      codexHome: resolvedHome,
+      modelsCachePath: this.resolveModelsCachePath(resolvedHome),
       cliVersion: this.cachedCliVersion || null,
     });
     snap.refreshing = Boolean(this.inFlight);
@@ -609,17 +635,28 @@ export class CodexDeviceStatusService {
     this.lastAttemptAt = Date.now();
 
     const task = (async () => {
+      const resolvedHome = this.resolveCodexHome();
+      const resolvedCachePath = this.resolveModelsCachePath(resolvedHome);
       const cliVer = this.resolveCliVersionOnce() || null;
       const localSnap = readLocalCodexSnapshot({
-        codexHome: this.codexHome,
-        modelsCachePath: this.modelsCachePath,
+        codexHome: resolvedHome,
+        modelsCachePath: resolvedCachePath,
         cliVersion: cliVer,
       });
 
-      const live = await this.liveFetcher({
-        codexBinary: this.codexBinary,
-        timeoutMs: LIVE_RPC_TIMEOUT_MS,
-      });
+      let live;
+      try {
+        live = await this.liveFetcher({
+          codexBinary: this.codexBinary,
+          codexHome: resolvedHome,
+          timeoutMs: LIVE_RPC_TIMEOUT_MS,
+        });
+      } catch (err) {
+        live = {
+          ok: false,
+          error: err?.message || String(err),
+        };
+      }
 
       if (live?.ok) {
         const liveQuota = live.rateLimits
@@ -656,6 +693,8 @@ export class CodexDeviceStatusService {
         return merged;
       }
 
+      this.cachedLive = null;
+      this.lastLiveAt = 0;
       this.lastError = live?.error || 'Live quota check unavailable';
       localSnap.liveError = this.lastError;
       localSnap.refreshing = false;

@@ -25,7 +25,7 @@ import {
 } from './i18n.js';
 import { applyThemeToDocument, escapeHtml } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '2.5.0' }, {});
+const app = new App({ name: 'Codex Swarm', version: '2.5.1' }, {});
 
 const TOGGLE_AUX_PANE_RESULT_SCHEMA = {
   safeParse: (data) => ({
@@ -52,9 +52,12 @@ const state = {
   stopSingleArmed: null,
   reclaimPending: null, // null | 'safe' | 'dirty'
   isGlobalView: false,
+  selectedPlanId: null,
   selectedGlobalPlanId: null,
   boundConversationId: null,
   boundPlanId: null,
+  sawToolInput: false,
+  toolInputHadPlanId: false,
   dashboard: null,
   followupDrafts: new Map(),
   sendingFollowups: new Set(),
@@ -95,7 +98,8 @@ function resolveFileFullPath(rawPath, baseDir = '') {
   if (isWinAbs || isPosixAbs || !baseDir) return trimmed;
   const cleanBase = String(baseDir).replace(/[\\/]+$/, '');
   const sep = cleanBase.includes('\\') ? '\\' : '/';
-  return `${cleanBase}${sep}${trimmed.replace(/^[.\\/]+/, '')}`;
+  const rel = trimmed.replace(/^(?:\.[\\/])+/, '').replace(/^[\\/]+/, '');
+  return rel ? `${cleanBase}${sep}${rel}` : cleanBase;
 }
 
 function toFileUri(fullPath) {
@@ -288,11 +292,13 @@ function statusLabel(status, locale) {
   const map = {
     awaiting_approval: 'statusAwaiting',
     approved: 'statusApproved',
+    auto_approved: 'statusAutoApproved',
     launched: 'statusLaunched',
     cancelled: 'statusCancelled',
     revision_requested: 'statusRevisionRequested',
     pending: 'statusPending',
     running: 'statusRunning',
+    stopping: 'statusStopping',
     completed: 'statusCompleted',
     waiting: 'statusWaiting',
     failed: 'statusFailed',
@@ -1015,7 +1021,8 @@ function bindEventsOnce() {
   // Global plan selector
   dom.globalPlanSelect.addEventListener('change', () => {
     const picked = dom.globalPlanSelect.value;
-    if (!picked || picked === state.selectedGlobalPlanId) return;
+    if (!picked || picked === (state.selectedPlanId || state.selectedGlobalPlanId)) return;
+    state.selectedPlanId = picked;
     state.selectedGlobalPlanId = picked;
     state.boardFilter = 'all';
     state.stopAllArmed = false;
@@ -1435,7 +1442,10 @@ function patchGlobalPlanPicker() {
   }
 
   const activeId =
-    state.dashboard.activePlan?.id || state.selectedGlobalPlanId || recentPlans[0]?.id;
+    state.dashboard.activePlan?.id ||
+    state.selectedPlanId ||
+    state.selectedGlobalPlanId ||
+    recentPlans[0]?.id;
   if (activeId && dom.globalPlanSelect.value !== activeId) {
     dom.globalPlanSelect.value = activeId;
   }
@@ -2241,7 +2251,7 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
       }
     });
     ta.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         if (sendBtn.dataset.canSend === '1' && ta.value.trim()) {
           sendFollowupAction(plan.id, activeWorker.name);
@@ -3287,6 +3297,7 @@ function patchReclaimSettings() {
   // Safe inline two-step confirmation accordion
   if (!state.reclaimPending || isWorking) {
     dom.rcConfirmAcc.classList.remove('is-open');
+    dom.rcConfirmBox.replaceChildren(); // revoke the previous confirmation and its keyboard action
     return;
   }
 
@@ -3308,7 +3319,7 @@ function patchReclaimSettings() {
     `;
     document.getElementById('rc-do-safe')?.addEventListener('click', () => {
       state.reclaimPending = null;
-      runProactiveReclaim(false);
+      runProactiveReclaim('safe');
     });
   } else {
     dom.rcConfirmBox.className = 'reclaim-confirm-box is-danger';
@@ -3324,7 +3335,7 @@ function patchReclaimSettings() {
     `;
     document.getElementById('rc-do-dirty')?.addEventListener('click', () => {
       state.reclaimPending = null;
-      runProactiveReclaim(true);
+      runProactiveReclaim('dirty');
     });
   }
   document.getElementById('rc-do-cancel')?.addEventListener('click', () => {
@@ -3337,16 +3348,22 @@ function patchReclaimSettings() {
 // =========================================================================
 // SERVER ACTIONS & SMART POLLING
 // =========================================================================
-async function runProactiveReclaim(forceDirtyWorktrees = false) {
+async function runProactiveReclaim(mode = 'safe') {
   if (state.reclaiming) return;
   state.reclaiming = true;
   patchReclaimSettings();
 
+  const dirtyOnly = mode === 'dirty' || mode === true;
   try {
-    const args = {
-      forceAllFinished: true,
-      forceDirtyWorktrees: Boolean(forceDirtyWorktrees),
-    };
+    const args = dirtyOnly
+      ? {
+          forceDirtyWorktrees: true,
+          dirtyWorktreesOnly: true,
+        }
+      : {
+          forceAllFinished: true,
+          forceDirtyWorktrees: false,
+        };
     if (state.dashboard?.activePlan?.id) {
       args.protectPlanId = state.dashboard.activePlan.id;
     }
@@ -3489,7 +3506,9 @@ function patchAll() {
 
 function hasActiveRunningWork(sc) {
   if (!sc?.activePlan) return false;
-  return (sc.workerStates || []).some((w) => w.status === 'running' || w.status === 'pending');
+  return (sc.workerStates || []).some(
+    (w) => w.status === 'running' || w.status === 'pending' || w.status === 'stopping',
+  );
 }
 
 function scheduleSmartPoll() {
@@ -3504,22 +3523,30 @@ function scheduleSmartPoll() {
 }
 
 function buildScopedArgs() {
-  if (state.boundConversationId) return { conversationId: state.boundConversationId };
-  if (state.isGlobalView && state.selectedGlobalPlanId) {
-    return { planId: state.selectedGlobalPlanId };
+  const selectedPlanId =
+    state.selectedPlanId || (state.isGlobalView ? state.selectedGlobalPlanId : null);
+  if (state.boundConversationId) {
+    return selectedPlanId
+      ? { conversationId: state.boundConversationId, planId: selectedPlanId }
+      : { conversationId: state.boundConversationId };
+  }
+  if (selectedPlanId) {
+    return { planId: selectedPlanId };
   }
   if (state.boundPlanId) return { planId: state.boundPlanId };
   return {};
 }
 
+let dashboardRequestId = 0;
 async function loadState(isSilent = false) {
+  const requestId = ++dashboardRequestId;
   try {
     const res = await app.callServerTool({
       name: 'app_get_dashboard_state',
       arguments: buildScopedArgs(),
     });
     const sc = res?.structuredContent;
-    if (!sc) return;
+    if (requestId !== dashboardRequestId || !sc) return;
 
     state.dashboard = sc;
     if (!state.isGlobalView && sc.boundConversationId && !state.boundConversationId) {
@@ -3527,17 +3554,23 @@ async function loadState(isSilent = false) {
     }
     if (sc.activePlan?.id) {
       state.boundPlanId = sc.activePlan.id;
-      if (state.isGlobalView) state.selectedGlobalPlanId = sc.activePlan.id;
+      if (state.isGlobalView) {
+        state.selectedGlobalPlanId = sc.activePlan.id;
+        state.selectedPlanId = sc.activePlan.id;
+      }
     }
 
-    // In left-sidebar global view, auto-select the most recent mission
+    // In left-sidebar global view, auto-select the most recent mission (unless an explicit plan was missing)
     if (
       state.isGlobalView &&
       !sc.activePlan &&
+      !sc.requestedPlanMissing &&
       Array.isArray(sc.recentPlans) &&
-      sc.recentPlans.length > 0
+      sc.recentPlans.length > 0 &&
+      sc.recentPlans[0].id !== state.selectedPlanId
     ) {
       state.selectedGlobalPlanId = sc.recentPlans[0].id;
+      state.selectedPlanId = sc.recentPlans[0].id;
       await loadState(true);
       return;
     }
@@ -3556,7 +3589,7 @@ async function loadState(isSilent = false) {
       refreshCodexStatusAction(false);
     }
   } catch (err) {
-    if (!isSilent) {
+    if (requestId === dashboardRequestId && !isSilent) {
       showToast(t(getLocale(), 'toastSyncFailed', { error: err?.message || err }), 'error');
     }
   }
@@ -3569,12 +3602,23 @@ document.addEventListener('visibilitychange', () => {
 });
 
 app.ontoolinput = ({ arguments: args }) => {
+  state.sawToolInput = true;
+  state.toolInputHadPlanId = Boolean(args?.planId);
   if (args?.conversationId) {
+    if (state.boundConversationId && state.boundConversationId !== args.conversationId) {
+      state.selectedPlanId = null;
+      state.boundPlanId = null;
+    }
     state.boundConversationId = args.conversationId;
     state.isGlobalView = false;
     document.body.classList.remove('is-global-view');
   }
-  if (args?.planId) state.boundPlanId = args.planId;
+  if (args?.planId) {
+    state.selectedPlanId = args.planId;
+    state.boundPlanId = args.planId;
+  } else if (args?.conversationId) {
+    state.selectedPlanId = null;
+  }
   state.requestedTab = args?.tab || null;
   if (args?.tab === 'models') {
     state.userPickedScreen = true;
@@ -3588,11 +3632,22 @@ app.ontoolinput = ({ arguments: args }) => {
 app.ontoolresult = (result) => {
   const sc = result?.structuredContent;
   if (sc?.conversationId) {
+    if (state.boundConversationId && state.boundConversationId !== sc.conversationId) {
+      if (!state.toolInputHadPlanId) state.selectedPlanId = null;
+      state.boundPlanId = null;
+    }
     state.boundConversationId = sc.conversationId;
     state.isGlobalView = false;
     document.body.classList.remove('is-global-view');
   }
-  if (sc?.planId) state.boundPlanId = sc.planId;
+  if (sc?.planId) {
+    state.boundPlanId = sc.planId;
+    if (!state.sawToolInput || state.toolInputHadPlanId) {
+      state.selectedPlanId = sc.planId;
+    }
+  }
+  state.sawToolInput = false;
+  state.toolInputHadPlanId = false;
   // Only jump to Settings when the caller EXPLICITLY requested tab="models"
   // (prevents legacy/default server responses from hijacking Home -> Settings)
   const explicit = sc?.explicitTab || state.requestedTab;

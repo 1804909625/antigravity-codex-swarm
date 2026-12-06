@@ -57,10 +57,54 @@ export function normalizeAgentModelEfforts(rawMap) {
   return out;
 }
 
+function getRoleOverride(settings, role) {
+  const roleKey = String(role || 'coder').trim().toLowerCase();
+  const raw = settings?.roleOverrides?.[roleKey];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return raw;
+}
+
+function roleOverrideMatchesModel(override, modelEntry, catalog = null) {
+  if (!override) return false;
+  if (!override.model) return true;
+  if (!modelEntry) return false;
+  const ovSlug = String(override.model).trim().toLowerCase();
+  if (
+    modelEntry.slug?.toLowerCase() === ovSlug ||
+    modelEntry.displayName?.toLowerCase() === ovSlug
+  ) {
+    return true;
+  }
+  if (catalog) {
+    const ovEntry = findCodexModel(catalog, override.model);
+    if (ovEntry && ovEntry.slug === modelEntry.slug) return true;
+  }
+  return false;
+}
+
+function getRoleOverrideEffort(override, modelEntry, catalog = null) {
+  if (!roleOverrideMatchesModel(override, modelEntry, catalog)) return null;
+  const rawEff = String(override?.reasoningEffort || '').trim().toLowerCase();
+  if (!rawEff || rawEff === AUTO_EFFORT) return null;
+  return pickNearestEffort(modelEntry, rawEff);
+}
+
 export function resolveEffortForAgentModel(
   modelEntry,
-  { role = 'coder', complexity = 'medium', requestedEffort = '', settings = DEFAULT_SETTINGS } = {},
+  {
+    role = 'coder',
+    complexity = 'medium',
+    requestedEffort = '',
+    settings = DEFAULT_SETTINGS,
+    catalog = null,
+  } = {},
 ) {
+  const override = getRoleOverride(settings, role);
+  const roleOverrideEffort = getRoleOverrideEffort(override, modelEntry, catalog);
+  if (roleOverrideEffort) {
+    return { effort: roleOverrideEffort, locked: true, source: 'role_override' };
+  }
+
   const configured = String(
     settings?.agentModelEfforts?.[modelEntry?.slug] || AUTO_EFFORT,
   )
@@ -69,7 +113,7 @@ export function resolveEffortForAgentModel(
 
   if (configured && configured !== AUTO_EFFORT) {
     const locked = pickNearestEffort(modelEntry, configured);
-    return { effort: locked, locked: true };
+    return { effort: locked, locked: true, source: 'agent_model_effort' };
   }
 
   const req = String(requestedEffort || '').trim().toLowerCase();
@@ -77,7 +121,11 @@ export function resolveEffortForAgentModel(
     req && req !== AUTO_EFFORT
       ? pickNearestEffort(modelEntry, req)
       : pickEffortForRole(modelEntry, { role, complexity });
-  return { effort: dynamic, locked: false };
+  return {
+    effort: dynamic,
+    locked: false,
+    source: req && req !== AUTO_EFFORT ? 'requested' : 'role_default',
+  };
 }
 
 /**
@@ -120,13 +168,23 @@ export function resolveAgentAllowedPool(catalog, settings = DEFAULT_SETTINGS) {
   };
 }
 
+export const READ_ONLY_ROLES = Object.freeze(
+  new Set(['reviewer', 'verifier', 'auditor', 'researcher', 'explorer', 'docs']),
+);
+
 const RESERVED_WORKER_NAMES = new Set(['all', 'coordinator']);
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+export function isWindowsReservedName(name) {
+  return WINDOWS_RESERVED_NAME_RE.test(String(name || '').trim());
+}
 
 export function sanitizeWorkerName(rawName, fallbackIndex = 1) {
   let clean = String(rawName || '')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
     .replace(/^-+|-+$/g, '');
 
   if (!clean || !/^[a-z0-9]/.test(clean)) {
@@ -138,8 +196,20 @@ export function sanitizeWorkerName(rawName, fallbackIndex = 1) {
   ) {
     clean = `w-${clean}`;
   }
+  if (isWindowsReservedName(clean)) {
+    clean = `${clean}-worker`;
+  }
   if (clean.length > 24) {
     clean = clean.slice(0, 24).replace(/[-_]+$/, '') || `worker-${fallbackIndex}`;
+    if (
+      RESERVED_WORKER_NAMES.has(clean) ||
+      clean.startsWith('coordinator-')
+    ) {
+      clean = `w-${clean}`.slice(0, 24).replace(/[-_]+$/, '');
+    }
+    if (isWindowsReservedName(clean)) {
+      clean = `${clean}-w`;
+    }
   }
   return clean;
 }
@@ -156,6 +226,12 @@ export function validateWorkerName(name) {
     return {
       ok: false,
       error: `Worker name "${s}" is reserved.`,
+    };
+  }
+  if (isWindowsReservedName(s)) {
+    return {
+      ok: false,
+      error: `Worker name "${s}" is a reserved Windows device name.`,
     };
   }
   return { ok: true };
@@ -213,22 +289,31 @@ export function pickAutoCodexModel(
   const allowedSlugSet = new Set(allowedInfo.slugs);
 
   // 1. Honor explicit user role override ONLY if valid and within active allowed pool
-  const override = mergedSettings.roleOverrides?.[roleKey];
+  const override = getRoleOverride(mergedSettings, roleKey);
   if (override && override.model) {
     const ovEntry = findCodexModel(catalog, override.model);
     if (ovEntry && (!allowedSlugSet.size || allowedSlugSet.has(ovEntry.slug))) {
-      const ovEffort =
-        override.reasoningEffort && override.reasoningEffort !== AUTO_EFFORT
-          ? pickNearestEffort(ovEntry, override.reasoningEffort)
-          : pickEffortForRole(ovEntry, { role: roleKey, complexity: compKey });
+      const {
+        effort: ovEffort,
+        locked: effortLocked,
+        source: effortSource,
+      } = resolveEffortForAgentModel(ovEntry, {
+        role: roleKey,
+        complexity: compKey,
+        settings: mergedSettings,
+        catalog,
+      });
       const check = validateCodexSelection(catalog, {
         model: ovEntry.slug,
         reasoningEffort: ovEffort,
-        serviceTier: override.serviceTier,
+        serviceTier: override.serviceTier || mergedSettings.defaultCodexServiceTier,
       });
       if (check.ok) {
         return {
           ...check.normalized,
+          effortLocked,
+          effortSource,
+          fromRoleOverride: true,
           rationale: `Matched saved role override for "${roleKey}"`,
         };
       }
@@ -284,12 +369,16 @@ export function pickAutoCodexModel(
     rationale = `Primary coding role (${roleKey}/${compKey}) -> ${chosen.displayName}`;
   }
 
-  const { effort: resolvedEffort, locked: effortLocked } =
-    resolveEffortForAgentModel(chosen, {
-      role: roleKey,
-      complexity: compKey,
-      settings: mergedSettings,
-    });
+  const {
+    effort: resolvedEffort,
+    locked: effortLocked,
+    source: effortSource,
+  } = resolveEffortForAgentModel(chosen, {
+    role: roleKey,
+    complexity: compKey,
+    settings: mergedSettings,
+    catalog,
+  });
 
   return {
     model: chosen.slug,
@@ -297,10 +386,14 @@ export function pickAutoCodexModel(
     modelGroup: chosen.visibility === 'hide' ? 'Hidden / Special' : 'Codex',
     reasoningEffort: resolvedEffort,
     effortLocked,
-    serviceTier: mergedSettings.defaultCodexServiceTier || 'default',
-    rationale: effortLocked
-      ? `${rationale} (fixed effort=${resolvedEffort})`
-      : rationale,
+    effortSource,
+    serviceTier: override?.serviceTier || mergedSettings.defaultCodexServiceTier || 'default',
+    rationale:
+      effortSource === 'role_override'
+        ? `${rationale} (role override effort=${resolvedEffort})`
+        : effortLocked
+          ? `${rationale} (fixed effort=${resolvedEffort})`
+          : rationale,
   };
 }
 
@@ -325,16 +418,17 @@ export function resolveWorkerDraft(
   const name = sanitizeWorkerName(draft.name, index + 1);
   const role = String(draft.role || 'coder').trim().toLowerCase();
   const complexity = String(draft.complexity || 'medium').trim().toLowerCase();
+  const isReadOnlyRole = READ_ONLY_ROLES.has(role);
   const workspace = ['inherit', 'share', 'branch'].includes(draft.workspace)
     ? draft.workspace
-    : role === 'verifier' || role === 'reviewer' || role === 'researcher'
+    : isReadOnlyRole
       ? 'inherit'
       : 'share';
 
   const sandbox =
     draft.sandbox === 'read-only' || draft.sandbox === 'workspace-write'
       ? draft.sandbox
-      : workspace === 'inherit' && (role === 'verifier' || role === 'reviewer' || role === 'researcher')
+      : workspace === 'inherit' && isReadOnlyRole
         ? 'read-only'
         : 'workspace-write';
 
@@ -347,8 +441,9 @@ export function resolveWorkerDraft(
   if (!respectManualOverride && selectionMode === 'global_fixed') {
     const visible = (catalog?.models || []).filter((m) => m.visibility === 'list');
     const pool = visible.length ? visible : catalog?.allModels || [];
-    const lockedEntry =
-      findCodexModel(catalog, mergedSettings.defaultCodexModel) || pool[0];
+    const exactLocked = findCodexModel(catalog, mergedSettings.defaultCodexModel);
+    const lockedEntry = exactLocked || pool[0];
+    const fellBack = !exactLocked && Boolean(lockedEntry);
 
     if (!lockedEntry) {
       return {
@@ -359,6 +454,11 @@ export function resolveWorkerDraft(
       };
     }
 
+    const fallbackNotice = fellBack
+      ? `Configured global_fixed model "${mergedSettings.defaultCodexModel}" is missing from local Codex cache; fell back to "${lockedEntry.slug}" (${lockedEntry.displayName}).`
+      : null;
+    const warnings = fallbackNotice ? [fallbackNotice] : [];
+
     const globalEffort = String(mergedSettings.defaultCodexEffort || 'high')
       .trim()
       .toLowerCase();
@@ -367,18 +467,30 @@ export function resolveWorkerDraft(
     let rationale;
     if (globalEffort === AUTO_EFFORT) {
       const requestedEffort = String(draft.reasoningEffort || '').trim().toLowerCase();
+      const roleOvEffort = getRoleOverrideEffort(
+        getRoleOverride(mergedSettings, role),
+        lockedEntry,
+        catalog,
+      );
       concreteEffort =
-        requestedEffort && requestedEffort !== AUTO_EFFORT
+        roleOvEffort ||
+        (requestedEffort && requestedEffort !== AUTO_EFFORT
           ? pickNearestEffort(lockedEntry, requestedEffort)
-          : pickEffortForRole(lockedEntry, { role, complexity });
+          : pickEffortForRole(lockedEntry, { role, complexity }));
       rationale =
         draft.rationale ||
-        `Global locked model (${lockedEntry.displayName}), agent-selected effort (${concreteEffort})`;
+        (fellBack
+          ? `Fallback from missing global model "${mergedSettings.defaultCodexModel}" -> ${lockedEntry.displayName}, effort=${concreteEffort}`
+          : roleOvEffort
+            ? `Global locked model (${lockedEntry.displayName}), role override effort (${concreteEffort})`
+            : `Global locked model (${lockedEntry.displayName}), agent-selected effort (${concreteEffort})`);
     } else {
       concreteEffort = pickNearestEffort(lockedEntry, globalEffort);
       rationale =
         draft.rationale ||
-        `Global locked (${lockedEntry.displayName} / ${concreteEffort})`;
+        (fellBack
+          ? `Fallback from missing global model "${mergedSettings.defaultCodexModel}" -> ${lockedEntry.displayName} / ${concreteEffort}`
+          : `Global locked (${lockedEntry.displayName} / ${concreteEffort})`);
     }
 
     const tier = resolveServiceTierSafe(
@@ -386,23 +498,31 @@ export function resolveWorkerDraft(
       draft.serviceTier || mergedSettings.defaultCodexServiceTier,
     );
 
+    const worker = {
+      name,
+      role,
+      complexity,
+      model: lockedEntry.slug,
+      modelDisplayName: lockedEntry.displayName,
+      modelGroup: lockedEntry.visibility === 'hide' ? 'Hidden / Special' : 'Codex',
+      reasoningEffort: concreteEffort,
+      serviceTier: tier,
+      workspace,
+      sandbox,
+      ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
+      task: String(draft.task || draft.brief || '').trim(),
+      rationale,
+    };
+    if (fallbackNotice) {
+      worker.fallbackNotice = fallbackNotice;
+      worker.warnings = [...warnings];
+    }
+
     return {
       ok: true,
-      worker: {
-        name,
-        role,
-        complexity,
-        model: lockedEntry.slug,
-        modelDisplayName: lockedEntry.displayName,
-        modelGroup: lockedEntry.visibility === 'hide' ? 'Hidden / Special' : 'Codex',
-        reasoningEffort: concreteEffort,
-        serviceTier: tier,
-        workspace,
-        sandbox,
-        ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
-        task: String(draft.task || draft.brief || '').trim(),
-        rationale,
-      },
+      worker,
+      warnings,
+      fallbackNotice,
     };
   }
 
@@ -463,18 +583,24 @@ export function resolveWorkerDraft(
             draft.rationale ||
             `User-selected Codex model (${validated.normalized.modelDisplayName})`,
         },
+        warnings: [],
+        fallbackNotice: null,
       };
     }
 
-    // agent_auto mode: enforce allowedPool whitelist + per-model effort lock
+    // agent_auto mode: enforce allowedPool whitelist + per-model / roleOverride effort precedence
     if (modelEntry && (!allowedSlugSet?.size || allowedSlugSet.has(modelEntry.slug))) {
-      const { effort: concreteEffort, locked: effortLocked } =
-        resolveEffortForAgentModel(modelEntry, {
-          role,
-          complexity,
-          requestedEffort: draft.reasoningEffort,
-          settings: mergedSettings,
-        });
+      const {
+        effort: concreteEffort,
+        locked: effortLocked,
+        source: effortSource,
+      } = resolveEffortForAgentModel(modelEntry, {
+        role,
+        complexity,
+        requestedEffort: draft.reasoningEffort,
+        settings: mergedSettings,
+        catalog,
+      });
 
       const validated = validateCodexSelection(catalog, {
         model: modelEntry.slug,
@@ -496,11 +622,16 @@ export function resolveWorkerDraft(
           sandbox,
           ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
           task: String(draft.task || draft.brief || '').trim(),
-          rationale: effortLocked
-            ? `Agent-selected Codex model (${validated.normalized.modelDisplayName}, fixed effort=${validated.normalized.reasoningEffort})`
-            : draft.rationale ||
-              `Agent-selected Codex model (${validated.normalized.modelDisplayName})`,
+          rationale:
+            effortSource === 'role_override'
+              ? `Agent-selected Codex model (${validated.normalized.modelDisplayName}, role override effort=${validated.normalized.reasoningEffort})`
+              : effortLocked
+                ? `Agent-selected Codex model (${validated.normalized.modelDisplayName}, fixed effort=${validated.normalized.reasoningEffort})`
+                : draft.rationale ||
+                  `Agent-selected Codex model (${validated.normalized.modelDisplayName})`,
         },
+        warnings: [],
+        fallbackNotice: null,
       };
     }
 
@@ -514,13 +645,17 @@ export function resolveWorkerDraft(
         allowedModels: allowedPoolInfo.models,
       });
       const pickedEntry = findCodexModel(catalog, constrained.model);
-      const { effort: finalEffort, locked: effortLocked } =
-        resolveEffortForAgentModel(pickedEntry, {
-          role,
-          complexity,
-          requestedEffort: draft.reasoningEffort,
-          settings: mergedSettings,
-        });
+      const {
+        effort: finalEffort,
+        locked: effortLocked,
+        source: effortSource,
+      } = resolveEffortForAgentModel(pickedEntry, {
+        role,
+        complexity,
+        requestedEffort: draft.reasoningEffort,
+        settings: mergedSettings,
+        catalog,
+      });
 
       return {
         ok: true,
@@ -540,8 +675,16 @@ export function resolveWorkerDraft(
           sandbox,
           ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
           task: String(draft.task || draft.brief || '').trim(),
-          rationale: `Constrained to user whitelist (requested "${draft.model}" outside allowed pool -> ${constrained.modelDisplayName}${effortLocked ? `, fixed effort=${finalEffort}` : ''})`,
+          rationale: `Constrained to user whitelist (requested "${draft.model}" outside allowed pool -> ${constrained.modelDisplayName}${
+            effortSource === 'role_override'
+              ? `, role override effort=${finalEffort}`
+              : effortLocked
+                ? `, fixed effort=${finalEffort}`
+                : ''
+          })`,
         },
+        warnings: [],
+        fallbackNotice: null,
       };
     }
 
@@ -561,13 +704,17 @@ export function resolveWorkerDraft(
     allowedModels: allowedPoolInfo?.models || null,
   });
   const pickedEntry = findCodexModel(catalog, autoPicked.model);
-  const { effort: finalEffort, locked: effortLocked } =
-    resolveEffortForAgentModel(pickedEntry, {
-      role,
-      complexity,
-      requestedEffort: draft.reasoningEffort,
-      settings: mergedSettings,
-    });
+  const {
+    effort: finalEffort,
+    locked: effortLocked,
+    source: effortSource,
+  } = resolveEffortForAgentModel(pickedEntry, {
+    role,
+    complexity,
+    requestedEffort: draft.reasoningEffort,
+    settings: mergedSettings,
+    catalog,
+  });
 
   return {
     ok: true,
@@ -587,9 +734,14 @@ export function resolveWorkerDraft(
       sandbox,
       ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
       task: String(draft.task || draft.brief || '').trim(),
-      rationale: effortLocked
-        ? `${draft.rationale || autoPicked.rationale} (fixed effort=${finalEffort})`
-        : draft.rationale || autoPicked.rationale,
+      rationale:
+        effortSource === 'role_override'
+          ? draft.rationale || autoPicked.rationale
+          : effortLocked
+            ? `${draft.rationale || autoPicked.rationale} (fixed effort=${finalEffort})`
+            : draft.rationale || autoPicked.rationale,
     },
+    warnings: [],
+    fallbackNotice: null,
   };
 }

@@ -36,6 +36,28 @@ export function classifyAskQuestionAnswer(rawAnswer) {
   return null;
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function payloadMentionsPlanId(source, planId) {
+  const pid = String(planId || '').trim();
+  if (!pid || !source) return false;
+  let text = '';
+  if (typeof source === 'string') {
+    text = source;
+  } else {
+    try {
+      text = JSON.stringify(source);
+    } catch {
+      return false;
+    }
+  }
+  if (!text.includes(pid)) return false;
+  const re = new RegExp(`(?<![a-zA-Z0-9_-])${escapeRegExp(pid)}(?![a-zA-Z0-9_-])`);
+  return re.test(text);
+}
+
 export function extractAnswerFromEntry(entry) {
   if (!entry || typeof entry !== 'object') return null;
   const text =
@@ -45,16 +67,22 @@ export function extractAnswerFromEntry(entry) {
         ? entry.output
         : typeof entry.result === 'string'
           ? entry.result
-          : '';
+          : typeof entry.tool_response === 'string'
+            ? entry.tool_response
+            : typeof entry.toolResponse === 'string'
+              ? entry.toolResponse
+              : '';
   if (!text) return null;
 
-  const match = text.match(/(?:^|\r?\n)A1:\s*([\s\S]*?)(?=\r?\nA2:|$)/);
+  const match = text.match(
+    /(?:^|\r?\n)A1:\s*([\s\S]*?)(?=\r?\n[ \t]*(?:A\d+:|Q\d+:|Completed At:|Created At:)|$)/i,
+  );
   if (!match) return null;
 
   const answer = match[1].trim();
   if (!answer) return null;
 
-  // Extract Completed At (if present) and created_at for chronological gating
+  // Extract Completed At (if present) and created_at for informational metadata
   let completedMs = NaN;
   const completedMatches = [...text.matchAll(/^Completed At:\s*(.+)$/gm)];
   if (completedMatches.length > 0) {
@@ -75,7 +103,10 @@ export function extractAnswerFromEntry(entry) {
         ? entry.stepIdx
         : null;
 
-  return { answer, stepIndex, effectiveMs };
+  const toolCallId =
+    entry.tool_call_id || entry.toolCallId || entry.call_id || null;
+
+  return { answer, rawText: text, entry, stepIndex, toolCallId, effectiveMs };
 }
 
 function readTailLines(filePath, maxBytes = TAIL_BYTES) {
@@ -107,50 +138,96 @@ function readTailLines(filePath, maxBytes = TAIL_BYTES) {
 }
 
 /**
- * Scan the tail of transcript.jsonl for the matching ask_question A1 answer.
- * - Priority 1: exact step_index === stepIdx (PostToolUse)
- * - Priority 2: latest A1 answer chronologically after plan.createdAt (with 2s tolerance
- *   for second-level transcript timestamps and same-batch codex_plan_create + ask_question)
+ * Scan the tail of transcript.jsonl for an ask_question A1 answer that explicitly
+ * references `planId` in its question/answer payload (or paired tool-call entry for the
+ * exact same step_index / tool_call_id).
+ * Never uses loose time-window matching so unrelated ask_question prompts cannot
+ * approve or cancel a pending Codex Swarm plan.
  */
-export function findLatestAnswerInTranscript(transcriptPath, { stepIdx = null, planCreatedAt = '' } = {}) {
+export function findLatestAnswerInTranscript(
+  transcriptPath,
+  { stepIdx = null, planId = '', payloadContext = null } = {},
+) {
+  const cleanPlanId = String(planId || '').trim();
+  if (!cleanPlanId) return null;
   if (!transcriptPath || !fs.existsSync(transcriptPath)) return null;
 
   const lines = readTailLines(transcriptPath);
   const parsedEntries = [];
+  const entriesByStep = new Map();
+  const entriesByCallId = new Map();
+
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim();
     if (!line || line[0] !== '{') continue;
-    // Fast substring pre-filter before JSON.parse
-    if (!line.includes('A1:')) continue;
+    let obj;
     try {
-      const obj = JSON.parse(line);
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!obj || typeof obj !== 'object') continue;
+
+    const objStep =
+      typeof obj.step_index === 'number'
+        ? obj.step_index
+        : typeof obj.stepIdx === 'number'
+          ? obj.stepIdx
+          : null;
+    if (objStep !== null) {
+      let list = entriesByStep.get(objStep);
+      if (!list) {
+        list = [];
+        entriesByStep.set(objStep, list);
+      }
+      list.push(obj);
+    }
+    const callId = obj.tool_call_id || obj.toolCallId || obj.call_id || null;
+    if (callId) {
+      let list = entriesByCallId.get(callId);
+      if (!list) {
+        list = [];
+        entriesByCallId.set(callId, list);
+      }
+      list.push(obj);
+    }
+
+    if (line.includes('A1:')) {
       const info = extractAnswerFromEntry(obj);
       if (info) parsedEntries.push(info);
-    } catch {
-      // skip malformed line
     }
   }
 
   if (parsedEntries.length === 0) return null;
 
-  // Priority 1: exact stepIdx match from PostToolUse
+  const matchesPlanReference = (candidate, allowPayloadContext = false) => {
+    if (payloadMentionsPlanId(candidate.entry, cleanPlanId)) return true;
+    if (candidate.stepIndex !== null) {
+      const paired = entriesByStep.get(candidate.stepIndex) || [];
+      if (paired.some((p) => payloadMentionsPlanId(p, cleanPlanId))) return true;
+    }
+    if (candidate.toolCallId) {
+      const paired = entriesByCallId.get(candidate.toolCallId) || [];
+      if (paired.some((p) => payloadMentionsPlanId(p, cleanPlanId))) return true;
+    }
+    if (allowPayloadContext && payloadContext && payloadMentionsPlanId(payloadContext, cleanPlanId)) {
+      return true;
+    }
+    return false;
+  };
+
+  // When PostToolUse provides stepIdx, match ONLY that exact step (never fall back to other steps)
   if (typeof stepIdx === 'number' && Number.isFinite(stepIdx)) {
     const exact = parsedEntries.find((e) => e.stepIndex === stepIdx);
-    if (exact) return exact;
+    if (!exact) return null;
+    return matchesPlanReference(exact, true) ? exact : null;
   }
 
-  // Priority 2: latest answer occurring at/after plan creation (2s floor for second truncation)
-  const planCreatedMs = Date.parse(planCreatedAt || '');
+  // Without stepIdx, accept ONLY an answer entry whose question/answer explicitly references planId
   for (const candidate of parsedEntries) {
-    if (Number.isFinite(planCreatedMs) && Number.isFinite(candidate.effectiveMs)) {
-      if (candidate.effectiveMs >= planCreatedMs - 2000) {
-        return candidate;
-      }
-      // Entries are reverse-chronological; older ones won't match
-      break;
+    if (matchesPlanReference(candidate, false)) {
+      return candidate;
     }
-    // If no timestamps exist on entry or plan, take the most recent A1 entry
-    return candidate;
   }
 
   return null;
@@ -183,10 +260,27 @@ export function syncApprovalFromHookPayload(payload, { dataDir } = {}) {
       ? rawStepIdx
       : null;
 
-  const found = findLatestAnswerInTranscript(transcriptPath, {
+  const payloadContext = {
+    tool_input: payload.tool_input ?? payload.toolInput ?? payload.input ?? null,
+    arguments: payload.arguments ?? null,
+    question: payload.question ?? null,
+    questions: payload.questions ?? null,
+    tool_response: payload.tool_response ?? payload.toolResponse ?? null,
+    output: payload.output ?? null,
+    result: payload.result ?? null,
+    content: payload.content ?? null,
+  };
+
+  let found = findLatestAnswerInTranscript(transcriptPath, {
     stepIdx,
-    planCreatedAt: plan.createdAt,
+    planId: plan.id,
+    payloadContext,
   });
+
+  if (!found && payloadMentionsPlanId(payloadContext, plan.id)) {
+    found = extractAnswerFromEntry(payload);
+  }
+
   if (!found) {
     return { changed: false, reason: 'no_matching_answer', planId: plan.id };
   }
