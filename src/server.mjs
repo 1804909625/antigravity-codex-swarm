@@ -184,7 +184,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '1.3.1',
+    version: '1.3.2',
   });
 
   function getCatalog(includeHidden) {

@@ -6,7 +6,27 @@
         "${PLUGIN_ROOT}/src/server.mjs",
         "--data-dir=${PLUGIN_DATA}",
         "--plugin-root=${PLUGIN_ROOT}"
-      ]
+      ],
+      "tools": {
+        "codex_list_models": {
+          "eager": true
+        },
+        "codex_plan_create": {
+          "eager": true
+        },
+        "codex_plan_approve": {
+          "eager": true
+        },
+        "codex_prepare_swarm_briefs": {
+          "eager": true
+        },
+        "open_codex_swarm_panel": {
+          "eager": true
+        },
+        "codex_worker_status": {
+          "eager": true
+        }
+      }
     }
   }
 }

@@ -11,7 +11,7 @@ import {
 } from './i18n.js';
 import { applyThemeToDocument } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '1.3.1' }, {});
+const app = new App({ name: 'Codex Swarm', version: '1.3.2' }, {});
 
 const FALLBACK_NATIVE_MODELS = [
   { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'extra'], hasEfforts: true },
@@ -150,28 +150,36 @@ function mountShellOnce() {
           <div id="models-groups-list"></div>
         </div>
 
-        <div class="shell-card" id="shell-card">
-          <div class="shell-card-head">
-            <span class="shell-card-title" id="shell-card-title"></span>
-            <span class="help-wrap">
-              <button type="button" class="help-trigger" id="shell-help-btn">?</button>
-              <div class="help-popover" role="tooltip">
-                <div class="help-popover-title" id="shell-help-title"></div>
-                <div id="shell-help-body"></div>
-              </div>
+        <details class="shell-card" id="shell-card">
+          <summary class="shell-card-head">
+            <span class="shell-card-left truncate">
+              <span class="shell-caret" aria-hidden="true">▸</span>
+              <span class="shell-card-title truncate" id="shell-card-title"></span>
             </span>
-          </div>
-          <div class="shell-card-controls">
-            <div class="shell-field">
-              <label class="shell-field-label" for="set-shell-model" id="lbl-shell-model"></label>
-              <select id="set-shell-model" data-busy-lock="1"></select>
+            <span class="shell-card-right">
+              <span class="tiny mono shell-summary truncate" id="shell-summary"></span>
+              <span class="help-wrap" id="shell-help-wrap">
+                <button type="button" class="help-trigger" id="shell-help-btn">?</button>
+                <div class="help-popover" role="tooltip">
+                  <div class="help-popover-title" id="shell-help-title"></div>
+                  <div id="shell-help-body"></div>
+                </div>
+              </span>
+            </span>
+          </summary>
+          <div class="shell-card-body">
+            <div class="shell-card-controls">
+              <div class="shell-field">
+                <label class="shell-field-label" for="set-shell-model" id="lbl-shell-model"></label>
+                <select id="set-shell-model" data-busy-lock="1"></select>
+              </div>
+              <div class="shell-field">
+                <label class="shell-field-label" for="set-shell-effort" id="lbl-shell-effort"></label>
+                <select id="set-shell-effort" data-busy-lock="1"></select>
+              </div>
             </div>
-            <div class="shell-field">
-              <label class="shell-field-label" for="set-shell-effort" id="lbl-shell-effort"></label>
-              <select id="set-shell-effort" data-busy-lock="1"></select>
-            </div>
           </div>
-        </div>
+        </details>
       </div>
 
       <div id="view-swarm" hidden>
@@ -214,7 +222,10 @@ function mountShellOnce() {
   dom.modelsEmpty = document.getElementById('models-empty');
   dom.modelsSurface = document.getElementById('models-surface');
   dom.modelsGroupsList = document.getElementById('models-groups-list');
+  dom.shellCard = document.getElementById('shell-card');
   dom.shellCardTitle = document.getElementById('shell-card-title');
+  dom.shellSummary = document.getElementById('shell-summary');
+  dom.shellHelpWrap = document.getElementById('shell-help-wrap');
   dom.shellHelpBtn = document.getElementById('shell-help-btn');
   dom.shellHelpTitle = document.getElementById('shell-help-title');
   dom.shellHelpBody = document.getElementById('shell-help-body');
@@ -279,6 +290,25 @@ function mountShellOnce() {
       state.tab = btn.dataset.tab;
       patchTabVisibility();
     });
+  });
+
+  // Prevent clicking/activating '?' tooltip inside <summary> from toggling <details>
+  dom.shellHelpWrap.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+
+  dom.shellHelpBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dom.shellHelpBtn.focus();
+  });
+
+  dom.shellHelpBtn.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   });
 
   dom.shellModelSelect.addEventListener('change', () => {
@@ -488,6 +518,15 @@ function patchPolicyAndShell() {
   }
   dom.shellEffortSelect.dataset.lockedDisabled = isSingleTier ? '1' : '0';
   dom.shellEffortSelect.disabled = isSingleTier || state.busy;
+
+  const shellEffLabel = formatShellEffortLabel(loc, activeEffort);
+  const shellSummaryText = isSingleTier
+    ? activeEntry.name
+    : `${activeEntry.name} · ${shellEffLabel}`;
+  if (dom.shellSummary.textContent !== shellSummaryText) {
+    dom.shellSummary.textContent = shellSummaryText;
+  }
+  dom.shellSummary.title = `${activeEntry.name} · ${shellEffLabel}`;
 }
 
 // Single unified visible group + single collapsed hidden group (keyed incremental DOM diff)
