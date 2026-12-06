@@ -11,7 +11,7 @@ import {
 } from './i18n.js';
 import { applyThemeToDocument } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '1.5.0' }, {});
+const app = new App({ name: 'Codex Swarm', version: '1.5.1' }, {});
 
 const FALLBACK_NATIVE_MODELS = [
   { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'extra'], hasEfforts: true },
@@ -29,8 +29,16 @@ const state = {
   expandedLogs: new Set(),
   busy: false,
   pollTimer: null,
-  toastTimer: null,
+  toasts: [],
   mounted: false,
+};
+
+const MAX_ACTIVE_TOASTS = 2;
+const TOAST_ICONS = {
+  success: '✓',
+  info: '●',
+  warn: '!',
+  error: '×',
 };
 
 const dom = {};
@@ -39,23 +47,140 @@ function getLocale() {
   return normalizeLocale(state.dashboard?.settings?.locale);
 }
 
-function showToast(msg, isError = false) {
-  if (!dom.toast) return;
-  if (state.toastTimer) {
-    clearTimeout(state.toastTimer);
-    state.toastTimer = null;
+function dismissToast(entry) {
+  if (!entry || entry.leaving) return;
+  entry.leaving = true;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
   }
-  if (!msg) {
-    dom.toast.hidden = true;
-    dom.toast.textContent = '';
+  const idx = state.toasts.indexOf(entry);
+  if (idx !== -1) state.toasts.splice(idx, 1);
+
+  const el = entry.el;
+  if (!el || !el.isConnected) return;
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (entry.cleanupTimer) {
+      clearTimeout(entry.cleanupTimer);
+      entry.cleanupTimer = null;
+    }
+    el.remove();
+  };
+
+  el.addEventListener('animationend', cleanup, { once: true });
+  entry.cleanupTimer = setTimeout(cleanup, 240);
+  el.classList.add('is-leaving');
+}
+
+function scheduleToastDismiss(entry, ms) {
+  if (entry.leaving) return;
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.remainingMs = Math.max(150, ms);
+  entry.startedAt = Date.now();
+  entry.timer = setTimeout(() => dismissToast(entry), entry.remainingMs);
+}
+
+function showToast(msg, toneOrIsError = 'success') {
+  if (!dom.toastLayer) return;
+  const text = String(msg || '').trim();
+  if (!text) return;
+
+  const tone =
+    toneOrIsError === true
+      ? 'error'
+      : toneOrIsError === false || !toneOrIsError
+        ? 'success'
+        : ['success', 'info', 'warn', 'error'].includes(toneOrIsError)
+          ? toneOrIsError
+          : 'success';
+  const durationMs = tone === 'error' ? 3800 : 2200;
+
+  // Coalesce identical active toast by resetting its timer & countdown hairline
+  const existing = state.toasts.find(
+    (item) => !item.leaving && item.tone === tone && item.text === text,
+  );
+  if (existing) {
+    existing.el.classList.remove('is-paused');
+    existing.el.style.setProperty('--toast-duration', `${durationMs}ms`);
+    const bar = existing.el.querySelector('.toast-progress');
+    if (bar) {
+      bar.style.animation = 'none';
+      void bar.offsetWidth;
+      bar.style.animation = '';
+    }
+    scheduleToastDismiss(existing, durationMs);
     return;
   }
-  dom.toast.textContent = msg;
-  dom.toast.className = `toast${isError ? ' error' : ''}`;
-  dom.toast.hidden = false;
-  state.toastTimer = setTimeout(() => {
-    if (dom.toast) dom.toast.hidden = true;
-  }, 3200);
+
+  // Enforce max 2 active toasts so rapid clicks smoothly evict the oldest
+  while (state.toasts.length >= MAX_ACTIVE_TOASTS) {
+    dismissToast(state.toasts[0]);
+  }
+
+  const el = document.createElement('div');
+  el.className = `toast-pill tone-${tone}`;
+  el.setAttribute('role', tone === 'error' || tone === 'warn' ? 'alert' : 'status');
+  el.style.setProperty('--toast-duration', `${durationMs}ms`);
+
+  const iconEl = document.createElement('span');
+  iconEl.className = 'toast-icon';
+  iconEl.setAttribute('aria-hidden', 'true');
+  iconEl.textContent = TOAST_ICONS[tone] || '✓';
+
+  const msgEl = document.createElement('span');
+  msgEl.className = 'toast-msg';
+  msgEl.textContent = text;
+
+  const barEl = document.createElement('span');
+  barEl.className = 'toast-progress';
+  barEl.setAttribute('aria-hidden', 'true');
+
+  el.append(iconEl, msgEl, barEl);
+
+  const entry = {
+    el,
+    tone,
+    text,
+    timer: null,
+    cleanupTimer: null,
+    startedAt: Date.now(),
+    remainingMs: durationMs,
+    paused: false,
+    leaving: false,
+  };
+
+  el.addEventListener('click', () => {
+    dismissToast(entry);
+  });
+
+  el.addEventListener('mouseenter', () => {
+    if (entry.leaving || entry.paused) return;
+    entry.paused = true;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    entry.remainingMs = Math.max(
+      200,
+      entry.remainingMs - (Date.now() - entry.startedAt),
+    );
+    el.classList.add('is-paused');
+  });
+
+  el.addEventListener('mouseleave', () => {
+    if (entry.leaving || !entry.paused) return;
+    entry.paused = false;
+    el.classList.remove('is-paused');
+    scheduleToastDismiss(entry, entry.remainingMs);
+  });
+
+  state.toasts.push(entry);
+  dom.toastLayer.appendChild(el);
+  scheduleToastDismiss(entry, durationMs);
 }
 
 function setBusy(flag) {
@@ -134,8 +259,6 @@ function mountShellOnce() {
         </div>
       </div>
 
-      <div class="toast" id="toast-slot" hidden></div>
-
       <div class="tabs-row">
         <div class="subtabs" role="tablist">
           <button type="button" class="subtab-btn active" role="tab" aria-selected="true" data-tab="models" id="tab-models-btn"></button>
@@ -208,6 +331,7 @@ function mountShellOnce() {
         </div>
       </div>
     </div>
+    <div id="toast-layer" class="toast-layer" aria-live="polite" aria-atomic="false"></div>
   `;
 
   dom.shell = document.getElementById('cs-shell');
@@ -220,7 +344,7 @@ function mountShellOnce() {
   dom.lblSelectionMode = document.getElementById('lbl-selection-mode');
   dom.btnSelectionGlobal = document.getElementById('btn-selection-global');
   dom.btnSelectionAgent = document.getElementById('btn-selection-agent');
-  dom.toast = document.getElementById('toast-slot');
+  dom.toastLayer = document.getElementById('toast-layer');
   dom.tabModelsBtn = document.getElementById('tab-models-btn');
   dom.tabWorkersBtn = document.getElementById('tab-workers-btn');
   dom.activeDefaultReadout = document.getElementById('active-default-readout');
@@ -416,7 +540,7 @@ function mountShellOnce() {
     const currentSet = new Set(currentSlugs);
     if (currentSet.has(slug)) {
       if (currentSlugs.length <= 1) {
-        showToast(t(getLocale(), 'toastAgentMinOne'), true);
+        showToast(t(getLocale(), 'toastAgentMinOne'), 'warn');
         return;
       }
       const nextSlugs = currentSlugs.filter((x) => x !== slug);
@@ -957,7 +1081,7 @@ function patchSwarmWorkersIncremental() {
           <span class="tiny truncate w-meta"></span>
           <button type="button" class="btn btn-xs btn-ghost w-log-btn" data-action="toggle-log" hidden></button>
         </div>
-        <div class="toast error w-err" hidden></div>
+        <div class="inline-err w-err" hidden></div>
         <pre class="log-pre w-log-pre" hidden></pre>
       `;
       dom.swarmWorkersList.appendChild(row);

@@ -12,7 +12,7 @@ import {
   renderRosterEditorRows,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm Approval', version: '1.5.0' }, {});
+const app = new App({ name: 'Codex Swarm Approval', version: '1.5.1' }, {});
 
 const state = {
   planId: null,
