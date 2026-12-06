@@ -11,7 +11,7 @@ import {
 } from './i18n.js';
 import { applyThemeToDocument } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '1.5.2' }, {});
+const app = new App({ name: 'Codex Swarm', version: '1.5.3' }, {});
 
 const FALLBACK_NATIVE_MODELS = [
   { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'extra'], hasEfforts: true },
@@ -27,10 +27,14 @@ const state = {
   boundPlanId: null,
   dashboard: null,
   expandedLogs: new Set(),
+  openGroups: new Set(['__visible__']),
+  shellOpen: false,
   busy: false,
   pollTimer: null,
   toasts: [],
   lastSelectionMode: null,
+  lastTab: null,
+  lastShellSummary: null,
   mounted: false,
 };
 
@@ -268,7 +272,7 @@ function mountShellOnce() {
         <span class="tiny mono readout-text" id="active-default-readout"></span>
       </div>
 
-      <div id="view-models">
+      <div id="view-models" class="tab-panel">
         <div class="surface empty-box" id="models-empty"></div>
         <div class="surface" id="models-surface" hidden>
           <div class="pool-bar-wrap" id="agent-pool-wrap" aria-hidden="true">
@@ -285,14 +289,14 @@ function mountShellOnce() {
           <div id="models-groups-list" data-selection-mode="global_fixed"></div>
         </div>
 
-        <details class="shell-card" id="shell-card">
-          <summary class="shell-card-head">
+        <div class="shell-card" id="shell-card">
+          <div class="shell-card-head" id="shell-card-head" role="button" tabindex="0" aria-expanded="false">
             <span class="shell-card-left truncate">
               <span class="shell-caret" aria-hidden="true">▸</span>
               <span class="shell-card-title truncate" id="shell-card-title"></span>
             </span>
             <span class="shell-card-right">
-              <span class="tiny mono shell-summary truncate" id="shell-summary"></span>
+              <span class="tiny mono shell-summary readout-text truncate" id="shell-summary"></span>
               <span class="help-wrap" id="shell-help-wrap">
                 <button type="button" class="help-trigger" id="shell-help-btn">?</button>
                 <div class="help-popover" role="tooltip">
@@ -301,23 +305,27 @@ function mountShellOnce() {
                 </div>
               </span>
             </span>
-          </summary>
-          <div class="shell-card-body">
-            <div class="shell-card-controls">
-              <div class="shell-field">
-                <label class="shell-field-label" for="set-shell-model" id="lbl-shell-model"></label>
-                <select id="set-shell-model" data-busy-lock="1"></select>
-              </div>
-              <div class="shell-field">
-                <label class="shell-field-label" for="set-shell-effort" id="lbl-shell-effort"></label>
-                <select id="set-shell-effort" data-busy-lock="1"></select>
+          </div>
+          <div class="collapse-wrap" id="shell-collapse-wrap" aria-hidden="true">
+            <div class="collapse-inner">
+              <div class="shell-card-body">
+                <div class="shell-card-controls">
+                  <div class="shell-field">
+                    <label class="shell-field-label" for="set-shell-model" id="lbl-shell-model"></label>
+                    <select id="set-shell-model" data-busy-lock="1" tabindex="-1"></select>
+                  </div>
+                  <div class="shell-field">
+                    <label class="shell-field-label" for="set-shell-effort" id="lbl-shell-effort"></label>
+                    <select id="set-shell-effort" data-busy-lock="1" tabindex="-1"></select>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
-        </details>
+        </div>
       </div>
 
-      <div id="view-swarm" hidden>
+      <div id="view-swarm" class="tab-panel" hidden>
         <div class="surface empty-box" id="swarm-empty">
           <div id="swarm-empty-title"></div>
           <div class="tiny" id="swarm-empty-hint" style="margin-top:4px;"></div>
@@ -364,6 +372,8 @@ function mountShellOnce() {
   dom.agentPoolHint = document.getElementById('agent-pool-hint');
   dom.modelsGroupsList = document.getElementById('models-groups-list');
   dom.shellCard = document.getElementById('shell-card');
+  dom.shellCardHead = document.getElementById('shell-card-head');
+  dom.shellCollapseWrap = document.getElementById('shell-collapse-wrap');
   dom.shellCardTitle = document.getElementById('shell-card-title');
   dom.shellSummary = document.getElementById('shell-summary');
   dom.shellHelpWrap = document.getElementById('shell-help-wrap');
@@ -393,6 +403,9 @@ function mountShellOnce() {
   });
 
   dom.btnRefresh.addEventListener('click', () => {
+    dom.btnRefresh.classList.remove('is-spinning');
+    void dom.btnRefresh.offsetWidth;
+    dom.btnRefresh.classList.add('is-spinning');
     loadState(false);
   });
 
@@ -433,7 +446,29 @@ function mountShellOnce() {
     });
   });
 
-  // Prevent clicking/activating '?' tooltip inside <summary> from toggling <details>
+  const toggleShellCard = () => {
+    state.shellOpen = !state.shellOpen;
+    dom.shellCard.classList.toggle('is-open', state.shellOpen);
+    dom.shellCardHead.setAttribute('aria-expanded', state.shellOpen ? 'true' : 'false');
+    dom.shellCollapseWrap.classList.toggle('is-open', state.shellOpen);
+    dom.shellCollapseWrap.setAttribute('aria-hidden', state.shellOpen ? 'false' : 'true');
+    dom.shellModelSelect.tabIndex = state.shellOpen ? 0 : -1;
+    dom.shellEffortSelect.tabIndex = state.shellOpen ? 0 : -1;
+  };
+
+  dom.shellCardHead.addEventListener('click', () => {
+    toggleShellCard();
+  });
+
+  dom.shellCardHead.addEventListener('keydown', (e) => {
+    if (e.target !== dom.shellCardHead) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      toggleShellCard();
+    }
+  });
+
+  // Prevent clicking/activating '?' tooltip inside header from toggling shell card
   dom.shellHelpWrap.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -567,6 +602,24 @@ function mountShellOnce() {
   };
 
   dom.modelsGroupsList.addEventListener('click', (e) => {
+    const groupHead = e.target.closest('button.group-acc-head');
+    if (groupHead) {
+      const groupEl = groupHead.closest('.group-acc');
+      const gKey = groupEl?.dataset?.groupKey;
+      if (gKey) {
+        if (state.openGroups.has(gKey)) state.openGroups.delete(gKey);
+        else state.openGroups.add(gKey);
+        const isOpen = state.openGroups.has(gKey);
+        groupEl.classList.toggle('is-open', isOpen);
+        groupHead.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+        const wrap = groupEl.querySelector('.collapse-wrap');
+        if (wrap) {
+          wrap.classList.toggle('is-open', isOpen);
+          wrap.setAttribute('aria-hidden', isOpen ? 'false' : 'true');
+        }
+      }
+      return;
+    }
     if (state.busy) return;
     const effBtn = e.target.closest('button[data-action="pick-effort"]');
     if (effBtn && !effBtn.disabled && !effBtn.classList.contains('is-readonly')) {
@@ -676,6 +729,9 @@ function getEffectiveAgentAllowedSet() {
 
 function patchTabVisibility() {
   if (!state.mounted) return;
+  const tabChanged = state.lastTab !== null && state.lastTab !== state.tab;
+  state.lastTab = state.tab;
+
   dom.shell.querySelectorAll('[data-tab]').forEach((btn) => {
     const active = btn.dataset.tab === state.tab;
     btn.classList.toggle('active', active);
@@ -683,6 +739,13 @@ function patchTabVisibility() {
   });
   dom.viewModels.hidden = state.tab !== 'models';
   dom.viewSwarm.hidden = state.tab !== 'swarm';
+
+  if (tabChanged) {
+    const activePanel = state.tab === 'models' ? dom.viewModels : dom.viewSwarm;
+    activePanel.classList.remove('is-entering');
+    void activePanel.offsetWidth;
+    activePanel.classList.add('is-entering');
+  }
 }
 
 function patchPolicyAndShell() {
@@ -797,8 +860,16 @@ function patchPolicyAndShell() {
   const shellSummaryText = isSingleTier
     ? activeEntry.name
     : `${activeEntry.name} · ${shellEffLabel}`;
+  const shellSummaryChanged =
+    state.lastShellSummary !== null && state.lastShellSummary !== shellSummaryText;
+  state.lastShellSummary = shellSummaryText;
   if (dom.shellSummary.textContent !== shellSummaryText) {
     dom.shellSummary.textContent = shellSummaryText;
+  }
+  if (shellSummaryChanged) {
+    dom.shellSummary.classList.remove('is-switching');
+    void dom.shellSummary.offsetWidth;
+    dom.shellSummary.classList.add('is-switching');
   }
   dom.shellSummary.title = `${activeEntry.name} · ${shellEffLabel}`;
 }
@@ -879,27 +950,34 @@ function patchModelsIncremental() {
     const gKey = g.hidden ? '__hidden__' : '__visible__';
     keepGroupKeys.add(gKey);
 
-    let details = existingGroups.get(gKey);
-    if (!details) {
-      details = document.createElement('details');
-      details.className = 'group-acc';
-      details.dataset.groupKey = gKey;
-      if (!g.hidden) details.open = true;
-      details.innerHTML = `
-        <summary>
-          <span class="group-title-text"></span>
+    let groupEl = existingGroups.get(gKey);
+    if (!groupEl) {
+      const isOpen = state.openGroups.has(gKey);
+      groupEl = document.createElement('div');
+      groupEl.className = `group-acc${isOpen ? ' is-open' : ''}`;
+      groupEl.dataset.groupKey = gKey;
+      groupEl.innerHTML = `
+        <button type="button" class="group-acc-head" aria-expanded="${isOpen ? 'true' : 'false'}">
+          <span class="group-head-left">
+            <span class="group-caret" aria-hidden="true">▸</span>
+            <span class="group-title-text"></span>
+          </span>
           <span class="chip group-count-chip"></span>
-        </summary>
-        <div class="group-rows"></div>
+        </button>
+        <div class="collapse-wrap${isOpen ? ' is-open' : ''}" aria-hidden="${isOpen ? 'false' : 'true'}">
+          <div class="collapse-inner">
+            <div class="group-rows"></div>
+          </div>
+        </div>
       `;
-      dom.modelsGroupsList.appendChild(details);
+      dom.modelsGroupsList.appendChild(groupEl);
     }
 
     const titleText = g.hidden ? t(loc, 'groupHidden') : t(loc, 'groupVisible');
-    const titleEl = details.querySelector('.group-title-text');
+    const titleEl = groupEl.querySelector('.group-title-text');
     if (titleEl.textContent !== titleText) titleEl.textContent = titleText;
 
-    const countEl = details.querySelector('.group-count-chip');
+    const countEl = groupEl.querySelector('.group-count-chip');
     const selectedInGroup = isAgentMode
       ? g.models.filter((m) => allowedSet.has(m.slug)).length
       : 0;
@@ -910,7 +988,7 @@ function patchModelsIncremental() {
     if (countEl.textContent !== countText) countEl.textContent = countText;
     countEl.classList.toggle('ok', isAgentMode && selectedInGroup > 0);
 
-    const rowsHost = details.querySelector('.group-rows');
+    const rowsHost = groupEl.querySelector('.group-rows');
     rowsHost.setAttribute('role', isAgentMode ? 'group' : 'radiogroup');
     const existingRows = new Map();
     for (const row of rowsHost.children) {
@@ -1109,7 +1187,11 @@ function patchSwarmWorkersIncremental() {
           <button type="button" class="btn btn-xs btn-ghost w-log-btn" data-action="toggle-log" hidden></button>
         </div>
         <div class="inline-err w-err" hidden></div>
-        <pre class="log-pre w-log-pre" hidden></pre>
+        <div class="collapse-wrap w-log-wrap" aria-hidden="true">
+          <div class="collapse-inner">
+            <pre class="log-pre w-log-pre"></pre>
+          </div>
+        </div>
       `;
       dom.swarmWorkersList.appendChild(row);
     }
@@ -1154,9 +1236,12 @@ function patchSwarmWorkersIncremental() {
     errEl.hidden = !st?.error;
     if (st?.error && errEl.textContent !== st.error) errEl.textContent = st.error;
 
+    const logWrap = row.querySelector('.w-log-wrap');
     const preEl = row.querySelector('.w-log-pre');
-    preEl.hidden = !(logOpen && eventsText);
-    if (logOpen && eventsText && preEl.textContent !== eventsText) {
+    const showLog = Boolean(logOpen && eventsText);
+    logWrap.classList.toggle('is-open', showLog);
+    logWrap.setAttribute('aria-hidden', showLog ? 'false' : 'true');
+    if (eventsText && preEl.textContent !== eventsText) {
       const wasAtBottom =
         preEl.scrollTop + preEl.clientHeight >= preEl.scrollHeight - 8;
       preEl.textContent = eventsText;

@@ -1,7 +1,7 @@
 {
   "name": "codex-swarm",
   "displayName": "Codex Swarm",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "description": "Layer single-group newest-first local Codex GPT models, dual orthogonal switches (Confirm/Auto approval & Global/Agent model selection), live-saving inline roster cards, strict per-conversation isolation, and bilingual zh-CN/EN UI on top of Antigravity's native Swarm.",
   "author": {
     "name": "1804909625",

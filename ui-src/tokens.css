@@ -1,4 +1,4 @@
-/* Smoked Obsidian & Daylight Crystal optical tokens (v1.5.2) */
+/* Smoked Obsidian & Daylight Crystal optical tokens (v1.5.3) */
 :root {
   color-scheme: dark;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -244,7 +244,29 @@ body {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  transition: background-color 130ms ease, color 130ms ease, border-color 130ms ease;
+  transition:
+    background-color 200ms var(--ease-out),
+    color 180ms ease,
+    border-color 200ms var(--ease-out),
+    box-shadow 200ms var(--ease-out);
+}
+
+.seg-btn::before {
+  content: '✓';
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  max-width: 0;
+  margin-right: -4px;
+  opacity: 0;
+  overflow: hidden;
+  transform: scale(0.45);
+  transition:
+    max-width 200ms var(--ease-out),
+    margin-right 200ms var(--ease-out),
+    opacity 150ms ease,
+    transform 200ms cubic-bezier(0.34, 1.4, 0.64, 1);
 }
 
 .seg-btn:hover:not(:disabled) { color: var(--fg); }
@@ -256,10 +278,10 @@ body {
   box-shadow: var(--specular), 0 1px 3px rgba(0, 0, 0, 0.25);
 }
 .seg-btn.active::before {
-  content: '✓';
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1;
+  max-width: 13px;
+  margin-right: 0;
+  opacity: 1;
+  transform: scale(1);
 }
 
 .icon-btn {
@@ -275,9 +297,16 @@ body {
   font-size: 13px;
   cursor: pointer;
   box-shadow: var(--specular);
-  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease, transform 180ms var(--ease-out);
 }
 .icon-btn:hover:not(:disabled) { color: var(--fg); border-color: var(--border-2); }
+.icon-btn.is-spinning {
+  animation: icon-spin 420ms var(--ease-out);
+}
+@keyframes icon-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
 
 .lang-btn {
   height: 28px;
@@ -332,6 +361,10 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  transition:
+    background-color 180ms var(--ease-out),
+    color 160ms ease,
+    box-shadow 180ms var(--ease-out);
 }
 .subtab-btn:hover { color: var(--fg); }
 .subtab-btn.active {
@@ -339,6 +372,36 @@ body {
   color: var(--fg);
   font-weight: 600;
   box-shadow: var(--specular), 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+
+.tab-panel.is-entering {
+  animation: view-enter 180ms var(--ease-out) both;
+}
+@keyframes view-enter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Shared Smooth Grid Accordion Collapse Wrapper */
+.collapse-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 220ms var(--ease-out), opacity 180ms ease;
+}
+.collapse-wrap.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.collapse-inner {
+  overflow: hidden;
+  min-height: 0;
 }
 
 /* Surfaces */
@@ -375,7 +438,7 @@ body {
 }
 
 /* Standalone Collapsible Relay Shell Card + Frosted Glass Help Popover */
-details.shell-card {
+.shell-card {
   position: relative;
   background: var(--card);
   border: 1px solid var(--border-1);
@@ -385,8 +448,7 @@ details.shell-card {
   overflow: visible;
 }
 
-details.shell-card > summary.shell-card-head {
-  list-style: none;
+.shell-card-head {
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -395,18 +457,18 @@ details.shell-card > summary.shell-card-head {
   padding: 9px 12px;
   user-select: none;
   border-radius: var(--r-md);
-  transition: background-color 120ms ease;
+  outline: none;
+  transition: background-color 140ms ease, border-radius 200ms var(--ease-out);
 }
 
-details.shell-card > summary.shell-card-head::-webkit-details-marker {
-  display: none;
-}
-
-details.shell-card > summary.shell-card-head:hover {
+.shell-card-head:hover {
   background: var(--card-hover);
 }
+.shell-card-head:focus-visible {
+  box-shadow: inset 0 0 0 1.5px var(--ok-border);
+}
 
-details.shell-card[open] > summary.shell-card-head {
+.shell-card.is-open > .shell-card-head {
   border-radius: var(--r-md) var(--r-md) 0 0;
 }
 
@@ -434,10 +496,10 @@ details.shell-card[open] > summary.shell-card-head {
   font-size: 11px;
   color: var(--fg-3);
   flex-shrink: 0;
-  transition: transform 140ms var(--ease-out), color 120ms ease;
+  transition: transform 200ms var(--ease-out), color 160ms ease;
 }
 
-details.shell-card[open] .shell-caret {
+.shell-card.is-open .shell-caret {
   transform: rotate(90deg);
   color: var(--fg-2);
 }
@@ -660,6 +722,14 @@ textarea {
   color: var(--fg-2);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
+}
+.chip.is-pop {
+  animation: chip-pop 240ms cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+@keyframes chip-pop {
+  0% { transform: scale(0.92); opacity: 0.7; }
+  100% { transform: scale(1); opacity: 1; }
 }
 .chip.ok { background: var(--ok-soft); border-color: rgba(80, 163, 123, 0.34); color: var(--ok); }
 .chip.warn { background: var(--warn-soft); border-color: rgba(242, 184, 75, 0.36); color: var(--warn); }
@@ -862,26 +932,54 @@ textarea {
   word-break: break-word;
 }
 
-/* Accordion Model Groups */
-details.group-acc {
+/* Accordion Model Groups (smooth grid collapse) */
+.group-acc {
   border-bottom: 1px solid var(--border-1);
 }
-details.group-acc:last-child { border-bottom: 0; }
-details.group-acc > summary {
-  list-style: none;
+.group-acc:last-child { border-bottom: 0; }
+.group-acc-head {
+  width: 100%;
+  border: 0;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 9px 12px;
+  font-family: inherit;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--fg);
   user-select: none;
   background: transparent;
+  text-align: left;
+  outline: none;
+  transition: background-color 140ms ease;
 }
-details.group-acc > summary::-webkit-details-marker { display: none; }
-details.group-acc > summary:hover { background: var(--card-hover); }
+.group-acc-head:hover { background: var(--card-hover); }
+.group-acc-head:focus-visible {
+  box-shadow: inset 0 0 0 1.5px var(--ok-border);
+}
+.group-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.group-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  font-size: 11px;
+  color: var(--fg-3);
+  flex-shrink: 0;
+  transition: transform 200ms var(--ease-out), color 160ms ease;
+}
+.group-acc.is-open .group-caret {
+  transform: rotate(90deg);
+  color: var(--fg-2);
+}
 
 /* Agent Auto Candidate Pool Bar (smooth grid-row expand/collapse) */
 .pool-bar-wrap {
@@ -1092,6 +1190,23 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   overflow: hidden;
   pointer-events: none;
 }
+.effort-tag::before {
+  content: '✓';
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  max-width: 0;
+  margin-right: -3px;
+  opacity: 0;
+  overflow: hidden;
+  transform: scale(0.45);
+  transition:
+    max-width 180ms var(--ease-out),
+    margin-right 180ms var(--ease-out),
+    opacity 140ms ease,
+    transform 180ms cubic-bezier(0.34, 1.4, 0.64, 1);
+}
 .effort-tag.active {
   color: var(--ok);
   background: var(--ok-soft);
@@ -1099,10 +1214,10 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   font-weight: 600;
 }
 .effort-tag.active::before {
-  content: '✓';
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 1;
+  max-width: 12px;
+  margin-right: 0;
+  opacity: 1;
+  transform: scale(1);
 }
 .effort-tag.is-readonly {
   pointer-events: none;
@@ -1234,8 +1349,27 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   align-items: center;
   gap: 5px;
   user-select: none;
+  transition: color 140ms ease;
 }
 .roster-task-toggle:hover { color: var(--fg-2); }
+.task-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  flex-shrink: 0;
+  transition: transform 180ms var(--ease-out), color 140ms ease;
+}
+.roster-task-toggle.is-open .task-caret {
+  transform: rotate(90deg);
+  color: var(--fg-2);
+}
+.task-collapse-wrap {
+  margin-top: 2px;
+}
+.task-collapse-wrap:not(.is-open) {
+  margin-top: 0;
+}
 
 .empty-box {
   padding: 20px 14px;
@@ -1258,13 +1392,23 @@ details.group-acc > summary:hover { background: var(--card-hover); }
 
 @media (prefers-reduced-motion: reduce) {
   .pool-bar-wrap,
+  .collapse-wrap,
   .model-row,
   .model-row::before,
   .check-badge,
   .check-mark,
   .effort-tag,
+  .effort-tag::before,
   .seg-btn,
+  .seg-btn::before,
+  .subtab-btn,
+  .tab-panel.is-entering,
+  .icon-btn.is-spinning,
+  .chip,
+  .chip.is-pop,
   .shell-caret,
+  .group-caret,
+  .task-caret,
   .help-popover,
   .toast-pill,
   .toast-progress,

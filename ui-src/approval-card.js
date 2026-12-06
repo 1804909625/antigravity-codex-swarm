@@ -12,7 +12,7 @@ import {
   renderRosterEditorRows,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm Approval', version: '1.5.2' }, {});
+const app = new App({ name: 'Codex Swarm Approval', version: '1.5.3' }, {});
 
 const state = {
   planId: null,
@@ -26,6 +26,7 @@ const state = {
   pollTimer: null,
   saveInFlight: false,
   queuedSave: false,
+  lastRenderedStatus: null,
 };
 
 function getLocale() {
@@ -239,6 +240,10 @@ function render() {
     `;
   }
 
+  const statusPopped =
+    state.lastRenderedStatus !== null && state.lastRenderedStatus !== plan.status;
+  state.lastRenderedStatus = plan.status;
+
   // Always preserve the FULL roster card (editable while awaiting_approval, read-only once decided)
   root.innerHTML = `
     <div class="inline-shell">
@@ -251,7 +256,7 @@ function render() {
               <div class="tiny truncate">${escapeHtml(headerSub)}</div>
             </div>
           </div>
-          <span class="chip ${tone}">${escapeHtml(badgeText)}</span>
+          <span class="chip ${tone}${statusPopped ? ' is-pop' : ''}">${escapeHtml(badgeText)}</span>
         </div>
         <div class="card-body" id="inline-roster">
           ${renderRosterEditorRows(state.dashboard, workersToRender, state.expandedTasks, editable, loc)}
@@ -304,14 +309,24 @@ function render() {
       persistDraftNow();
     });
   } else {
-    // Allow expanding/collapsing task previews even in read-only mode
+    // Allow smoothly expanding/collapsing task previews in place even in read-only mode
     const body = document.getElementById('inline-roster');
     body?.querySelectorAll('[data-action="toggle-task"]').forEach((el) => {
       el.addEventListener('click', () => {
         const idx = Number(el.dataset.idx);
-        if (state.expandedTasks.has(idx)) state.expandedTasks.delete(idx);
-        else state.expandedTasks.add(idx);
-        render();
+        const willOpen = !state.expandedTasks.has(idx);
+        if (willOpen) state.expandedTasks.add(idx);
+        else state.expandedTasks.delete(idx);
+
+        el.classList.toggle('is-open', willOpen);
+        el.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+        const wrap = body.querySelector(`[data-task-wrap="${idx}"]`);
+        if (wrap) {
+          wrap.classList.toggle('is-open', willOpen);
+          wrap.setAttribute('aria-hidden', willOpen ? 'false' : 'true');
+          const ta = wrap.querySelector('textarea');
+          if (ta) ta.tabIndex = willOpen ? 0 : -1;
+        }
       });
     });
   }

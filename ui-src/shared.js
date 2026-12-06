@@ -124,15 +124,15 @@ export function renderRosterEditorRows(
               <option value="branch" ${w.workspace === 'branch' ? 'selected' : ''}>branch</option>
             </select>
           </div>
-          <div class="roster-task-toggle" data-action="toggle-task" data-idx="${idx}">
-            <span>${isOpen ? '▾' : '▸'}</span>
+          <div class="roster-task-toggle ${isOpen ? 'is-open' : ''}" data-action="toggle-task" data-idx="${idx}" aria-expanded="${isOpen ? 'true' : 'false'}">
+            <span class="task-caret" aria-hidden="true">▸</span>
             <span class="truncate">${escapeHtml(taskPreview || t(loc, 'taskToggleEmpty'))}</span>
           </div>
-          ${
-            isOpen
-              ? `<textarea data-field="task" data-idx="${idx}" ${editable ? '' : 'disabled'}>${escapeHtml(w.task || '')}</textarea>`
-              : ''
-          }
+          <div class="collapse-wrap task-collapse-wrap ${isOpen ? 'is-open' : ''}" data-task-wrap="${idx}" aria-hidden="${isOpen ? 'false' : 'true'}">
+            <div class="collapse-inner">
+              <textarea data-field="task" data-idx="${idx}" ${editable ? '' : 'disabled'} tabindex="${isOpen ? '0' : '-1'}">${escapeHtml(w.task || '')}</textarea>
+            </div>
+          </div>
         </div>
       `;
     })
@@ -220,9 +220,21 @@ export function bindRosterInputs(
   container.querySelectorAll('[data-action="toggle-task"]').forEach((el) => {
     el.addEventListener('click', () => {
       const idx = Number(el.dataset.idx);
-      if (expandedTasks.has(idx)) expandedTasks.delete(idx);
-      else expandedTasks.add(idx);
-      onRerender();
+      const willOpen = !expandedTasks.has(idx);
+      if (willOpen) expandedTasks.add(idx);
+      else expandedTasks.delete(idx);
+
+      el.classList.toggle('is-open', willOpen);
+      el.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      const wrap = container.querySelector(`[data-task-wrap="${idx}"]`);
+      if (wrap) {
+        wrap.classList.toggle('is-open', willOpen);
+        wrap.setAttribute('aria-hidden', willOpen ? 'false' : 'true');
+        const ta = wrap.querySelector('textarea');
+        if (ta) ta.tabIndex = willOpen ? 0 : -1;
+      } else {
+        onRerender();
+      }
     });
   });
 }
