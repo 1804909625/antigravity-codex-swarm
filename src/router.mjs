@@ -69,6 +69,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   defaultCodexEffort: 'high', // concrete effort or 'auto' (Agent Auto effort)
   defaultCodexServiceTier: 'default',
   agentAllowedModels: [], // empty = all visible models; non-empty = explicit slug[] whitelist for agent_auto
+  agentModelEfforts: {}, // slug -> 'auto' (by task difficulty) | concrete effort (hard-locked for that model in agent_auto)
   defaultShellModel: 'Gemini 4 Hydrogen',
   defaultShellEffort: 'low', // 'low' | 'medium' | 'high' | 'extra' | 'default'
   locale: 'zh-CN', // 'zh-CN' | 'en'
@@ -90,6 +91,42 @@ export function normalizeSlugList(list) {
     }
   }
   return out;
+}
+
+export function normalizeAgentModelEfforts(rawMap) {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
+  const out = {};
+  for (const [slug, eff] of Object.entries(rawMap)) {
+    const cleanSlug = String(slug || '').trim();
+    const cleanEff = String(eff || '').trim().toLowerCase();
+    if (cleanSlug && cleanEff) {
+      out[cleanSlug] = cleanEff;
+    }
+  }
+  return out;
+}
+
+export function resolveEffortForAgentModel(
+  modelEntry,
+  { role = 'coder', complexity = 'medium', requestedEffort = '', settings = DEFAULT_SETTINGS } = {},
+) {
+  const configured = String(
+    settings?.agentModelEfforts?.[modelEntry?.slug] || AUTO_EFFORT,
+  )
+    .trim()
+    .toLowerCase();
+
+  if (configured && configured !== AUTO_EFFORT) {
+    const locked = pickNearestEffort(modelEntry, configured);
+    return { effort: locked, locked: true };
+  }
+
+  const req = String(requestedEffort || '').trim().toLowerCase();
+  const dynamic =
+    req && req !== AUTO_EFFORT
+      ? pickNearestEffort(modelEntry, req)
+      : pickEffortForRole(modelEntry, { role, complexity });
+  return { effort: dynamic, locked: false };
 }
 
 /**
@@ -524,19 +561,23 @@ export function pickAutoCodexModel(
     rationale = `Primary coding role (${roleKey}/${compKey}) -> ${chosen.displayName}`;
   }
 
-  const resolvedEffort = pickEffortForRole(chosen, {
-    role: roleKey,
-    complexity: compKey,
-    fallbackEffort: mergedSettings.defaultCodexEffort,
-  });
+  const { effort: resolvedEffort, locked: effortLocked } =
+    resolveEffortForAgentModel(chosen, {
+      role: roleKey,
+      complexity: compKey,
+      settings: mergedSettings,
+    });
 
   return {
     model: chosen.slug,
     modelDisplayName: chosen.displayName,
     modelGroup: chosen.visibility === 'hide' ? 'Hidden / Special' : 'Codex',
     reasoningEffort: resolvedEffort,
+    effortLocked,
     serviceTier: mergedSettings.defaultCodexServiceTier || 'default',
-    rationale,
+    rationale: effortLocked
+      ? `${rationale} (fixed effort=${resolvedEffort})`
+      : rationale,
   };
 }
 
@@ -748,13 +789,15 @@ export function resolveWorkerDraft(
       };
     }
 
-    // agent_auto mode: enforce allowedPool whitelist hard constraint!
+    // agent_auto mode: enforce allowedPool whitelist + per-model effort lock!
     if (modelEntry && (!allowedSlugSet?.size || allowedSlugSet.has(modelEntry.slug))) {
-      const rawEff = String(draft.reasoningEffort || '').trim().toLowerCase();
-      const concreteEffort =
-        !rawEff || rawEff === AUTO_EFFORT
-          ? pickEffortForRole(modelEntry, { role, complexity })
-          : pickNearestEffort(modelEntry, rawEff);
+      const { effort: concreteEffort, locked: effortLocked } =
+        resolveEffortForAgentModel(modelEntry, {
+          role,
+          complexity,
+          requestedEffort: draft.reasoningEffort,
+          settings: mergedSettings,
+        });
 
       const validated = validateCodexSelection(catalog, {
         model: modelEntry.slug,
@@ -781,9 +824,10 @@ export function resolveWorkerDraft(
           sandbox,
           ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
           task: String(draft.task || draft.brief || '').trim(),
-          rationale:
-            draft.rationale ||
-            `Agent-selected Codex model (${validated.normalized.modelDisplayName})`,
+          rationale: effortLocked
+            ? `Agent-selected Codex model (${validated.normalized.modelDisplayName}, fixed effort=${validated.normalized.reasoningEffort})`
+            : draft.rationale ||
+              `Agent-selected Codex model (${validated.normalized.modelDisplayName})`,
         },
       };
     }
@@ -798,11 +842,13 @@ export function resolveWorkerDraft(
         allowedModels: allowedPoolInfo.models,
       });
       const pickedEntry = findCodexModel(catalog, constrained.model);
-      const reqEff = String(draft.reasoningEffort || '').trim().toLowerCase();
-      const finalEffort =
-        reqEff && reqEff !== AUTO_EFFORT
-          ? pickNearestEffort(pickedEntry, reqEff)
-          : constrained.reasoningEffort;
+      const { effort: finalEffort, locked: effortLocked } =
+        resolveEffortForAgentModel(pickedEntry, {
+          role,
+          complexity,
+          requestedEffort: draft.reasoningEffort,
+          settings: mergedSettings,
+        });
 
       return {
         ok: true,
@@ -827,7 +873,7 @@ export function resolveWorkerDraft(
           sandbox,
           ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
           task: String(draft.task || draft.brief || '').trim(),
-          rationale: `Constrained to user whitelist (requested "${draft.model}" outside allowed pool -> ${constrained.modelDisplayName})`,
+          rationale: `Constrained to user whitelist (requested "${draft.model}" outside allowed pool -> ${constrained.modelDisplayName}${effortLocked ? `, fixed effort=${finalEffort}` : ''})`,
         },
       };
     }
@@ -848,11 +894,13 @@ export function resolveWorkerDraft(
     allowedModels: allowedPoolInfo?.models || null,
   });
   const pickedEntry = findCodexModel(catalog, autoPicked.model);
-  const requestedEffort = String(draft.reasoningEffort || '').trim().toLowerCase();
-  const finalEffort =
-    requestedEffort && requestedEffort !== AUTO_EFFORT
-      ? pickNearestEffort(pickedEntry, requestedEffort)
-      : autoPicked.reasoningEffort;
+  const { effort: finalEffort, locked: effortLocked } =
+    resolveEffortForAgentModel(pickedEntry, {
+      role,
+      complexity,
+      requestedEffort: draft.reasoningEffort,
+      settings: mergedSettings,
+    });
 
   return {
     ok: true,
@@ -877,7 +925,9 @@ export function resolveWorkerDraft(
       sandbox,
       ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
       task: String(draft.task || draft.brief || '').trim(),
-      rationale: draft.rationale || autoPicked.rationale,
+      rationale: effortLocked
+        ? `${draft.rationale || autoPicked.rationale} (fixed effort=${finalEffort})`
+        : draft.rationale || autoPicked.rationale,
     },
   };
 }

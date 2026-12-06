@@ -1,6 +1,6 @@
 {
   "name": "antigravity-codex-swarm",
-  "version": "1.5.3",
+  "version": "1.6.0",
   "type": "module",
   "license": "MIT",
   "description": "Antigravity plugin adding single-group newest-first local Codex models, dual-mode approval & model selection locks, live-saving inline roster cards, per-conversation isolation, and zh-CN/EN i18n on top of native Swarm.",

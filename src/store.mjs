@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   DEFAULT_SETTINGS,
+  normalizeAgentModelEfforts,
   normalizeShellEffort,
   normalizeSlugList,
 } from './router.mjs';
@@ -90,6 +91,7 @@ export class CodexSwarmStore {
         ...(saved?.roleOverrides || {}),
       },
       agentAllowedModels: normalizeSlugList(saved?.agentAllowedModels),
+      agentModelEfforts: normalizeAgentModelEfforts(saved?.agentModelEfforts),
       nativeModelsSnapshot: Array.isArray(saved?.nativeModelsSnapshot)
         ? saved.nativeModelsSnapshot
         : [],
@@ -124,6 +126,10 @@ export class CodexSwarmStore {
         patch.agentAllowedModels !== undefined
           ? normalizeSlugList(patch.agentAllowedModels)
           : current.agentAllowedModels,
+      agentModelEfforts:
+        patch.agentModelEfforts !== undefined
+          ? normalizeAgentModelEfforts(patch.agentModelEfforts)
+          : current.agentModelEfforts,
       nativeModelsSnapshot:
         patch.nativeModelsSnapshot !== undefined
           ? patch.nativeModelsSnapshot

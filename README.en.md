@@ -10,12 +10,12 @@
 
 - **Zero Intrusion on Native `/swarm`**: Never hooks native `swarm`, never patches host UI. Only activates when you explicitly invoke `/codex-swarm` (`disable-model-invocation: true`), and `hooks.json` immediately exits on any conversation without a pending Codex Swarm plan.
 - **Single Unified Group, Sorted Newest-to-Oldest**: Reads local `~/.codex/models_cache.json` directly (reuses your existing Codex CLI login with zero extra API keys), sorted by **major version DESC → minor version DESC → official `priority` ASC → `slug` ASC** into one unified `Codex Models` list (with hidden/special models collapsed cleanly at the bottom).
-- **Two Orthogonal Policy Switches + `Agent Auto` Reasoning Effort (Server-Enforced)**:
-  - **Approval**: `Confirm` (default) / `Auto`
-  - **Selection**: `Global` (default, single-select server-locked) / `Agent` (multi-select whitelist candidate pool), persisted independently without overwriting each other
-  - **Server-Enforced Agent Whitelist Pool**: In `Agent` mode, click any model row to toggle it in or out of the allowed candidate pool (minimum 1 required; hidden models supported; one-click `Select All Visible`). Any out-of-whitelist model submitted by the coordinator is automatically constrained back into the user's whitelist by the server.
-  - **Unified Full-Row Click + Green Check (`✓`) Controls**: Every single-select radio control (Approval, Selection, Global model row, Effort pills) and multi-select checkbox uses unified Obsidian Prism green highlights and `✓` badges (circular for single-select, rounded-square for multi-select).
-  - **`Agent Auto` Effort (`auto`)**: When set to `Global + Agent Auto`, the server hard-locks every Codex worker to the global model while delegating concrete reasoning effort selection per worker role/complexity; when set to a concrete level, both model and effort are strictly locked. `'auto'` is never passed raw to `codex exec`.
+- **Two Orthogonal Policy Switches + `Auto Effort` (Server-Enforced)**:
+  - **Approval**: `Confirm` (default) / `Auto-Run`
+  - **Model Mode**: `Global Lock` (default, single-select server-locked) / `Agent Auto` (multi-select whitelist candidate pool), persisted independently without overwriting each other
+  - **Server-Enforced Agent Whitelist Pool + Per-Model Effort Lock**: In `Agent Auto` mode, click any model row to toggle it in or out of the allowed candidate pool (minimum 1 required; specialized models supported; one-click `Select Standard`). Each **checked model** can independently use **`Auto Effort`** (Agent scales effort by task difficulty) or a **fixed concrete effort** (`low`–`ultra`, server-locked), while unchecked models stay softly muted and read-only. Any out-of-whitelist model or effort violation submitted by the coordinator is hard-constrained by the server.
+  - **Unified Full-Row Click + Green Check (`✓`) Controls**: Every single-select radio control (Approval, Model Mode, Global model row, Effort pills) and multi-select checkbox uses unified Obsidian Prism green highlights and `✓` badges (circular for single-select, rounded-square for multi-select).
+  - **`Auto Effort` (`auto`)**: Supported consistently across both `Global Lock` and `Agent Auto` (checked models). `'auto'` is configuration-only and is always resolved to a concrete supported effort before invoking `codex exec`.
   - **Manual Overrides Always Win**: User edits inside the inline approval card always override `Global` locks.
 - **`/grill-me`-Style Inline Approval Flow (Hard Priority Gate & Infinite Wait)**:
   - In `Confirm` mode, the coordinator strictly gates first — zero source reading, testing, or running other prompt-mentioned skills before user approval; it immediately creates the roster card and suspends via `ask_question`.
@@ -62,8 +62,8 @@ No Antigravity restart is required. Open **`Overview → Plugins → Codex Swarm
 ## Usage
 
 1. **Configure Policies & Defaults in the Right Side Pane**:
-   - Toggle **Approval** (`Confirm | Auto`), **Selection** (`Global | Agent`), and language (`中 / EN`) in place;
-   - Click any row in **Codex Models** to select the global default (`Global` circular green `✓` + clickable `Agent Auto` / concrete effort pills) or toggle models in the candidate pool (`Agent` rounded-square green `✓` + read-only capability tags);
+   - Toggle **Approval** (`Confirm | Auto-Run`), **Model Mode** (`Global Lock | Agent Auto`), and language (`EN / ZH`) in place;
+   - Click any row in **Codex Models** to select the global default (`Global Lock` circular green `✓`) or toggle models in the candidate pool (`Agent Auto` rounded-square green `✓`); every active/checked model lets you choose **`Auto Effort`** or lock a concrete reasoning level;
    - Choose the native relay shell model and effort level (default `Gemini 4 Hydrogen` + `Low`) via the auto-saving linked dropdowns below (hover `?` for details).
 2. **Confirm Mode (Default)**:
    ```text

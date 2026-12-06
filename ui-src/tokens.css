@@ -1,4 +1,4 @@
-/* Smoked Obsidian & Daylight Crystal optical tokens (v1.5.3) */
+/* Smoked Obsidian & Daylight Crystal optical tokens (v1.6.0) */
 :root {
   color-scheme: dark;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -1180,7 +1180,7 @@ textarea {
   max-width: 120px;
   overflow: hidden;
 }
-#models-groups-list[data-selection-mode="agent_auto"] .effort-tag.auto-pill {
+#models-groups-list[data-selection-mode="agent_auto"] .model-row:not(.is-selected) .effort-tag.auto-pill {
   max-width: 0;
   padding-inline: 0;
   margin-inline: -2.5px;

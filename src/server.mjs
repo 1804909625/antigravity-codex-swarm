@@ -13,6 +13,7 @@ import {
 } from './models.mjs';
 import {
   DEFAULT_SETTINGS,
+  normalizeAgentModelEfforts,
   normalizeShellEffort,
   normalizeSlugList,
   parseNativeModelCatalog,
@@ -186,7 +187,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '1.5.3',
+    version: '1.6.0',
   });
 
   function getCatalog(includeHidden) {
@@ -409,14 +410,27 @@ export function createCodexSwarmServer({
         settings,
       );
 
+      const effectiveAgentModelEfforts = Object.fromEntries(
+        effectiveAllowed.slugs.map((slug) => [
+          slug,
+          settings.agentModelEfforts?.[slug] || AUTO_EFFORT,
+        ]),
+      );
+      const poolSummary = effectiveAllowed.slugs
+        .map((slug) => {
+          const eff = effectiveAgentModelEfforts[slug];
+          return eff && eff !== AUTO_EFFORT ? `${slug} [fixed: ${eff}]` : `${slug} [auto]`;
+        })
+        .join(', ');
+
       const lines = [
         `Local Codex models (client=${catalog.clientVersion || 'unknown'}, visible=${catalog.counts.visible}, hidden=${catalog.counts.hidden}):`,
         `Settings: approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, codex=${settings.defaultCodexModel} (effort=${settings.defaultCodexEffort}), nativeShell=${settings.defaultShellModel} (${settings.defaultShellEffort}), locale=${settings.locale}`,
-        `Agent Allowed Pool (${effectiveAllowed.isCustom ? 'custom whitelist' : 'default: all visible'}): ${effectiveAllowed.slugs.join(', ')}`,
+        `Agent Allowed Pool (${effectiveAllowed.isCustom ? 'custom whitelist' : 'default: all visible'}): ${poolSummary}`,
       ];
       if (settings.modelSelectionMode === 'agent_auto') {
         lines.push(
-          `Active Mode = agent_auto: you MUST ONLY select Codex worker models from [${effectiveAllowed.slugs.join(', ')}].`,
+          `Active Mode = agent_auto: you MUST ONLY select Codex worker models from [${effectiveAllowed.slugs.join(', ')}]. Models tagged [fixed: <effort>] have server-locked effort; models tagged [auto] let you pick concrete effort by task difficulty.`,
         );
       }
       lines.push('');
@@ -457,6 +471,7 @@ export function createCodexSwarmServer({
           catalog,
           settings,
           effectiveAgentAllowedModels: effectiveAllowed.slugs,
+          effectiveAgentModelEfforts,
         },
       };
     },
@@ -468,7 +483,7 @@ export function createCodexSwarmServer({
     {
       title: 'Get Codex Swarm Settings',
       description:
-        'Read persistent Codex Swarm settings (defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort including "auto", agentAllowedModels, defaultShellModel, defaultShellEffort, locale, showHiddenModels, roleOverrides).',
+        'Read persistent Codex Swarm settings (defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort including "auto", agentAllowedModels, agentModelEfforts, defaultShellModel, defaultShellEffort, locale, showHiddenModels, roleOverrides).',
       inputSchema: {},
     },
     async () => {
@@ -486,7 +501,7 @@ export function createCodexSwarmServer({
     {
       title: 'Update Codex Swarm Settings',
       description:
-        'Persist Codex Swarm settings including defaultApprovalMode ("confirm"|"auto"), modelSelectionMode ("global_fixed"|"agent_auto"), defaultCodexModel, defaultCodexEffort (concrete effort or "auto"), defaultCodexServiceTier, agentAllowedModels (non-empty Codex slug[] whitelist for agent_auto, or resetAgentAllowedModels: true), defaultShellModel, defaultShellEffort ("low"|"medium"|"high"|"extra"|"default"), locale ("zh-CN"|"en"), showHiddenModels, or roleOverrides.',
+        'Persist Codex Swarm settings including defaultApprovalMode ("confirm"|"auto"), modelSelectionMode ("global_fixed"|"agent_auto"), defaultCodexModel, defaultCodexEffort (concrete effort or "auto"), defaultCodexServiceTier, agentAllowedModels (non-empty Codex slug[] whitelist for agent_auto, or resetAgentAllowedModels: true), agentModelEfforts (per-model effort map in agent_auto: slug -> "auto" or concrete effort), defaultShellModel, defaultShellEffort ("low"|"medium"|"high"|"extra"|"default"), locale ("zh-CN"|"en"), showHiddenModels, or roleOverrides.',
       inputSchema: {
         defaultApprovalMode: z.enum(['confirm', 'auto']).optional(),
         modelSelectionMode: z.enum(['global_fixed', 'agent_auto']).optional(),
@@ -495,6 +510,7 @@ export function createCodexSwarmServer({
         defaultCodexServiceTier: z.string().optional(),
         agentAllowedModels: z.array(z.string()).optional(),
         resetAgentAllowedModels: z.boolean().optional(),
+        agentModelEfforts: z.record(z.string(), z.string()).optional(),
         defaultShellModel: z.string().optional(),
         defaultShellEffort: z.enum(['low', 'medium', 'high', 'extra', 'default']).optional(),
         locale: z.enum(['zh-CN', 'en']).optional(),
@@ -539,13 +555,44 @@ export function createCodexSwarmServer({
         args.defaultCodexModel !== undefined ||
         args.defaultCodexEffort !== undefined ||
         args.defaultCodexServiceTier !== undefined ||
-        args.agentAllowedModels !== undefined;
+        args.agentAllowedModels !== undefined ||
+        args.agentModelEfforts !== undefined;
       const fullCatalog = needsFullCatalog
         ? loadCodexCatalog({
             cachePath: modelsCachePath,
             includeHidden: true,
           })
         : null;
+
+      if (args.agentModelEfforts !== undefined) {
+        const incoming = normalizeAgentModelEfforts(args.agentModelEfforts);
+        const mergedEfforts = { ...(current.agentModelEfforts || {}) };
+        const errors = [];
+        for (const [rawModel, rawEff] of Object.entries(incoming)) {
+          if (fullCatalog?.ok) {
+            const check = validateCodexSelection(fullCatalog, {
+              model: rawModel,
+              reasoningEffort: rawEff,
+              allowAutoEffort: true,
+            });
+            if (!check.ok) {
+              errors.push(...check.errors);
+              continue;
+            }
+            mergedEfforts[check.normalized.model] =
+              check.normalized.reasoningEffort;
+          } else {
+            mergedEfforts[rawModel] = rawEff;
+          }
+        }
+        if (errors.length > 0) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: errors.join('\n') }],
+          };
+        }
+        patch.agentModelEfforts = mergedEfforts;
+      }
 
       if (args.resetAgentAllowedModels === true) {
         patch.agentAllowedModels = [];

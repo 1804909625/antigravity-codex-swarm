@@ -11,7 +11,7 @@ import {
 } from './i18n.js';
 import { applyThemeToDocument } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '1.5.3' }, {});
+const app = new App({ name: 'Codex Swarm', version: '1.6.0' }, {});
 
 const FALLBACK_NATIVE_MODELS = [
   { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'extra'], hasEfforts: true },
@@ -626,14 +626,31 @@ function mountShellOnce() {
       e.stopPropagation();
       const slug = effBtn.dataset.slug;
       const effort = effBtn.dataset.effort;
-      saveSettingsPatch(
-        { defaultCodexModel: slug, defaultCodexEffort: effort },
-        (loc) =>
-          t(loc, 'toastDefaultSaved', {
-            model: slug,
-            effort: formatEffortLabel(loc, effort),
-          }),
-      );
+      const s = state.dashboard?.settings || {};
+      const selectionMode =
+        s.modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
+
+      if (selectionMode === 'agent_auto') {
+        const modelEntry = findCatalogModelBySlug(slug);
+        const modelLabel = modelEntry?.displayName || slug;
+        saveSettingsPatch(
+          { agentModelEfforts: { [slug]: effort } },
+          (loc) =>
+            t(loc, 'toastAgentEffortSaved', {
+              model: modelLabel,
+              effort: formatEffortLabel(loc, effort),
+            }),
+        );
+      } else {
+        saveSettingsPatch(
+          { defaultCodexModel: slug, defaultCodexEffort: effort },
+          (loc) =>
+            t(loc, 'toastDefaultSaved', {
+              model: slug,
+              effort: formatEffortLabel(loc, effort),
+            }),
+        );
+      }
       return;
     }
     const row = e.target.closest('.model-row');
@@ -932,6 +949,7 @@ function patchModelsIncremental() {
   if (dom.btnSelectAllVisible.textContent !== selectAllText) {
     dom.btnSelectAllVisible.textContent = selectAllText;
   }
+  dom.btnSelectAllVisible.title = t(loc, 'agentSelectAllTitle');
   const hintText = t(loc, 'agentPoolHint');
   if (dom.agentPoolHint.textContent !== hintText) {
     dom.agentPoolHint.textContent = hintText;
@@ -1042,10 +1060,15 @@ function patchModelsIncremental() {
       checkBadge.classList.toggle('checked', isChecked);
 
       // Effort strip: ALWAYS retain ['auto', ...m.supportedEfforts] in DOM so
-      // auto-pill smoothly shrinks/expands via CSS transition without layout jumps
+      // auto-pill smoothly shrinks/expands via CSS transition without layout jumps.
+      // - global_fixed: all rows interactive, active green check on defaultCodexModel + defaultCodexEffort
+      // - agent_auto: ONLY checked rows interactive (with 'auto' pill + concrete levels backed by agentModelEfforts[slug]);
+      //   unchecked rows smoothly collapse 'auto' pill and show muted readonly capability tags
+      const effortsInteractive = !isAgentMode || isChecked;
+      const rowAgentEffort = s.agentModelEfforts?.[m.slug] || 'auto';
       const allEffortKeys = ['auto', ...m.supportedEfforts];
       const strip = row.querySelector('.effort-strip');
-      strip.setAttribute('role', isAgentMode ? 'presentation' : 'radiogroup');
+      strip.setAttribute('role', effortsInteractive ? 'radiogroup' : 'presentation');
       const existingEffBtns = new Map();
       for (const eb of strip.children) {
         if (eb.dataset?.effort) existingEffBtns.set(eb.dataset.effort, eb);
@@ -1074,19 +1097,21 @@ function patchModelsIncremental() {
 
         const label = formatEffortLabel(loc, eff);
         if (eb.textContent !== label) eb.textContent = label;
-        const isActiveEff = !isAgentMode && isDef && eff === currentEff;
+        const isActiveEff = isAgentMode
+          ? isChecked && eff === rowAgentEffort
+          : isDef && eff === currentEff;
         const classes = ['effort-tag'];
         if (eff === 'auto') classes.push('auto-pill');
-        if (isAgentMode) {
+        if (!effortsInteractive) {
           classes.push('is-readonly');
         } else if (isActiveEff) {
           classes.push('active');
         }
         eb.className = classes.join(' ');
-        eb.dataset.lockedDisabled = isAgentMode ? '1' : '0';
-        eb.disabled = isAgentMode || state.busy;
-        eb.tabIndex = isAgentMode ? -1 : 0;
-        if (isAgentMode) {
+        eb.dataset.lockedDisabled = effortsInteractive ? '0' : '1';
+        eb.disabled = !effortsInteractive || state.busy;
+        eb.tabIndex = effortsInteractive ? 0 : -1;
+        if (!effortsInteractive) {
           eb.removeAttribute('role');
           eb.removeAttribute('aria-checked');
           eb.removeAttribute('title');
@@ -1096,7 +1121,7 @@ function patchModelsIncremental() {
           eb.removeAttribute('aria-hidden');
           eb.setAttribute('role', 'radio');
           eb.setAttribute('aria-checked', isActiveEff ? 'true' : 'false');
-          eb.title = t(loc, 'pickEffortTitle', {
+          eb.title = t(loc, isAgentMode ? 'pickAgentEffortTitle' : 'pickEffortTitle', {
             model: m.displayName,
             effort: label,
           });
