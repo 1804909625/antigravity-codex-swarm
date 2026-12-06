@@ -1,0 +1,23 @@
+{
+  "name": "antigravity-codex-swarm",
+  "version": "1.2.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Antigravity plugin adding local Codex model grouping, dual-mode subagent approval/auto creation, and Codex proxy execution on top of native Swarm.",
+  "homepage": "https://github.com/1804909625/antigravity-codex-swarm",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/1804909625/antigravity-codex-swarm.git"
+  },
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "latest",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "latest",
+    "esbuild": "^0.25.0"
+  }
+}

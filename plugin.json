@@ -1,0 +1,21 @@
+{
+  "name": "codex-swarm",
+  "displayName": "Codex Swarm",
+  "version": "1.2.0",
+  "description": "Layer local Codex GPT model groups, dual-mode subagent creation (default approval gate or auto selection), and Codex proxy execution on top of Antigravity's native Swarm without modifying /swarm.",
+  "author": {
+    "name": "1804909625",
+    "url": "https://github.com/1804909625"
+  },
+  "homepage": "https://github.com/1804909625/antigravity-codex-swarm",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/1804909625/antigravity-codex-swarm"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/codex-swarm 重构认证模块并补充测试，先给我子代理模型和推理等级审批清单",
+    "/codex-swarm --auto 并行实现前后端接口并安排异构模型交叉审查",
+    "打开 Codex Swarm 面板查看本机 Codex 模型分组并调整默认模型"
+  ]
+}

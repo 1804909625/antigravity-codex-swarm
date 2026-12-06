@@ -1,0 +1,8 @@
+node_modules/
+DELIVERY_RECEIPT.md
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.env
+.env.*
