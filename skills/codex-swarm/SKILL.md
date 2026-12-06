@@ -80,35 +80,42 @@ You are the coordinator for **`/codex-swarm`**, layered cleanly on top of Antigr
 
 ---
 
-## Step 3A: Handle Manual Approval Result (`confirm` mode)
+## Step 3A: Handle Manual Approval Result (`confirm` mode — Code-Level Hook Hard-Linked)
 
-**Zero timeout, zero fake user messages, zero filler chatter.** Read `plan.id` from the `codex_plan_create` result returned in the same batch as `ask_question`:
+**Zero timeout, zero fake user messages, zero filler chatter.** Read `plan.id` from the `codex_plan_create` result returned in the same batch as `ask_question`.
+
+When the user clicks an option in `ask_question`, the plugin's code-level Hook (`hooks/sync-approval.mjs`) immediately syncs `plan.status` (`approved` / `cancelled`) in milliseconds — **BEFORE** your next turn starts:
 
 1. **If the user selects Cancel**:
-   - Call `codex_plan_approve{planId, decision: "cancel", actor: "user"}` and finish concisely without launching any worker.
+   - The Hook has already marked the plan `cancelled` (if uncertain or hooks are disabled, call `codex_plan_approve{planId, decision: "cancel", actor: "user"}` idempotently). Finish concisely without launching any worker.
 2. **If the user selects Approve**:
-   - **In this same turn**, execute silently without outputting confirmation fluff or fake messages:
-     1. Call `codex_plan_approve{planId, decision: "approve", actor: "user"}` — **DO NOT pass `workers`** so any live edits the user saved in the inline card are preserved intact!
-     2. Proceed directly to **Step 4**.
+   - **Skip the separate `codex_plan_approve` turn!** Because the Hook already approved the plan in code, execute **immediately in this same turn** in parallel with zero confirmation chatter:
+     - `codex_prepare_swarm_briefs{planId}`
+     - `swarm{action:"title", title: <swarmTitle>}`
+     - `open_codex_swarm_panel{conversationId, planId, tab: "swarm"}`
+   - **Rare fallback**: ONLY if `codex_prepare_swarm_briefs` returns `APPROVAL_REQUIRED` (e.g., hooks disabled in this environment), call `codex_plan_approve{planId, decision: "approve", actor: "user", prepare: true}` to approve AND materialize all worker payloads in one step (omit `workers` to preserve live card edits!).
+   - Then proceed immediately to launching `swarm{action:"add", ...}` in **Step 4**.
+3. **If the user provides custom `Other` instructions**:
+   - The Hook intentionally kept `plan.status === "awaiting_approval"`.
+   - If the user asks for small tweaks and to launch immediately, call `codex_plan_approve{planId, decision: "approve", actor: "user", workers: [...updatedWorkers], prepare: true}` in one step (alongside `swarm{action:"title"}` and `open_codex_swarm_panel`) and proceed to `swarm{action:"add"}`.
+   - If the user asks for major changes before approving, update the plan with `codex_plan_update` and re-confirm via `ask_question`.
 
 ---
 
 ## Step 3B: Auto Approval Flow (`plan.status === "approved"`, `approvalMode === "auto"`)
 
 - `codex_plan_create` has already rendered the full read-only roster card with the green `自动审核通过` / `Auto Approved` badge.
-- Proceed silently and immediately to **Step 4** with zero confirmation chatter.
+- Proceed silently and immediately in parallel with `codex_prepare_swarm_briefs{planId}` + `swarm{action:"title", title: <swarmTitle>}` + `open_codex_swarm_panel{conversationId, planId, tab: "swarm"}`, then launch `swarm{action:"add", ...}` in **Step 4** with zero confirmation chatter.
 
 ---
 
-## Step 4: Materialize Briefs, Bind Right Side Pane & Launch Native `swarm`
+## Step 4: Launch Native `swarm` Workers
 
-1. Call `codex_prepare_swarm_briefs{planId}` to enforce the approval gate, verify concrete reasoning efforts, resolve the native relay shell model (`swarmAdd.model`) against the account's live `nativeModels`, write task files, and build native `swarm` payloads.
-2. Call `open_codex_swarm_panel{conversationId, planId, tab: "swarm"}` so the right-side `aux_pane` binds strictly to this conversation's newly launched swarm.
-3. You are explicitly authorized by this skill to call Antigravity's native `swarm` tool:
-   - Call `swarm{action:"title", title: <swarmTitle>}`.
-   - Call `swarm{action:"add", ...}` for every worker using the exact `swarmAdd` payload returned by `codex_prepare_swarm_briefs` — **directly use the pre-resolved `swarmAdd.model` when present, and omit `model` when `swarmAdd.model` is omitted** (the server has already matched `defaultShellModel` + `defaultShellEffort` against `nativeModels` and handled fallback automatically; do not manually guess or rewrite native model strings).
+1. Ensure `codex_prepare_swarm_briefs{planId}` (or one-step `codex_plan_approve{planId, decision:"approve", prepare:true}`), `swarm{action:"title", title: <swarmTitle>}`, and `open_codex_swarm_panel{conversationId, planId, tab: "swarm"}` have completed (run them together in parallel right after approval).
+2. You are explicitly authorized by this skill to call Antigravity's native `swarm` tool:
+   - Call `swarm{action:"add", ...}` for every worker using the exact `swarmAdd` payload returned by `codex_prepare_swarm_briefs` / `codex_plan_approve(prepare:true)` — **directly use the pre-resolved `swarmAdd.model` when present, and omit `model` when `swarmAdd.model` is omitted** (the server has already matched `defaultShellModel` + `defaultShellEffort` against `nativeModels` and handled fallback automatically; do not manually guess or rewrite native model strings).
    - If `swarm_monitor` is in your available skills list, add the native `monitor` worker (`model` omitted).
-4. Keep your response crisp and functional (no redundant "I approved in the panel" chatter): report the active worker roster and put the exact `open_board` value from your latest `swarm` call on its own line.
+3. Keep your response crisp and functional (no redundant "I approved in the panel" chatter): report the active worker roster and put the exact `open_board` value from your latest `swarm` call on its own line.
 
 ---
 

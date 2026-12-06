@@ -8,7 +8,7 @@
 
 ## 核心特性
 
-- **原版 `/swarm` 零侵入**：不挂载针对原版 `swarm` 工具的 Hook，不修改原生任务栏交互；仅在用户主动输入 `/codex-swarm` 时进入本插件编排流。
+- **原版 `/swarm` 零侵入**：绝不监听原版 `swarm` 工具，不修改原生任务栏交互；仅在用户主动输入 `/codex-swarm` 时进入本插件编排流（`hooks.json` 仅对存在待审 Codex Swarm 计划的会话同步 `ask_question` 审批结果，对其他会话与原版 `/swarm` 100% 零影响）。
 - **单分组、按版本号由新到旧排列**：自动读取 `~/.codex/models_cache.json`（复用本机 Codex CLI 登录态，零额外 API Key），按 **主版本降序 → 次版本降序 → 官方 `priority` 升序 → `slug` 升序** 排列，全部可见模型统一收纳在单一 `Codex 模型` 分组中，隐藏/专用模型收纳在底部默认折叠栏。
 - **双正交开关 + 「主模型自动」推理等级（服务端硬锁定）**：
   - **启动审批**：`审核（默认）` / `自动`
@@ -19,6 +19,7 @@
   - 审核模式下主代理严格遵守审批门禁铁律：用户通过原生 `ask_question` 同意前绝不提前读源码、跑测试或执行其他技能，第一轮直接出清单并等待确认；
   - 主对话直接渲染完整可编辑子代理清单卡片，所有修改实时自动落盘（下拉/增删即时保存，文本 200ms 防抖 + 失焦保存）；
   - 通过 Antigravity 原生 `ask_question` 无限期挂起等待用户同意或取消（无超时、零伪造聊天消息、零确认废话）；
+  - **代码级审批硬链接（< 0.6s 秒级翻绿）**：`hooks/sync-approval.mjs` 在点击同意/取消瞬间纯代码直写计划状态，审批卡片通过超轻量 `app_get_plan_status` 每 500ms 检测状态变更并在 0.6 秒内翻绿锁定只读，同时跳过多余的 LLM 批准回合直接启动子代理；
   - 同意、自动通过或取消后原地保持完整只读清单预览，绝不折叠丢失信息。
 - **严格按主会话隔离**：每个主会话拥有独立的最新 Swarm 绑定映射，不同会话之间绝不串话；未运行过 `/codex-swarm` 的新会话打开右侧面板时子代理页保持干净空态，同一会话再次创建时自动替换为当次子代理。
 - **独立「Swarm 通信壳模型（原生）」双联动下拉卡片 + `?` 毛玻璃说明**：自动聚合账号实时同步的原生模型及推理档位（内置官方默认目录兜底），支持原生模型 + 推理等级联动选择、选中即保存（默认 `Gemini 4 Hydrogen` + `Low`，单档模型自动显示 `Default` 并禁用），启动时由服务端精准解析真实模型标识或平滑兜底跟随主对话模型。
@@ -79,7 +80,9 @@ npm install --omit=dev
 ```text
 antigravity-codex-swarm/
 ├── plugin.json                  # Antigravity 插件清单
-├── mcp_config.json              # stdio MCP Server 注册配置
+├── mcp_config.json              # stdio MCP Server 注册配置（核心工具 eager 加载）
+├── hooks.json                   # ask_question 审批结果代码级硬链接 Hook（零监听 swarm）
+├── hooks/sync-approval.mjs      # < 30ms 审批状态同步脚本（自动放行无关会话与自定义文本）
 ├── skills/codex-swarm/SKILL.md  # /codex-swarm 独立命令编排规范
 ├── bin/codex-worker.mjs         # 给原生 Swarm 壳节点调用的 Codex CLI 桥接器
 ├── src/

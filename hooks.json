@@ -1,0 +1,23 @@
+{
+  "codex-swarm-approval-sync": {
+    "PostToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node hooks/sync-approval.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node hooks/sync-approval.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

@@ -8,7 +8,7 @@
 
 ## Highlights
 
-- **Zero Intrusion on Native `/swarm`**: No hooks intercepting native `swarm`, no host UI patching. Only activates when you explicitly invoke `/codex-swarm` (`disable-model-invocation: true`).
+- **Zero Intrusion on Native `/swarm`**: Never hooks native `swarm`, never patches host UI. Only activates when you explicitly invoke `/codex-swarm` (`disable-model-invocation: true`), and `hooks.json` immediately exits on any conversation without a pending Codex Swarm plan.
 - **Single Unified Group, Sorted Newest-to-Oldest**: Reads local `~/.codex/models_cache.json` directly (reuses your existing Codex CLI login with zero extra API keys), sorted by **major version DESC → minor version DESC → official `priority` ASC → `slug` ASC** into one unified `Codex Models` list (with hidden/special models collapsed cleanly at the bottom).
 - **Two Orthogonal Policy Switches + `Agent Auto` Reasoning Effort (Server-Enforced)**:
   - **Approval**: `Confirm` (default) / `Auto`
@@ -19,6 +19,7 @@
   - In `Confirm` mode, the coordinator strictly gates first — zero source reading, testing, or running other prompt-mentioned skills before user approval; it immediately creates the roster card and suspends via `ask_question`.
   - Renders an editable full roster card right inside the conversation where every edit auto-saves live (instant for selects/add/remove, 200ms debounce + blur flush for text inputs).
   - Suspends cleanly via Antigravity's native `ask_question` (no timeout, no forged user chat messages, no confirmation chatter).
+  - **Code-Level Approval Hard-Link (< 0.6s Instant Lock)**: `hooks/sync-approval.mjs` syncs plan status directly in code the moment you click Approve/Cancel, while the card polls ultra-lightweight `app_get_plan_status` every 500ms to flip green/read-only in under 0.6s and lets the coordinator skip an entire LLM round-trip.
   - After approval, auto-approval, or cancellation, the full roster card remains visible in clean read-only mode instead of collapsing away details.
 - **Strict Per-Conversation Isolation**: Each main conversation tracks only its own latest `/codex-swarm` plan. Opening the right side pane in a fresh conversation shows an empty Workers view and defaults to `Codex Models` — never leaking another conversation's history.
 - **Standalone Native Relay Shell Linked Dropdowns + `?` Glassmorphic Tooltip**: Automatically aggregates your account's synced native Antigravity models by base model and supported effort tiers (with built-in official fallback defaults), offering instant auto-saving **Native Model + Effort** dropdowns (default `Gemini 4 Hydrogen` + `Low`; single-tier models lock to disabled `Default`) and automatic server-side resolution on launch.
@@ -79,7 +80,9 @@ No Antigravity restart is required. Open **`Overview → Plugins → Codex Swarm
 ```text
 antigravity-codex-swarm/
 ├── plugin.json                  # Antigravity plugin manifest
-├── mcp_config.json              # stdio MCP server configuration
+├── mcp_config.json              # stdio MCP server configuration (eager core tools)
+├── hooks.json                   # ask_question approval sync hook (never hooks swarm)
+├── hooks/sync-approval.mjs      # < 30ms code-level plan status sync (no-op on unrelated sessions)
 ├── skills/codex-swarm/SKILL.md  # Isolated /codex-swarm coordinator workflow
 ├── bin/codex-worker.mjs         # Local Codex CLI bridge invoked by native Swarm shell workers
 ├── src/

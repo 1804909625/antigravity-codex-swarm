@@ -11,7 +11,7 @@ import {
 } from './i18n.js';
 import { applyThemeToDocument } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '1.3.2' }, {});
+const app = new App({ name: 'Codex Swarm', version: '1.4.0' }, {});
 
 const FALLBACK_NATIVE_MODELS = [
   { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'extra'], hasEfforts: true },

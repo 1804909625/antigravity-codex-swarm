@@ -12,7 +12,7 @@ import {
   renderRosterEditorRows,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm Approval', version: '1.3.2' }, {});
+const app = new App({ name: 'Codex Swarm Approval', version: '1.4.0' }, {});
 
 const state = {
   planId: null,
@@ -119,10 +119,32 @@ function scheduleStatusPoll() {
     state.pollTimer = null;
   }
   const plan = state.dashboard?.activePlan;
-  // Poll lightly ONLY while awaiting_approval; stop immediately once approved/launched/cancelled
+  // Lightweight 500ms status check ONLY while awaiting_approval; stops immediately once settled
   if (plan && plan.status === 'awaiting_approval') {
-    state.pollTimer = setTimeout(() => refresh(state.planId, true), 2000);
+    state.pollTimer = setTimeout(() => pollPlanStatus(), 500);
   }
+}
+
+async function pollPlanStatus() {
+  state.pollTimer = null;
+  const plan = state.dashboard?.activePlan;
+  if (!state.planId || !plan || plan.status !== 'awaiting_approval') return;
+
+  try {
+    const res = await app.callServerTool({
+      name: 'app_get_plan_status',
+      arguments: { planId: state.planId },
+    });
+    const nextStatus = res?.structuredContent?.status;
+    if (nextStatus && nextStatus !== 'awaiting_approval') {
+      // Status settled (e.g. approved/cancelled via ask_question hook): fetch full state once & lock read-only
+      await refresh(state.planId, false);
+      return;
+    }
+  } catch {
+    // Transient error: retry on next lightweight tick
+  }
+  scheduleStatusPoll();
 }
 
 async function refresh(planId = state.planId, isBackground = false) {

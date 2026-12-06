@@ -184,7 +184,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '1.3.2',
+    version: '1.4.0',
   });
 
   function getCatalog(includeHidden) {
@@ -721,18 +721,168 @@ export function createCodexSwarmServer({
     },
   );
 
-  // 6. Approve or cancel a plan
+  function materializeApprovedPlanBriefs(planId) {
+    const plan = store.assertPlanApproved(planId);
+    const settings = store.getSettings();
+    const catalog = loadCodexCatalog({
+      cachePath: modelsCachePath,
+      includeHidden: true,
+    });
+    const swarmAddPayloads = [];
+    let workersNormalized = false;
+
+    for (const w of plan.workers || []) {
+      if (w.provider === 'native') {
+        const payload = {
+          action: 'add',
+          name: w.name,
+          workspace: w.workspace || 'inherit',
+          brief: w.task,
+        };
+        if (w.model && w.model !== '(coordinator default)') {
+          payload.model = w.model;
+        }
+        swarmAddPayloads.push({
+          workerName: w.name,
+          provider: 'native',
+          actualModel: w.model,
+          reasoningEffort: '',
+          swarmAdd: payload,
+        });
+        continue;
+      }
+
+      // Belt-and-suspenders guard: never emit "auto" to codex exec
+      if (!w.reasoningEffort || w.reasoningEffort === AUTO_EFFORT) {
+        const entry = findCodexModel(catalog, w.model);
+        w.reasoningEffort = entry
+          ? pickEffortForRole(entry, { role: w.role, complexity: w.complexity })
+          : 'high';
+        workersNormalized = true;
+      } else if (catalog.ok) {
+        const entry = findCodexModel(catalog, w.model);
+        if (
+          entry &&
+          entry.supportedEfforts.length &&
+          !entry.supportedEfforts.includes(w.reasoningEffort)
+        ) {
+          w.reasoningEffort = pickNearestEffort(entry, w.reasoningEffort);
+          workersNormalized = true;
+        }
+      }
+
+      const taskMarkdown = [
+        `# Task for Worker: ${w.name}`,
+        `- Swarm: ${plan.swarmTitle}`,
+        `- Goal: ${plan.goal}`,
+        `- Role: ${w.role}`,
+        w.ownedPaths?.length ? `- Owned paths: ${w.ownedPaths.join(', ')}` : '',
+        '',
+        `## Instructions`,
+        w.task,
+        '',
+        `## Output Format`,
+        `Summarize the concrete changes made, files touched, verification commands/results, and any follow-up risks concisely.`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const taskFile = store.writeWorkerTaskFile(plan.id, w.name, taskMarkdown);
+      store.upsertWorkerState(plan.id, w.name, {
+        status: 'pending',
+        model: w.model,
+        modelDisplayName: w.modelDisplayName || w.model,
+        reasoningEffort: w.reasoningEffort,
+        serviceTier: w.serviceTier || 'default',
+        sandbox: w.sandbox || 'workspace-write',
+        taskFile,
+      });
+
+      const proxyBrief = buildCodexProxyBrief({
+        plan,
+        worker: w,
+        pluginRoot,
+        dataDir: store.dataDir,
+      });
+
+      const liveNativeModels =
+        Array.isArray(plan.nativeModels) && plan.nativeModels.length > 0
+          ? plan.nativeModels
+          : Array.isArray(settings.nativeModelsSnapshot)
+            ? settings.nativeModelsSnapshot
+            : [];
+
+      const preferredShellModel =
+        w.shellModel || settings.defaultShellModel || DEFAULT_SETTINGS.defaultShellModel;
+      const explicitWorkerEmbeddedEffort =
+        w.shellModel && !w.shellEffort
+          ? parseNativeModelEntry(w.shellModel)?.effort
+          : null;
+      const preferredShellEffort =
+        w.shellEffort ||
+        (explicitWorkerEmbeddedEffort
+          ? undefined
+          : settings.defaultShellEffort || DEFAULT_SETTINGS.defaultShellEffort);
+      const resolvedShellModel = resolveNativeShellModel(
+        preferredShellModel,
+        preferredShellEffort,
+        liveNativeModels,
+      );
+
+      const swarmAdd = {
+        action: 'add',
+        name: w.name,
+        workspace: w.workspace || 'share',
+        brief: proxyBrief,
+      };
+      if (resolvedShellModel) {
+        swarmAdd.model = resolvedShellModel;
+      }
+
+      swarmAddPayloads.push({
+        workerName: w.name,
+        provider: 'codex',
+        actualModel: w.model,
+        actualModelDisplayName: w.modelDisplayName || w.model,
+        reasoningEffort: w.reasoningEffort,
+        serviceTier: w.serviceTier || 'default',
+        shellModel: resolvedShellModel,
+        shellModelRequested: preferredShellModel,
+        shellEffortRequested: preferredShellEffort,
+        taskFile,
+        swarmAdd,
+      });
+    }
+
+    if (workersNormalized) {
+      store.savePlan(plan);
+    }
+    const launchedPlan = store.markPlanLaunched(plan.id);
+    return {
+      plan: launchedPlan,
+      swarmTitlePayload: { action: 'title', title: launchedPlan.swarmTitle },
+      workers: swarmAddPayloads,
+    };
+  }
+
+  // 6. Approve or cancel a plan (idempotent + optional prepare: true one-step materialize)
   server.registerTool(
     'codex_plan_approve',
     {
       title: 'Approve or Cancel Codex Swarm Plan',
       description:
-        'Approve (or cancel) a pending Codex Swarm plan after explicit user confirmation via ask_question. Omit `workers` to keep the latest live edits saved from the inline approval card.',
+        'Idempotently approve (or cancel) a Codex Swarm plan. Safe to call even if already approved/launched by the ask_question hook. Omit `workers` to preserve live card edits. Set `prepare: true` with decision="approve" to approve and return materialized swarmTitlePayload + workers payloads in one step.',
       inputSchema: {
         planId: z.string(),
         decision: z.enum(['approve', 'cancel']).default('approve'),
-        actor: z.enum(['user', 'panel']).optional(),
+        actor: z.enum(['user', 'panel', 'hook']).optional(),
         note: z.string().optional(),
+        prepare: z
+          .boolean()
+          .optional()
+          .describe(
+            'When true and decision="approve", also materialize worker task files and return swarmTitlePayload + workers payloads identical to codex_prepare_swarm_briefs.',
+          ),
         workers: z.array(workerInputSchema).min(1).optional(),
       },
     },
@@ -745,7 +895,7 @@ export function createCodexSwarmServer({
         };
       }
 
-      if (args.workers) {
+      if (args.workers && existing.status !== 'launched') {
         const settings = store.getSettings();
         const catalog = loadCodexCatalog({
           cachePath: modelsCachePath,
@@ -781,13 +931,34 @@ export function createCodexSwarmServer({
         note: args.note || '',
       });
 
+      if (args.decision === 'approve' && args.prepare === true) {
+        let prepared;
+        try {
+          prepared = materializeApprovedPlanBriefs(updated.id);
+        } catch (err) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: err.message }],
+          };
+        }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Approved & prepared ${prepared.workers.length} worker payload(s) for plan \`${prepared.plan.id}\` ("${prepared.plan.swarmTitle}"). Call native \`swarm(action="title")\` and \`swarm(action="add")\`:\n\n\`\`\`json\n${JSON.stringify(prepared.workers, null, 2)}\n\`\`\``,
+            },
+          ],
+          structuredContent: prepared,
+        };
+      }
+
       return {
         content: [
           {
             type: 'text',
             text:
-              updated.status === 'approved'
-                ? `Plan \`${updated.id}\` approved. Proceed directly to \`codex_prepare_swarm_briefs\`.`
+              updated.status === 'approved' || updated.status === 'launched'
+                ? `Plan \`${updated.id}\` is ${updated.status}. Proceed directly to \`codex_prepare_swarm_briefs\`.`
                 : `Plan \`${updated.id}\` cancelled.`,
           },
         ],
@@ -808,159 +979,23 @@ export function createCodexSwarmServer({
       },
     },
     async (args) => {
-      let plan;
+      let prepared;
       try {
-        plan = store.assertPlanApproved(args.planId);
+        prepared = materializeApprovedPlanBriefs(args.planId);
       } catch (err) {
         return {
           isError: true,
           content: [{ type: 'text', text: err.message }],
         };
       }
-
-      const settings = store.getSettings();
-      const catalog = loadCodexCatalog({
-        cachePath: modelsCachePath,
-        includeHidden: true,
-      });
-      const swarmAddPayloads = [];
-      let workersNormalized = false;
-
-      for (const w of plan.workers || []) {
-        if (w.provider === 'native') {
-          const payload = {
-            action: 'add',
-            name: w.name,
-            workspace: w.workspace || 'inherit',
-            brief: w.task,
-          };
-          if (w.model && w.model !== '(coordinator default)') {
-            payload.model = w.model;
-          }
-          swarmAddPayloads.push({
-            workerName: w.name,
-            provider: 'native',
-            actualModel: w.model,
-            reasoningEffort: '',
-            swarmAdd: payload,
-          });
-          continue;
-        }
-
-        // Belt-and-suspenders guard: never emit "auto" to codex exec
-        if (!w.reasoningEffort || w.reasoningEffort === AUTO_EFFORT) {
-          const entry = findCodexModel(catalog, w.model);
-          w.reasoningEffort = entry
-            ? pickEffortForRole(entry, { role: w.role, complexity: w.complexity })
-            : 'high';
-          workersNormalized = true;
-        } else if (catalog.ok) {
-          const entry = findCodexModel(catalog, w.model);
-          if (entry && entry.supportedEfforts.length && !entry.supportedEfforts.includes(w.reasoningEffort)) {
-            w.reasoningEffort = pickNearestEffort(entry, w.reasoningEffort);
-            workersNormalized = true;
-          }
-        }
-
-        const taskMarkdown = [
-          `# Task for Worker: ${w.name}`,
-          `- Swarm: ${plan.swarmTitle}`,
-          `- Goal: ${plan.goal}`,
-          `- Role: ${w.role}`,
-          w.ownedPaths?.length ? `- Owned paths: ${w.ownedPaths.join(', ')}` : '',
-          '',
-          `## Instructions`,
-          w.task,
-          '',
-          `## Output Format`,
-          `Summarize the concrete changes made, files touched, verification commands/results, and any follow-up risks concisely.`,
-        ]
-          .filter(Boolean)
-          .join('\n');
-
-        const taskFile = store.writeWorkerTaskFile(plan.id, w.name, taskMarkdown);
-        store.upsertWorkerState(plan.id, w.name, {
-          status: 'pending',
-          model: w.model,
-          modelDisplayName: w.modelDisplayName || w.model,
-          reasoningEffort: w.reasoningEffort,
-          serviceTier: w.serviceTier || 'default',
-          sandbox: w.sandbox || 'workspace-write',
-          taskFile,
-        });
-
-        const proxyBrief = buildCodexProxyBrief({
-          plan,
-          worker: w,
-          pluginRoot,
-          dataDir: store.dataDir,
-        });
-
-        const liveNativeModels =
-          Array.isArray(plan.nativeModels) && plan.nativeModels.length > 0
-            ? plan.nativeModels
-            : Array.isArray(settings.nativeModelsSnapshot)
-              ? settings.nativeModelsSnapshot
-              : [];
-
-        const preferredShellModel =
-          w.shellModel || settings.defaultShellModel || DEFAULT_SETTINGS.defaultShellModel;
-        const explicitWorkerEmbeddedEffort =
-          w.shellModel && !w.shellEffort
-            ? parseNativeModelEntry(w.shellModel)?.effort
-            : null;
-        const preferredShellEffort =
-          w.shellEffort ||
-          (explicitWorkerEmbeddedEffort
-            ? undefined
-            : settings.defaultShellEffort || DEFAULT_SETTINGS.defaultShellEffort);
-        const resolvedShellModel = resolveNativeShellModel(
-          preferredShellModel,
-          preferredShellEffort,
-          liveNativeModels,
-        );
-
-        const swarmAdd = {
-          action: 'add',
-          name: w.name,
-          workspace: w.workspace || 'share',
-          brief: proxyBrief,
-        };
-        if (resolvedShellModel) {
-          swarmAdd.model = resolvedShellModel;
-        }
-
-        swarmAddPayloads.push({
-          workerName: w.name,
-          provider: 'codex',
-          actualModel: w.model,
-          actualModelDisplayName: w.modelDisplayName || w.model,
-          reasoningEffort: w.reasoningEffort,
-          serviceTier: w.serviceTier || 'default',
-          shellModel: resolvedShellModel,
-          shellModelRequested: preferredShellModel,
-          shellEffortRequested: preferredShellEffort,
-          taskFile,
-          swarmAdd,
-        });
-      }
-
-      if (workersNormalized) {
-        store.savePlan(plan);
-      }
-      const launchedPlan = store.markPlanLaunched(plan.id);
       return {
         content: [
           {
             type: 'text',
-            text: `Prepared ${swarmAddPayloads.length} approved worker payload(s) for plan \`${launchedPlan.id}\` ("${launchedPlan.swarmTitle}"). Call native \`swarm(action="title")\` and \`swarm(action="add")\`:\n\n\`\`\`json\n${JSON.stringify(swarmAddPayloads, null, 2)}\n\`\`\``,
+            text: `Prepared ${prepared.workers.length} approved worker payload(s) for plan \`${prepared.plan.id}\` ("${prepared.plan.swarmTitle}"). Call native \`swarm(action="title")\` and \`swarm(action="add")\`:\n\n\`\`\`json\n${JSON.stringify(prepared.workers, null, 2)}\n\`\`\``,
           },
         ],
-        structuredContent: {
-          plan: launchedPlan,
-          swarmTitlePayload: { action: 'title', title: launchedPlan.swarmTitle },
-          workers: swarmAddPayloads,
-        },
+        structuredContent: prepared,
       };
     },
   );
@@ -1035,6 +1070,48 @@ export function createCodexSwarmServer({
       return {
         content: [{ type: 'text', text: 'Dashboard state loaded.' }],
         structuredContent: state,
+      };
+    },
+  );
+
+  // 10. Ultra-lightweight app-only plan status check (<2ms, single plan.json read)
+  server.registerTool(
+    'app_get_plan_status',
+    {
+      title: 'Get Lightweight Plan Status',
+      description:
+        'Ultra-fast app-only status check reading a single plan JSON file to return { id, status, approvalMode, approvedBy, updatedAt } without scanning model caches or history.',
+      inputSchema: {
+        planId: z.string(),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      const plan = store.getPlan(args.planId);
+      if (!plan) {
+        return {
+          content: [{ type: 'text', text: 'Plan not found.' }],
+          structuredContent: {
+            id: args.planId,
+            status: null,
+            approvalMode: null,
+            approvedBy: null,
+            updatedAt: null,
+          },
+        };
+      }
+      const statusData = {
+        id: plan.id,
+        status: plan.status,
+        approvalMode: plan.approvalMode || 'confirm',
+        approvedBy: plan.approvedBy || null,
+        updatedAt: plan.updatedAt || null,
+      };
+      return {
+        content: [{ type: 'text', text: `${plan.id}: ${plan.status}` }],
+        structuredContent: statusData,
       };
     },
   );

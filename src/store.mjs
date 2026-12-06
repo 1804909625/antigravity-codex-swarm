@@ -150,20 +150,27 @@ export class CodexSwarmStore {
     writeJsonAtomic(this.conversationIndexPath, idx);
   }
 
+  getConversationLatestPlan(conversationId) {
+    return this.getLatestPlanForConversation(conversationId);
+  }
+
   getLatestPlanForConversation(conversationId) {
     const cid = normalizeConversationId(conversationId);
     if (!cid) return null;
 
-    const idx = this.getConversationIndex();
-    const mappedId = idx[cid];
-    if (mappedId) {
+    if (fs.existsSync(this.conversationIndexPath)) {
+      const idx = this.getConversationIndex();
+      const mappedId = idx[cid];
+      if (!mappedId) {
+        return null;
+      }
       const plan = this.getPlan(mappedId);
       if (plan && normalizeConversationId(plan.conversationId) === cid) {
         return plan;
       }
     }
 
-    // Fallback scan strictly scoped to the same conversationId
+    // Legacy fallback scan only when index doesn't exist yet or mapped file is missing
     if (!fs.existsSync(this.plansDir)) return null;
     const matches = [];
     for (const f of fs.readdirSync(this.plansDir)) {
@@ -274,14 +281,32 @@ export class CodexSwarmStore {
     }
     const now = new Date().toISOString();
     if (decision === 'cancel' || decision === 'reject') {
+      if (plan.status === 'cancelled') {
+        if (note && note !== plan.approvalNote) {
+          plan.approvalNote = note;
+          return this.savePlan(plan);
+        }
+        return plan;
+      }
       plan.status = 'cancelled';
-      plan.cancelledAt = now;
-      plan.approvalNote = note;
+      plan.cancelledAt = plan.cancelledAt || now;
+      if (note) plan.approvalNote = note;
       return this.savePlan(plan);
+    }
+    // Idempotent approve: never downgrade already-launched plan back to approved
+    if (plan.status === 'launched') {
+      return plan;
+    }
+    if (plan.status === 'approved') {
+      if (note && note !== plan.approvalNote) {
+        plan.approvalNote = note;
+        return this.savePlan(plan);
+      }
+      return plan;
     }
     plan.status = 'approved';
     plan.approvedBy = actor;
-    plan.approvedAt = now;
+    plan.approvedAt = plan.approvedAt || now;
     plan.approvalNote = note;
     return this.savePlan(plan);
   }
