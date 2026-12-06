@@ -817,7 +817,7 @@ export function createCodexSwarmServer({
       const md = formatPlanMarkdownTable(plan);
       const nextStepNote =
         plan.status === 'awaiting_approval'
-          ? '\n\nNext: call native `ask_question` in this same turn to wait indefinitely for user approval or cancellation.'
+          ? '\n\nSTOP HERE AND END YOUR TURN NOW. Do NOT call `ask_question`, `codex_plan_approve`, `codex_swarm_run`, or any other tool. Wait for the user to click Approve or Reject directly on the inline roster card.'
           : '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}` + `open_codex_swarm_panel{conversationId, planId, tab: "swarm"}`.';
 
       return {
@@ -906,10 +906,10 @@ export function createCodexSwarmServer({
     {
       title: 'Approve or Cancel Codex Swarm Plan',
       description:
-        'Idempotently approve (or cancel) a Codex Swarm plan. Safe to call even if already approved by the ask_question hook. Omit `workers` to preserve live card edits. Set `launch: true` with decision="approve" to approve and immediately start all Codex workers in one step.',
+        'Idempotently approve, reject/cancel, or return for revision ("revise") a Codex Swarm plan. Omit `workers` to preserve live card edits. Set `launch: true` with decision="approve" to approve and immediately start all Codex workers in one step.',
       inputSchema: {
         planId: z.string(),
-        decision: z.enum(['approve', 'cancel']).default('approve'),
+        decision: z.enum(['approve', 'cancel', 'revise']).default('approve'),
         actor: z.enum(['user', 'panel', 'hook']).optional(),
         note: z.string().optional(),
         launch: z
@@ -960,11 +960,19 @@ export function createCodexSwarmServer({
         store.savePlan(existing);
       }
 
-      const updated = store.approvePlan(args.planId, {
-        decision: args.decision,
-        actor: args.actor || 'user',
-        note: args.note || '',
-      });
+      let updated;
+      try {
+        updated = store.approvePlan(args.planId, {
+          decision: args.decision,
+          actor: args.actor || 'user',
+          note: args.note || '',
+        });
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err.message }],
+        };
+      }
 
       if (args.decision === 'approve' && args.launch === true) {
         let launched;
@@ -997,7 +1005,9 @@ export function createCodexSwarmServer({
             text:
               updated.status === 'approved' || updated.status === 'launched'
                 ? `Plan \`${updated.id}\` is ${updated.status}. Call \`codex_swarm_run{planId: "${updated.id}"}\` to launch workers.`
-                : `Plan \`${updated.id}\` cancelled.`,
+                : updated.status === 'revision_requested'
+                  ? `Plan \`${updated.id}\` returned for revision${updated.revisionNote ? `: ${updated.revisionNote}` : ''}.`
+                  : `Plan \`${updated.id}\` cancelled.`,
           },
         ],
         structuredContent: { plan: updated },

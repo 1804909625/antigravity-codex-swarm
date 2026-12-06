@@ -394,26 +394,54 @@ export class CodexSwarmStore {
       throw err;
     }
     const now = new Date().toISOString();
+    const cleanNote = String(note || '').trim();
+
+    if (decision === 'revise') {
+      if (plan.status === 'launched') {
+        const err = new Error(`Plan "${planId}" is already launched and cannot be returned for revision.`);
+        err.code = 'PLAN_ALREADY_LAUNCHED';
+        throw err;
+      }
+      plan.status = 'revision_requested';
+      plan.revisedAt = plan.revisedAt || now;
+      if (cleanNote) {
+        plan.revisionNote = cleanNote;
+        plan.approvalNote = cleanNote;
+      }
+      return this.savePlan(plan);
+    }
+
     if (decision === 'cancel' || decision === 'reject') {
+      if (plan.status === 'launched') {
+        const err = new Error(`Plan "${planId}" is already launched; use codex_worker_stop instead.`);
+        err.code = 'PLAN_ALREADY_LAUNCHED';
+        throw err;
+      }
       if (plan.status === 'cancelled') {
-        if (note && note !== plan.approvalNote) {
-          plan.approvalNote = note;
+        if (cleanNote && cleanNote !== plan.approvalNote) {
+          plan.approvalNote = cleanNote;
           return this.savePlan(plan);
         }
         return plan;
       }
       plan.status = 'cancelled';
       plan.cancelledAt = plan.cancelledAt || now;
-      if (note) plan.approvalNote = note;
+      if (cleanNote) plan.approvalNote = cleanNote;
       return this.savePlan(plan);
     }
+
     // Idempotent approve: never downgrade already-launched plan back to approved
     if (plan.status === 'launched') {
       return plan;
     }
+    if (plan.status === 'cancelled' || plan.status === 'revision_requested') {
+      const err = new Error(`Plan "${planId}" is already ${plan.status} and cannot be approved.`);
+      err.code = 'PLAN_ALREADY_CLOSED';
+      throw err;
+    }
     if (plan.status === 'approved') {
-      if (note && note !== plan.approvalNote) {
-        plan.approvalNote = note;
+      if (cleanNote && cleanNote !== plan.approvalNote) {
+        plan.approvalNote = cleanNote;
         return this.savePlan(plan);
       }
       return plan;
@@ -421,7 +449,7 @@ export class CodexSwarmStore {
     plan.status = 'approved';
     plan.approvedBy = actor;
     plan.approvedAt = plan.approvedAt || now;
-    plan.approvalNote = note;
+    plan.approvalNote = cleanNote;
     return this.savePlan(plan);
   }
 
@@ -433,13 +461,20 @@ export class CodexSwarmStore {
       throw err;
     }
     if (plan.status === 'cancelled') {
-      const err = new Error(`Plan "${planId}" was cancelled by the user.`);
+      const err = new Error(`Plan "${planId}" was rejected/cancelled by the user.`);
       err.code = 'PLAN_CANCELLED';
+      throw err;
+    }
+    if (plan.status === 'revision_requested') {
+      const err = new Error(
+        `Plan "${planId}" was returned for revision by the user. Create a revised plan matching the user's feedback.`,
+      );
+      err.code = 'PLAN_REVISION_REQUESTED';
       throw err;
     }
     if (plan.status !== 'approved' && plan.status !== 'launched') {
       const err = new Error(
-        `APPROVAL_REQUIRED: Plan "${planId}" is currently "${plan.status}". Wait for explicit user approval via ask_question before launching Codex workers.`,
+        `APPROVAL_REQUIRED: Plan "${planId}" is currently "${plan.status}". Wait for the user to click Approve on the inline roster card before launching Codex workers.`,
       );
       err.code = 'APPROVAL_REQUIRED';
       throw err;

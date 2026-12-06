@@ -69,7 +69,7 @@ export function renderRosterEditorRows(
 ) {
   const loc = normalizeLocale(locale);
   const avStatus =
-    planStatus === 'cancelled'
+    planStatus === 'cancelled' || planStatus === 'revision_requested'
       ? 'interrupted'
       : planStatus === 'approved' || planStatus === 'launched'
         ? 'running'

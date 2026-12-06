@@ -279,6 +279,7 @@ export class CodexResourceReclaimer {
         !planHasActive &&
         !planHasDirty &&
         (plan.status === 'cancelled' ||
+          plan.status === 'revision_requested' ||
           (plan.status === 'launched' && planHasFinishedWorkers));
       if (planFinished && !protectedSet.has(plan.id)) {
         reclaimablePlans++;
@@ -486,6 +487,7 @@ export class CodexResourceReclaimer {
         // Step C: Clean old fully-reclaimed plan & worker history files
         const planEligibleByStatus =
           plan.status === 'cancelled' ||
+          plan.status === 'revision_requested' ||
           (plan.status === 'launched' && !planHasActiveOrPending);
         const planExpired =
           (mode === 'manual' && forceAllFinished) ||

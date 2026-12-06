@@ -25,7 +25,7 @@ import {
 } from './i18n.js';
 import { applyThemeToDocument, escapeHtml } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '2.3.0' }, {});
+const app = new App({ name: 'Codex Swarm', version: '2.4.0' }, {});
 
 const TOGGLE_AUX_PANE_RESULT_SCHEMA = {
   safeParse: (data) => ({
@@ -288,6 +288,7 @@ function statusLabel(status, locale) {
     approved: 'statusApproved',
     launched: 'statusLaunched',
     cancelled: 'statusCancelled',
+    revision_requested: 'statusRevisionRequested',
     pending: 'statusPending',
     running: 'statusRunning',
     completed: 'statusCompleted',

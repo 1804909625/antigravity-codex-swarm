@@ -2122,12 +2122,91 @@ html[data-theme="light"] .inline-dialog {
 }
 .card-footer {
   display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 12px 18px;
+  background: var(--surface);
+  border-top: 1px solid var(--border-1);
+}
+.card-footer-bar {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 11px 18px;
-  background: var(--surface);
-  border-top: 1px solid var(--border-1);
+}
+.card-footer-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.card-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.card-action-err {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.reject-drawer-box {
+  margin-top: 12px;
+  padding: 13px 14px;
+  border-radius: 18px;
+  background: var(--control-well);
+  border: 1px solid var(--border-2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.reject-drawer-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg);
+}
+.reject-drawer-textarea {
+  width: 100%;
+  min-height: 68px;
+  padding: 9px 12px !important;
+  border-radius: 14px !important;
+  background: var(--surface) !important;
+  border: 1px solid var(--border-1) !important;
+  color: var(--fg);
+  font-size: 12px !important;
+  line-height: 1.55;
+  resize: vertical;
+}
+.reject-drawer-textarea:focus { border-color: var(--iris-border) !important; }
+.reject-drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.revision-quote-box {
+  margin: 0 16px 12px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: var(--saffron-soft);
+  border: 1px solid var(--saffron-border);
+  font-size: 12px;
+  color: var(--fg);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.revision-quote-label {
+  color: var(--saffron);
+  font-weight: 500;
 }
 .sync-note { font-size: 11.5px; color: var(--fg-3); }
 .sync-note.ok { color: var(--ok); }

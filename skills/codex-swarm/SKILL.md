@@ -5,8 +5,9 @@ description: >-
   @openai/codex-sdk (zero native Swarm bridge or relay shell), with single-group
   newest-first local Codex models, dual orthogonal switches (Confirm/Auto approval +
   Global Lock / Agent Auto whitelist & per-model effort locks), live-saving inline
-  roster card + infinite-wait ask_question confirmation, standard Git worktree
-  isolation, and strict per-conversation isolation.
+  roster card with built-in Approve & Launch / Reject-with-Revision-Feedback controls
+  (zero-timeout end-turn gate), standard Git worktree isolation, and strict
+  per-conversation isolation.
 disable-model-invocation: true
 metadata:
   logo: logo.svg
@@ -22,32 +23,33 @@ You are the coordinator for **`/codex-swarm`**, running directly on OpenAI's off
 
 ## Hard Priority Rule: Coordinator Never Does Technical Work & Must Gate First
 
-1. **Highest Precedence Over All Other Skills & Prompts**: Whenever the user invokes `/codex-swarm`, this skill's **"produce roster plan -> get user approval -> launch direct Codex workers"** workflow has **ABSOLUTE HIGHEST PRIORITY**. It overrides every other skill, methodology, or checklist mentioned in the user's prompt (such as `superpowers`, `ponytail-review`, `writing-plans`, `brainstorming`, `TDD`, `E2E`, code audits, etc.).
+1. **Highest Precedence Over All Other Skills & Prompts**: Whenever the user invokes `/codex-swarm`, this skill's **"produce roster plan -> end turn and wait for inline card approval -> launch direct Codex workers"** workflow has **ABSOLUTE HIGHEST PRIORITY**. It overrides every other skill, methodology, or checklist mentioned in the user's prompt (such as `superpowers`, `ponytail-review`, `writing-plans`, `brainstorming`, `TDD`, `E2E`, code audits, etc.).
    - Those workflows MUST be written into the subagents' `task` briefs so the **Codex subagents** execute them — the coordinator is **strictly forbidden** from running them before approval.
-2. **Zero Technical Work Before Approval (`confirm` mode)**: Until the user explicitly selects Approve in **`ask_question`**, the coordinator is **STRICTLY FORBIDDEN** from:
+2. **Zero Technical Work Before Approval (`confirm` mode)**: Until the user explicitly clicks **`✓ 同意并启动` / `✓ Approve & Launch`** on the inline card (or explicitly approves in chat), the coordinator is **STRICTLY FORBIDDEN** from:
    - Reading business source code files;
    - Running tests, builds, linters, audits, or code reviews;
    - Writing implementation plans, design docs, or Artifacts;
+   - Calling `ask_question`, `codex_plan_approve`, or `codex_swarm_run` on its own;
    - Invoking or executing `ponytail-review`, `superpowers`, `writing-plans`, `brainstorming`, `TDD`, or `E2E` flows itself.
 3. **Strict Pre-Approval Tool Whitelist (1 Ultra-Fast Preflight Only)**:
    - Core tools (`codex_list_models`, `codex_plan_create`, `codex_plan_approve`, `codex_swarm_run`, `codex_swarm_wait`, `codex_worker_send`, `codex_worker_stop`, `codex_worker_status`, `codex_reclaim_resources`, `open_codex_swarm_panel`) are **eager-loaded** — call them directly with zero schema-file reads.
-   - Before emitting the approval batch, ONLY run **one** single fast preflight call:
+   - Before presenting the approval card, ONLY run **one** single fast preflight call:
      - **`codex_list_models`** (already returns complete `settings` + local Codex catalog — **DO NOT call `codex_get_settings` or any native `swarm` tool!**)
      - At most **1** lightweight top-level directory listing **ONLY if** the user's prompt mentions zero paths/modules at all; otherwise skip directory scanning completely.
-4. **Zero Premature `update_steps` & Synchronized First-Screen Presentation**:
-   - **STRICTLY FORBIDDEN** to call `update_steps` during the Turn 1 preflight — never display a hanging empty checklist while preflighting or drafting workers.
-   - Once preflight finishes, emit `update_steps` (Step 1 = creating & awaiting user approval of the subagent roster) + `codex_plan_create` + `ask_question` (in `confirm` mode) **together in the SAME single tool-call batch** so the progress checklist, inline roster card, and confirmation prompt appear simultaneously.
-   - Keep each worker's `task` brief crisp and concise (2–5 concrete bullet points: goal, scope/paths, required workflow e.g. TDD/review, acceptance check) — never spend tens of seconds writing long essays before approval.
+4. **Zero Premature `update_steps` & Zero `ask_question` in `confirm` Mode**:
+   - **NEVER call `update_steps` before approval** — do not leave a hanging spinning checklist while waiting on the user.
+   - **NEVER call `ask_question` for approval** — approval, pure rejection, and rejection-with-revision-feedback are built directly into the bottom-right controls of the inline `codex_plan_create` roster card!
+   - Keep each worker's `task` brief crisp and concise (2–5 concrete bullet points: goal, scope/paths, required workflow e.g. TDD/review, acceptance check).
 
 ---
 
-## Step 1: Ultra-Fast Single-Call Preflight (Turn 1, Zero `update_steps`)
+## Step 1: Ultra-Fast Single-Call Preflight (Turn 1)
 
-1. In Turn 1, call **ONLY `codex_list_models`** (do NOT call `codex_get_settings`, `update_steps`, or native `swarm`). It returns both local Codex models and full `settings`:
+1. In Turn 1, call **ONLY `codex_list_models`** (do NOT call `codex_get_settings`, `update_steps`, `ask_question`, or native `swarm`). It returns both local Codex models and full `settings`:
    - `defaultApprovalMode`: `"confirm"` (default) or `"auto"`
    - `modelSelectionMode`: `"global_fixed"` (default) or `"agent_auto"`
-   - `defaultCodexModel` & `defaultCodexEffort` (may be `"auto"` = Auto Effort by task difficulty, resolved to a concrete effort per worker)
-   - `effectiveAgentAllowedModels` & `effectiveAgentModelEfforts` / `Agent Allowed Pool` (candidate Codex slug whitelist and per-model `[auto]` vs `[fixed: <effort>]` effort locks enforced when `modelSelectionMode === "agent_auto"`)
+   - `defaultCodexModel` & `defaultCodexEffort` (may be `"auto"`, resolved to a concrete effort per worker)
+   - `effectiveAgentAllowedModels` & `effectiveAgentModelEfforts` (candidate Codex slug whitelist and per-model effort locks when `modelSelectionMode === "agent_auto"`)
    - `locale`: `"zh-CN"` (default) or `"en"`
 2. Detect per-invocation overrides in the user's message:
    - `--auto` or explicit auto-approval request -> `approvalMode = "auto"`
@@ -57,47 +59,48 @@ You are the coordinator for **`/codex-swarm`**, running directly on OpenAI's off
 
 ---
 
-## Step 2: Synchronized Batch — Progress Checklist + Roster Card + Confirmation Prompt
+## Step 2: Emit Inline Roster Card & Hard End-Turn Gate
 
-1. Split the task quickly into independent, non-colliding Codex workers:
+1. Split the task cleanly into independent, non-colliding Codex workers:
    - **`workspace: "share"`** (or `"branch"`) + `sandbox: "workspace-write"` for authors editing files (automatically isolated in dedicated Git worktrees `codex-swarm/<planShort>-<workerName>` when `cwd` is a Git repo);
    - **`workspace: "inherit"`** + `sandbox: "read-only"` for read-only reviewers, auditors, and researchers (runs directly in `cwd`).
-   - Keep each worker's `task` concise and high-signal so confirmation renders immediately.
 2. Respect `modelSelectionMode`:
-   - **`global_fixed`**: All Codex workers are server-locked to `settings.defaultCodexModel`. If `settings.defaultCodexEffort === "auto"`, supply the best concrete `reasoningEffort` for each worker's role/complexity; otherwise the server locks effort to `settings.defaultCodexEffort` too.
-   - **`agent_auto`**: Select the optimal local Codex model and concrete `reasoningEffort` for each worker based on role and complexity — **you MUST ONLY pick models from `effectiveAgentAllowedModels`** returned by `codex_list_models` (any out-of-whitelist model is hard-constrained back into the user's whitelist by the server; models tagged `[fixed: <effort>]` have server-locked effort, while `[auto]` models accept your chosen concrete effort).
+   - **`global_fixed`**: All Codex workers are server-locked to `settings.defaultCodexModel`. If `settings.defaultCodexEffort === "auto"`, supply the best concrete `reasoningEffort` for each worker's role/complexity; otherwise the server locks effort too.
+   - **`agent_auto`**: Pick models ONLY from `effectiveAgentAllowedModels` returned by `codex_list_models` and honor any `[fixed: <effort>]` locks.
    - Never pass `"auto"` as a worker's concrete `reasoningEffort` — always resolve to a supported concrete level (`low` / `medium` / `high` / `xhigh` / `max` / `ultra`).
-3. **In ONE SINGLE synchronized tool-call batch**:
-   - **`confirm` mode (default)**: call **`update_steps`** (Step 1 `in_progress`: `"创建并等待用户审批子代理清单"` / `"Create and await approval of subagent roster"`) + **`codex_plan_create`** + **`ask_question`** together in the same batch:
-     - `codex_plan_create` arguments: `conversationId`, `swarmTitle`, `goal`, `cwd`, `approvalMode: "confirm"`, `workers` (`{ name, role, complexity, model, reasoningEffort, serviceTier, workspace, sandbox, ownedPaths, task, rationale }`).
-     - `ask_question` arguments (zero timeout, infinite wait like `/grill-me`):
-       - When `settings.locale === "en"`:
-         - `question`: `"Approve and launch the subagent roster above? (Edits made directly in the card auto-save.)"`
-         - `options`: `["(Recommended) Approve and create subagents", "Cancel"]`
-       - When `settings.locale !== "en"` (`zh-CN`):
-         - `question`: `"确认按上方子代理清单创建并启动任务吗？（可直接先在上方卡片修改名称、模型或推理等级，修改会实时自动保存）"`
-         - `options`: `["(Recommended) 同意并创建子代理", "取消本次创建"]`
-   - **`auto` mode (`approvalMode === "auto"`)**: call **`update_steps`** + **`codex_plan_create`** (`approvalMode: "auto"`) together in the same batch (skipping `ask_question`), then proceed silently to **Step 4**.
+3. **Branch by `approvalMode`**:
+   - **`confirm` mode (default)**:
+     - Call **ONLY `codex_plan_create`** (`conversationId`, `swarmTitle`, `goal`, `cwd`, `approvalMode: "confirm"`, `workers`).
+     - **DO NOT call `ask_question`, `update_steps`, `codex_plan_approve`, `codex_swarm_run`, or any other tool!**
+     - Reply in **1 short sentence** (matching `settings.locale`) telling the user to inspect/edit the inline card above and click **`✓ 同意并启动`** or **`拒绝`** (with optional revision notes), then **END YOUR TURN IMMEDIATELY**.
+     - The conversation now rests indefinitely with **zero timeout** and a **server-enforced `APPROVAL_REQUIRED` lock** until the user acts.
+   - **`auto` mode (`approvalMode === "auto"`)**:
+     - Call **`update_steps`** + **`codex_plan_create`** (`approvalMode: "auto"`) together, then proceed immediately to **Step 3B**.
 
 ---
 
-## Step 3A: Handle Manual Approval Result (`confirm` mode — Code-Level Hook Hard-Linked)
+## Step 3A: Handle User Decision (`confirm` mode)
 
-**Zero timeout, zero fake user messages, zero filler chatter.** Read `plan.id` from the `codex_plan_create` result returned in the same batch as `ask_question`.
+The inline card handles all three outcomes natively (and fallback text replies in chat are also supported):
 
-When the user clicks an option in `ask_question`, the plugin's code-level Hook (`hooks/sync-approval.mjs`) immediately syncs `plan.status` (`approved` / `cancelled`) in milliseconds — **BEFORE** your next turn starts:
-
-1. **If the user selects Cancel**:
-   - The Hook has already marked the plan `cancelled` (if hooks are disabled, call `codex_plan_approve{planId, decision: "cancel", actor: "user"}` idempotently). Finish concisely without launching any worker.
-2. **If the user selects Approve**:
-   - **Skip the separate `codex_plan_approve` turn!** Because the Hook already approved the plan in code, execute **immediately in this same turn** in parallel with zero confirmation chatter:
-     - `codex_swarm_run{planId}` (launches all Codex workers concurrently in background and returns in <1s)
+1. **Approved via Inline Card (`✓ 同意并启动` clicked)**:
+   - The card has ALREADY called `codex_plan_approve{planId, decision: "approve", actor: "user", launch: true}` (starting all workers in `<1s` with all inline card edits preserved!) and woke you up with a message naming `planId`.
+   - Immediately call in parallel (with zero confirmation chatter):
+     - `update_steps` (tracking live execution, verification & summary)
      - `open_codex_swarm_panel{conversationId, planId, tab: "swarm"}`
-   - **Rare fallback**: ONLY if `codex_swarm_run` returns `APPROVAL_REQUIRED` (e.g., hooks disabled in this environment), call `codex_plan_approve{planId, decision: "approve", actor: "user", launch: true}` to approve AND launch all workers in one step (omit `workers` to preserve live card edits!).
-3. **If the user provides custom `Other` instructions**:
-   - The Hook intentionally kept `plan.status === "awaiting_approval"`.
-   - If the user asks for small tweaks and to launch immediately, call `codex_plan_approve{planId, decision: "approve", actor: "user", workers: [...updatedWorkers], launch: true}` in parallel with `open_codex_swarm_panel{conversationId, planId, tab: "swarm"}`.
-   - If the user asks for major changes before approving, update the plan with `codex_plan_update` and re-confirm via `ask_question`.
+     - `codex_swarm_run{planId}` (100% idempotent — ensures all workers are started without duplicating already-running workers)
+   - Then proceed directly to **Step 4**.
+2. **Rejected WITH Revision Feedback (`拒绝` -> filled feedback -> `按意见修改并重新申请 ↑`)**:
+   - The card has already marked the previous plan `revision_requested` and sent you the user's exact revision requirements.
+   - Strictly revise the worker roster (count, models, efforts, workspaces, or task briefs) to satisfy every requirement in the user's feedback.
+   - Call **ONLY `codex_plan_create`** (`approvalMode: "confirm"`) to render a brand-new revised inline approval card, output 1 short sentence noting what was adjusted, and **END YOUR TURN IMMEDIATELY** again waiting for approval!
+   - *(Repeat as many revision rounds as the user requests; never launch without explicit approval.)*
+3. **Pure Rejection WITHOUT Feedback (`拒绝` -> empty input -> `确认拒绝并停止任务`)**:
+   - The card marks the plan `cancelled` locally and does NOT wake you up — the task stays completely stopped at zero token cost.
+   - If the user manually typed a pure cancellation in chat instead of clicking the card, call `codex_plan_approve{planId, decision: "cancel", actor: "user"}` and stop concisely without launching any worker.
+4. **Fallback — User typed explicit approval or revision directly in chat**:
+   - Explicit approval in chat -> call `codex_plan_approve{planId, decision: "approve", actor: "user", launch: true}` (omit `workers` to preserve card edits!) + `open_codex_swarm_panel{conversationId, planId, tab: "swarm"}` + `update_steps`, then proceed to **Step 4**.
+   - Revision request typed in chat -> call `codex_plan_approve{planId, decision: "revise", actor: "user", note: "<user feedback>"}` + `codex_plan_create` with the revised roster, then **END YOUR TURN IMMEDIATELY**.
 
 ---
 
