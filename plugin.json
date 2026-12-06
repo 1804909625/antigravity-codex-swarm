@@ -1,7 +1,7 @@
 {
   "name": "codex-swarm",
   "displayName": "Codex Swarm",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Layer local Codex GPT model groups, dual-mode subagent creation (default approval gate or auto selection), and Codex proxy execution on top of Antigravity's native Swarm without modifying /swarm.",
   "author": {
     "name": "1804909625",
