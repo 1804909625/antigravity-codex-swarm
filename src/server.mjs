@@ -384,14 +384,7 @@ export function createCodexSwarmServer({
       });
 
       const requestedTab = args.tab;
-      const tab =
-        requestedTab === 'models'
-          ? 'models'
-          : requestedTab === 'swarm' || requestedTab === 'workers' || requestedTab === 'plan'
-            ? 'swarm'
-            : activePlan
-              ? 'swarm'
-              : 'models';
+      const tab = requestedTab === 'models' ? 'models' : 'swarm';
 
       return {
         content: [
@@ -404,6 +397,7 @@ export function createCodexSwarmServer({
           conversationId: boundConversationId,
           planId: activePlan?.id || null,
           tab,
+          explicitTab: requestedTab || null,
           defaultApprovalMode: settings.defaultApprovalMode,
           modelSelectionMode: settings.modelSelectionMode,
           defaultCodexModel: settings.defaultCodexModel,
@@ -547,7 +541,7 @@ export function createCodexSwarmServer({
         resetAgentAllowedModels: z.boolean().optional(),
         agentModelEfforts: z.record(z.string(), z.string()).optional(),
         autoReclaimEnabled: z.boolean().optional(),
-        reclaimTtlHours: z.union([z.literal(1), z.literal(24), z.literal(168)]).optional(),
+        reclaimTtlHours: z.union([z.literal(1), z.literal(4), z.literal(24), z.literal(168)]).optional(),
         reclaimSkipDirtyWorktrees: z.boolean().optional(),
         locale: z.enum(['zh-CN', 'en']).optional(),
         showHiddenModels: z.boolean().optional(),
@@ -570,7 +564,7 @@ export function createCodexSwarmServer({
         patch.autoReclaimEnabled = Boolean(args.autoReclaimEnabled);
       }
       if (args.reclaimTtlHours !== undefined) {
-        patch.reclaimTtlHours = normalizeReclaimTtlHours(args.reclaimTtlHours, 24);
+        patch.reclaimTtlHours = normalizeReclaimTtlHours(args.reclaimTtlHours, 4);
       }
       if (args.reclaimSkipDirtyWorktrees !== undefined) {
         patch.reclaimSkipDirtyWorktrees = Boolean(args.reclaimSkipDirtyWorktrees);
@@ -855,7 +849,7 @@ export function createCodexSwarmServer({
           content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
         };
       }
-      if (plan.status === 'launched' || plan.status === 'cancelled') {
+      if (plan.status !== 'awaiting_approval') {
         return {
           isError: true,
           content: [

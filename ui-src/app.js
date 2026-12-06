@@ -4,73 +4,84 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import {
+  COORDINATOR_BEE_CFG,
+  getWorkerAvatar,
+  normalizeAvatarStatus,
+  renderAvatarBadge,
+  renderQueenBeeLogo,
+} from './bee-avatars.js';
+import {
+  buildCompactLogEntries,
+  buildWorkerTurnsViewModel,
+  cleanActivityLine,
+  stripMarkdownInline,
+} from './feed-utils.js';
+import {
   formatCompactTokens,
   formatDurationMs,
   formatEffortLabel,
   normalizeLocale,
   t,
 } from './i18n.js';
-import { applyThemeToDocument } from './shared.js';
+import { applyThemeToDocument, escapeHtml } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '2.2.0' }, {});
+const app = new App({ name: 'Codex Swarm', version: '2.3.0' }, {});
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
-
-// Minimal Zod-v3-compatible passthrough schema for Antigravity host extension RPCs
 const TOGGLE_AUX_PANE_RESULT_SCHEMA = {
-  safeParse: (data) => ({ success: true, data: data && typeof data === 'object' ? data : {} }),
+  safeParse: (data) => ({
+    success: true,
+    data: data && typeof data === 'object' ? data : {},
+  }),
 };
 
 const state = {
-  tab: 'models', // 'models' | 'swarm'
-  userPickedTab: false,
+  screen: 'home', // 'home' | 'settings'
+  userPickedScreen: false,
+  requestedTab: null,
   swarmSubView: 'overview', // 'overview' | 'feed' | 'workers' | 'graph'
   lastSwarmSubView: null,
-  feedSort: 'desc', // 'desc' (newest first) | 'asc' (oldest first)
-  feedWorkerFilter: 'all',
+  tasksOpen: false,
+  boardFilter: 'all', // 'all' | workerName
+  boardMode: 'chat', // 'chat' | 'raw'
+  expandedWorked: new Set(),
+  expandedThoughts: new Set(),
+  expandedRawRows: new Set(),
+  expandedMembers: new Set(),
+  openGroups: new Set(['__visible__']),
+  stopAllArmed: false,
+  stopSingleArmed: null,
+  reclaimPending: null, // null | 'safe' | 'dirty'
   isGlobalView: false,
   selectedGlobalPlanId: null,
   boundConversationId: null,
   boundPlanId: null,
   dashboard: null,
-  expandedWorkers: new Set(),
-  openGroups: new Set(['__visible__']),
   followupDrafts: new Map(),
   sendingFollowups: new Set(),
   busy: false,
   reclaiming: false,
-  dirtyForceArmed: false,
-  dirtyForceTimer: null,
   stoppingKeys: new Set(),
   pollTimer: null,
   toasts: [],
-  lastSelectionMode: null,
-  lastTab: null,
   mounted: false,
+  lastPlanIdForAutoExpand: null,
+};
+
+const graphPhysics = {
+  planId: null,
+  seedOffset: 0.38,
+  nodes: new Map(), // workerName -> { x, y, dragged }
+  stageW: 680,
+  stageH: 460,
+  hoveredName: null,
 };
 
 const MAX_ACTIVE_TOASTS = 2;
-const TOAST_ICONS = {
-  success: '✓',
-  info: '●',
-  warn: '!',
-  error: '×',
-};
-
+const TOAST_ICONS = { success: '✓', info: '●', warn: '!', error: '✕' };
 const dom = {};
 
 function getLocale() {
   return normalizeLocale(state.dashboard?.settings?.locale);
-}
-
-function workerHueClass(workerName, planWorkers = []) {
-  const idx = planWorkers.findIndex((w) => w.name === workerName);
-  if (idx >= 0) return `hue-${idx % 6}`;
-  let hash = 0;
-  for (let i = 0; i < String(workerName || '').length; i++) {
-    hash = (hash * 31 + String(workerName).charCodeAt(i)) >>> 0;
-  }
-  return `hue-${hash % 6}`;
 }
 
 function resolveFileFullPath(rawPath, baseDir = '') {
@@ -112,7 +123,7 @@ async function copyTextToClipboard(text) {
       return true;
     }
   } catch {
-    // Fall back to execCommand inside sandboxed iframe
+    // Fallback below
   }
   try {
     const ta = document.createElement('textarea');
@@ -156,7 +167,7 @@ async function openFileInAuxPaneOrCopy(rawPath, baseDir = '') {
         return;
       }
     } catch {
-      // Unsupported host (-32601) or surface without aux pane -> fall back to clipboard copy
+      // Unsupported host -> fallback to clipboard copy
     }
   }
 
@@ -171,45 +182,18 @@ async function openFileInAuxPaneOrCopy(rawPath, baseDir = '') {
 function dismissToast(entry) {
   if (!entry || entry.leaving) return;
   entry.leaving = true;
-  if (entry.timer) {
-    clearTimeout(entry.timer);
-    entry.timer = null;
-  }
+  if (entry.timer) clearTimeout(entry.timer);
   const idx = state.toasts.indexOf(entry);
   if (idx !== -1) state.toasts.splice(idx, 1);
-
-  const el = entry.el;
-  if (!el || !el.isConnected) return;
-
-  let cleaned = false;
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    if (entry.cleanupTimer) {
-      clearTimeout(entry.cleanupTimer);
-      entry.cleanupTimer = null;
-    }
-    el.remove();
-  };
-
-  el.addEventListener('animationend', cleanup, { once: true });
-  entry.cleanupTimer = setTimeout(cleanup, 240);
-  el.classList.add('is-leaving');
-}
-
-function scheduleToastDismiss(entry, ms) {
-  if (entry.leaving) return;
-  if (entry.timer) clearTimeout(entry.timer);
-  entry.remainingMs = Math.max(150, ms);
-  entry.startedAt = Date.now();
-  entry.timer = setTimeout(() => dismissToast(entry), entry.remainingMs);
+  if (!entry.el || !entry.el.isConnected) return;
+  entry.el.classList.add('is-leaving');
+  setTimeout(() => entry.el.remove(), 200);
 }
 
 function showToast(msg, toneOrIsError = 'success') {
   if (!dom.toastLayer) return;
   const text = String(msg || '').trim();
   if (!text) return;
-
   const tone =
     toneOrIsError === true
       ? 'error'
@@ -218,23 +202,7 @@ function showToast(msg, toneOrIsError = 'success') {
         : ['success', 'info', 'warn', 'error'].includes(toneOrIsError)
           ? toneOrIsError
           : 'success';
-  const durationMs = tone === 'error' ? 3800 : 2400;
-
-  const existing = state.toasts.find(
-    (item) => !item.leaving && item.tone === tone && item.text === text,
-  );
-  if (existing) {
-    existing.el.classList.remove('is-paused');
-    existing.el.style.setProperty('--toast-duration', `${durationMs}ms`);
-    const bar = existing.el.querySelector('.toast-progress');
-    if (bar) {
-      bar.style.animation = 'none';
-      void bar.offsetWidth;
-      bar.style.animation = '';
-    }
-    scheduleToastDismiss(existing, durationMs);
-    return;
-  }
+  const durationMs = tone === 'error' ? 3600 : 2500;
 
   while (state.toasts.length >= MAX_ACTIVE_TOASTS) {
     dismissToast(state.toasts[0]);
@@ -243,90 +211,91 @@ function showToast(msg, toneOrIsError = 'success') {
   const el = document.createElement('div');
   el.className = `toast-pill tone-${tone}`;
   el.setAttribute('role', tone === 'error' || tone === 'warn' ? 'alert' : 'status');
-  el.style.setProperty('--toast-duration', `${durationMs}ms`);
+  el.innerHTML = `<span aria-hidden="true">${TOAST_ICONS[tone] || '✓'}</span><span>${escapeHtml(text)}</span>`;
 
-  const iconEl = document.createElement('span');
-  iconEl.className = 'toast-icon';
-  iconEl.setAttribute('aria-hidden', 'true');
-  iconEl.textContent = TOAST_ICONS[tone] || '✓';
-
-  const msgEl = document.createElement('span');
-  msgEl.className = 'toast-msg';
-  msgEl.textContent = text;
-
-  const barEl = document.createElement('span');
-  barEl.className = 'toast-progress';
-  barEl.setAttribute('aria-hidden', 'true');
-
-  el.append(iconEl, msgEl, barEl);
-
-  const entry = {
-    el,
-    tone,
-    text,
-    timer: null,
-    cleanupTimer: null,
-    startedAt: Date.now(),
-    remainingMs: durationMs,
-    paused: false,
-    leaving: false,
-  };
-
-  el.addEventListener('click', () => {
-    dismissToast(entry);
-  });
-
-  el.addEventListener('mouseenter', () => {
-    if (entry.leaving || entry.paused) return;
-    entry.paused = true;
-    if (entry.timer) {
-      clearTimeout(entry.timer);
-      entry.timer = null;
-    }
-    entry.remainingMs = Math.max(
-      200,
-      entry.remainingMs - (Date.now() - entry.startedAt),
-    );
-    el.classList.add('is-paused');
-  });
-
-  el.addEventListener('mouseleave', () => {
-    if (entry.leaving || !entry.paused) return;
-    entry.paused = false;
-    el.classList.remove('is-paused');
-    scheduleToastDismiss(entry, entry.remainingMs);
-  });
-
+  const entry = { el, tone, text, timer: null, leaving: false };
+  el.addEventListener('click', () => dismissToast(entry));
+  entry.timer = setTimeout(() => dismissToast(entry), durationMs);
   state.toasts.push(entry);
   dom.toastLayer.appendChild(el);
-  scheduleToastDismiss(entry, durationMs);
+}
+
+function playEnter(el) {
+  if (!el) return;
+  el.classList.remove('motion-enter');
+  void el.offsetWidth;
+  el.classList.add('motion-enter');
 }
 
 function setBusy(flag) {
   state.busy = flag;
   if (!state.mounted) return;
-  dom.shell
-    .querySelectorAll('[data-busy-lock="1"]')
-    .forEach((el) => {
-      el.disabled = flag || el.dataset.lockedDisabled === '1';
-    });
+  dom.shell.querySelectorAll('[data-busy-lock="1"]').forEach((el) => {
+    el.disabled = flag || el.dataset.lockedDisabled === '1';
+  });
 }
 
-function statusMeta(status, locale) {
-  const map = {
-    awaiting_approval: ['statusAwaiting', 'warn'],
-    approved: ['statusApproved', 'ok'],
-    launched: ['statusLaunched', 'accent'],
-    cancelled: ['statusCancelled', 'warn'],
-    pending: ['statusPending', 'muted'],
-    running: ['statusRunning', 'accent'],
-    completed: ['statusCompleted', 'ok'],
-    waiting: ['statusWaiting', 'ok'],
-    failed: ['statusFailed', 'danger'],
-    interrupted: ['statusInterrupted', 'warn'],
+function statusPalette(status) {
+  const norm = normalizeAvatarStatus(status);
+  if (norm === 'running') {
+    return {
+      main: '#8052ff',
+      text: 'var(--iris-text)',
+      bg: 'var(--iris-soft)',
+      border: 'transparent',
+      icon: '●',
+    };
+  }
+  if (norm === 'completed') {
+    return {
+      main: '#22b89a',
+      text: 'var(--ok)',
+      bg: 'var(--ok-soft)',
+      border: '#22b89a',
+      icon: '✓',
+    };
+  }
+  if (norm === 'failed') {
+    return {
+      main: '#ff5c6c',
+      text: 'var(--danger)',
+      bg: 'var(--danger-soft)',
+      border: '#ff5c6c',
+      icon: '✕',
+    };
+  }
+  if (norm === 'interrupted') {
+    return {
+      main: '#ffb829',
+      text: 'var(--saffron)',
+      bg: 'var(--saffron-soft)',
+      border: '#ffb829',
+      icon: '■',
+    };
+  }
+  return {
+    main: '#9a9a9a',
+    text: 'var(--fg-3)',
+    bg: 'var(--surface-2)',
+    border: 'var(--border-2)',
+    icon: '○',
   };
-  const [key, tone] = map[status] || ['statusReady', 'muted'];
-  return [t(locale, key), tone];
+}
+
+function statusLabel(status, locale) {
+  const map = {
+    awaiting_approval: 'statusAwaiting',
+    approved: 'statusApproved',
+    launched: 'statusLaunched',
+    cancelled: 'statusCancelled',
+    pending: 'statusPending',
+    running: 'statusRunning',
+    completed: 'statusCompleted',
+    waiting: 'statusWaiting',
+    failed: 'statusFailed',
+    interrupted: 'statusInterrupted',
+  };
+  return t(locale, map[status] || 'statusReady');
 }
 
 function formatShortTime(isoStr) {
@@ -350,315 +319,632 @@ function formatPlanTimeShort(isoStr) {
   return `${mm}-${dd} ${hh}:${mi}`;
 }
 
-function jumpToWorkerDetail(workerName) {
-  if (!workerName) return;
-  state.expandedWorkers.add(workerName);
-  state.swarmSubView = 'workers';
-  patchSwarmSubViewVisibility();
-  patchSwarmDashboardIncremental();
-  const target = dom.workersDetailList.querySelector(
-    `[data-worker-name="${CSS.escape(workerName)}"]`,
-  );
-  if (target) target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+function getEffectiveUsage(st) {
+  if (!st) return null;
+  if (st.totalUsage && (st.totalUsage.input_tokens || st.totalUsage.output_tokens)) {
+    return st.totalUsage;
+  }
+  if (st.usage && (st.usage.input_tokens || st.usage.output_tokens)) {
+    return st.usage;
+  }
+  return null;
 }
 
-// Mount static page skeleton ONCE — never wipes root.innerHTML afterwards
+function formatWorkerTokens(st, loc) {
+  const u = getEffectiveUsage(st);
+  if (!u) return '';
+  return t(loc, 'workerTokens', {
+    input: formatCompactTokens(u.input_tokens),
+    output: formatCompactTokens(u.output_tokens),
+  });
+}
+
+function getWorkerEffectiveStatus(plan, st) {
+  return st?.status || (plan?.status === 'launched' ? 'pending' : plan?.status || 'pending');
+}
+
+function getWorkerOneLine(plan, w, st, loc) {
+  const effStatus = getWorkerEffectiveStatus(plan, st);
+  if (effStatus === 'running') {
+    return cleanActivityLine(st?.currentActivity || t(loc, 'overviewNoActivity'), 130);
+  }
+  if (effStatus === 'failed' && st?.error) {
+    return cleanActivityLine(st.error, 130);
+  }
+  if (st?.lastMessage) {
+    return stripMarkdownInline(st.lastMessage, 130);
+  }
+  if (st?.currentActivity) {
+    return cleanActivityLine(st.currentActivity, 130);
+  }
+  return stripMarkdownInline(w.task || t(loc, 'overviewNoActivity'), 130);
+}
+
+function getWorkerProgress(plan, st, loc) {
+  const effStatus = getWorkerEffectiveStatus(plan, st);
+  const filesCount = st?.changedFiles?.length || 0;
+  const turnsCount = st?.turns?.length || 0;
+  const eventsCount = st?.recentEvents?.length || 0;
+  if (effStatus === 'completed' || effStatus === 'waiting') {
+    return {
+      pct: 100,
+      label:
+        filesCount > 0
+          ? t(loc, 'workerFiles', { count: filesCount })
+          : turnsCount > 0
+            ? `${turnsCount}/${turnsCount}`
+            : '100%',
+    };
+  }
+  if (effStatus === 'running') {
+    const pct = Math.min(88, Math.max(22, 18 + eventsCount * 5));
+    return {
+      pct,
+      label: filesCount > 0 ? t(loc, 'workerFiles', { count: filesCount }) : `${pct}%`,
+    };
+  }
+  if (effStatus === 'failed') return { pct: 45, label: '✕' };
+  if (effStatus === 'cancelled' || effStatus === 'interrupted') return { pct: 35, label: '■' };
+  return { pct: 8, label: '0%' };
+}
+
+function collectPlanMetrics(plan, workerStates) {
+  const workers = Array.isArray(plan?.workers) ? plan.workers : [];
+  let completed = 0;
+  let running = 0;
+  let failed = 0;
+  let interrupted = 0;
+  let totalIn = 0;
+  let totalOut = 0;
+  let maxDuration = 0;
+  let maxUpdatedMs = 0;
+
+  for (const w of workers) {
+    const st = workerStates.find((x) => x.workerName === w.name);
+    const effStatus = getWorkerEffectiveStatus(plan, st);
+    const norm = normalizeAvatarStatus(effStatus);
+    if (norm === 'completed') completed++;
+    else if (norm === 'running') running++;
+    else if (norm === 'failed') failed++;
+    else if (norm === 'interrupted') interrupted++;
+
+    const u = getEffectiveUsage(st);
+    if (u) {
+      totalIn += Number(u.input_tokens || 0);
+      totalOut += Number(u.output_tokens || 0);
+    }
+    if (st?.lastDurationMs && st.lastDurationMs > maxDuration) {
+      maxDuration = st.lastDurationMs;
+    }
+    const updMs = Date.parse(st?.updatedAt || '');
+    if (Number.isFinite(updMs) && updMs > maxUpdatedMs) {
+      maxUpdatedMs = updMs;
+    }
+  }
+
+  const startMs = Date.parse(plan?.launchedAt || plan?.createdAt || '');
+  let elapsedMs = maxDuration;
+  if (running > 0 && Number.isFinite(startMs)) {
+    elapsedMs = Math.max(maxDuration, Date.now() - startMs);
+  } else if (Number.isFinite(startMs) && maxUpdatedMs > startMs) {
+    elapsedMs = maxUpdatedMs - startMs;
+  }
+
+  return {
+    total: workers.length,
+    completed,
+    running,
+    failed,
+    interrupted,
+    totalIn,
+    totalOut,
+    elapsedMs,
+  };
+}
+
+function findCatalogModelBySlug(slug) {
+  const all = state.dashboard?.catalog?.allModels || [];
+  return all.find((m) => m.slug === slug) || null;
+}
+
+function getEffectiveAgentAllowedSet() {
+  const allModels = state.dashboard?.catalog?.allModels || [];
+  const allGroups = state.dashboard?.catalog?.groups || [];
+  const visibleModels = allGroups.find((g) => !g.hidden)?.models || [];
+  const allSlugSet = new Set(allModels.map((m) => m.slug));
+  const saved = Array.isArray(state.dashboard?.settings?.agentAllowedModels)
+    ? state.dashboard.settings.agentAllowedModels.filter((x) => allSlugSet.has(x))
+    : [];
+
+  let slugs;
+  if (saved.length > 0) {
+    const savedSet = new Set(saved);
+    slugs = allModels.map((m) => m.slug).filter((x) => savedSet.has(x));
+  } else {
+    slugs = (visibleModels.length ? visibleModels : allModels).map((m) => m.slug);
+  }
+  return { slugs, set: new Set(slugs), visibleCount: visibleModels.length };
+}
+
+function syncTabIndicator() {
+  if (!state.mounted || state.screen !== 'home') return;
+  const rail = dom.homeTabRail;
+  const ind = dom.homeTabIndicator;
+  const activeBtn = rail?.querySelector(`.home-tab[data-subview="${state.swarmSubView}"]`);
+  if (!rail || !ind || !activeBtn) return;
+  ind.style.width = `${activeBtn.offsetWidth}px`;
+  ind.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
+}
+
+function setScreen(nextScreen) {
+  if (!state.mounted) {
+    state.screen = nextScreen;
+    return;
+  }
+  const changed = state.screen !== nextScreen;
+  state.screen = nextScreen;
+  dom.screenHome.hidden = nextScreen !== 'home';
+  dom.screenSettings.hidden = nextScreen !== 'settings';
+  if (changed) {
+    playEnter(nextScreen === 'home' ? dom.screenHome : dom.screenSettings);
+  }
+  if (nextScreen === 'home') {
+    requestAnimationFrame(() => {
+      syncTabIndicator();
+      if (state.swarmSubView === 'graph') patchGraphSubView(false);
+    });
+  } else {
+    patchSettingsView(false);
+  }
+}
+
+function setSubView(nextView) {
+  const changed = state.swarmSubView !== nextView;
+  state.swarmSubView = nextView;
+  state.lastSwarmSubView = nextView;
+
+  dom.homeTabRail.querySelectorAll('.home-tab').forEach((btn) => {
+    const active = btn.dataset.subview === nextView;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+
+  dom.paneOverview.hidden = nextView !== 'overview';
+  dom.paneFeed.hidden = nextView !== 'feed';
+  dom.paneMembers.hidden = nextView !== 'workers';
+  dom.paneGraph.hidden = nextView !== 'graph';
+
+  if (changed) {
+    const activePane =
+      nextView === 'overview'
+        ? dom.paneOverview
+        : nextView === 'feed'
+          ? dom.paneFeed
+          : nextView === 'workers'
+            ? dom.paneMembers
+            : dom.paneGraph;
+    playEnter(activePane);
+  }
+
+  if (nextView === 'graph') {
+    requestAnimationFrame(() => patchGraphSubView(false));
+  }
+  requestAnimationFrame(syncTabIndicator);
+}
+
+function jumpToWorkerChat(workerName) {
+  if (!workerName) return;
+  state.boardFilter = workerName;
+  state.stopSingleArmed = null;
+  if (state.screen !== 'home') setScreen('home');
+  setSubView('feed');
+  patchFeedSubView(true);
+}
+
+// =========================================================================
+// MOUNT SHELL ONCE
+// =========================================================================
 function mountShellOnce() {
   if (state.mounted) return;
   const root = document.getElementById('app');
   if (!root) return;
 
   root.innerHTML = `
-    <div class="shell" id="cs-shell">
-      <div class="topbar">
-        <div class="brand">
-          <span class="prism-dot"></span>
-          <span id="brand-title">Codex Swarm</span>
-        </div>
-        <div class="topbar-right">
-          <button type="button" class="lang-btn" id="btn-lang" data-busy-lock="1">EN</button>
-          <button type="button" class="icon-btn" id="btn-refresh">↻</button>
-        </div>
-      </div>
+    <div id="toast-layer" class="toast-layer" aria-live="polite" aria-atomic="true"></div>
+    <div class="shell" id="shell">
 
-      <div class="policy-card">
-        <div class="policy-row">
-          <span class="policy-label" id="lbl-approval-mode"></span>
-          <div class="seg" role="radiogroup" aria-labelledby="lbl-approval-mode">
-            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-approval="confirm" data-busy-lock="1" id="btn-approval-confirm"></button>
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-approval="auto" data-busy-lock="1" id="btn-approval-auto"></button>
+      <!-- =============================================================
+           SCREEN A: HOME = 100% SUBAGENT MONITOR
+           ============================================================= -->
+      <div id="screen-home" class="screen-stack">
+        <header class="home-header">
+          <div class="home-header-row">
+            <div class="home-brand-area">
+              ${renderQueenBeeLogo(26)}
+              <h1 class="home-title" id="home-title">Codex Swarm</h1>
+            </div>
+            <div class="home-actions">
+              <div id="stop-all-area"></div>
+              <span id="home-run-badge" class="run-status-badge">
+                <span class="run-status-dot"></span>
+                <span id="home-run-badge-text"></span>
+              </span>
+              <span class="v-divider"></span>
+              <button id="btn-refresh" type="button" class="dala-ghost-pill dala-trans refresh-pill-btn" aria-label="Refresh">↻</button>
+              <button id="btn-open-settings" type="button" class="dala-ghost-pill dala-trans settings-entry-btn">
+                <span aria-hidden="true">⚙</span>
+                <span id="lbl-settings-btn"></span>
+                <span id="settings-dirty-dot" class="settings-dirty-dot" hidden></span>
+              </button>
+            </div>
           </div>
-        </div>
-        <div class="policy-row">
-          <span class="policy-label" id="lbl-selection-mode"></span>
-          <div class="seg" role="radiogroup" aria-labelledby="lbl-selection-mode">
-            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-selection="global_fixed" data-busy-lock="1" id="btn-selection-global"></button>
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-selection="agent_auto" data-busy-lock="1" id="btn-selection-agent"></button>
+
+          <div id="global-picker-bar" class="global-picker-bar" hidden>
+            <span class="tiny" id="lbl-global-picker" style="white-space:nowrap;"></span>
+            <select id="global-plan-select" class="global-picker-select"></select>
+            <span class="tiny mono" id="global-picker-count" style="white-space:nowrap;"></span>
           </div>
-        </div>
-      </div>
 
-      <div class="tabs-row">
-        <div class="subtabs" role="tablist">
-          <button type="button" class="subtab-btn active" role="tab" aria-selected="true" data-tab="models" id="tab-models-btn"></button>
-          <button type="button" class="subtab-btn" role="tab" aria-selected="false" data-tab="swarm" id="tab-workers-btn"></button>
-        </div>
-        <span class="tiny mono readout-text" id="active-default-readout"></span>
-      </div>
+          <div id="home-tab-bar" class="tab-rail-bar">
+            <nav id="home-tab-rail" class="tab-rail" role="tablist">
+              <button type="button" class="home-tab dala-trans active" data-subview="overview" role="tab" aria-selected="true">
+                <span id="lbl-tab-overview"></span>
+              </button>
+              <button type="button" class="home-tab dala-trans" data-subview="feed" role="tab" aria-selected="false">
+                <span id="lbl-tab-feed"></span>
+                <span class="home-tab-count" id="cnt-tab-feed">0</span>
+              </button>
+              <button type="button" class="home-tab dala-trans" data-subview="workers" role="tab" aria-selected="false">
+                <span id="lbl-tab-workers"></span>
+                <span class="home-tab-count" id="cnt-tab-workers">0</span>
+              </button>
+              <button type="button" class="home-tab dala-trans" data-subview="graph" role="tab" aria-selected="false">
+                <span id="lbl-tab-graph"></span>
+              </button>
+              <span id="home-tab-indicator" class="tab-indicator"></span>
+            </nav>
+            <span id="home-policy-hint" class="home-policy-hint"></span>
+          </div>
+        </header>
 
-      <div id="view-models" class="tab-panel">
-        <div class="surface empty-box" id="models-empty"></div>
-        <div class="surface" id="models-surface" hidden>
-          <div class="pool-bar-wrap" id="agent-pool-wrap" aria-hidden="true">
-            <div class="pool-bar-inner">
-              <div class="agent-pool-bar" id="agent-pool-bar">
-                <div class="agent-pool-top">
-                  <span class="agent-pool-count" id="agent-pool-count"></span>
-                  <button type="button" class="btn btn-xs" id="btn-select-all-visible" data-busy-lock="1" tabindex="-1"></button>
+        <!-- Home Empty State -->
+        <section id="home-empty" class="dala-surface monitor-empty-card" hidden>
+          ${renderAvatarBadge(COORDINATOR_BEE_CFG, 54, 'coordinator')}
+          <div class="monitor-empty-title" id="home-empty-title"></div>
+          <div class="monitor-empty-hint" id="home-empty-hint"></div>
+          <button type="button" id="btn-empty-settings" class="dala-pill-cta dala-trans" style="padding:7px 16px;margin-top:4px;"></button>
+        </section>
+
+        <!-- Active Plan Content -->
+        <div id="home-board" hidden>
+          <!-- TAB 1: OVERVIEW -->
+          <section id="pane-overview" class="pane-stack">
+            <div class="dala-surface goal-card">
+              <div class="eyebrow" id="lbl-goal-eyebrow"></div>
+              <div class="goal-title" id="overview-goal-text"></div>
+              <div class="goal-meta" id="overview-goal-meta"></div>
+            </div>
+
+            <div class="dala-surface progress-card">
+              <button type="button" id="btn-toggle-tasks" class="progress-summary-btn dala-trans">
+                <div class="progress-left">
+                  <span class="progress-check-badge" id="overview-check-badge">✓</span>
+                  <span class="truncate" id="overview-summary-line" style="font-size:12.5px;"></span>
                 </div>
-                <div class="tiny agent-pool-hint" id="agent-pool-hint"></div>
-              </div>
-            </div>
-          </div>
-          <div id="models-groups-list" data-selection-mode="global_fixed"></div>
-        </div>
-
-        <div class="reclaim-card" id="reclaim-card">
-          <div class="reclaim-head">
-            <span class="reclaim-title" id="reclaim-card-title"></span>
-            <span class="tiny mono" id="reclaim-last-run"></span>
-          </div>
-          <div class="reclaim-summary-bar">
-            <span class="chip" id="reclaim-stat-sessions"></span>
-            <span class="chip" id="reclaim-stat-worktrees"></span>
-            <span class="chip warn" id="reclaim-stat-dirty" hidden></span>
-          </div>
-          <div class="policy-row">
-            <span class="policy-label" id="lbl-reclaim-auto"></span>
-            <div class="seg" role="radiogroup" aria-labelledby="lbl-reclaim-auto">
-              <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-reclaim-auto="on" data-busy-lock="1" id="btn-reclaim-auto-on"></button>
-              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-reclaim-auto="off" data-busy-lock="1" id="btn-reclaim-auto-off"></button>
-            </div>
-          </div>
-          <div class="policy-row">
-            <span class="policy-label" id="lbl-reclaim-ttl"></span>
-            <div class="seg" role="radiogroup" aria-labelledby="lbl-reclaim-ttl">
-              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-reclaim-ttl="1" data-busy-lock="1" id="btn-reclaim-ttl-1"></button>
-              <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-reclaim-ttl="24" data-busy-lock="1" id="btn-reclaim-ttl-24"></button>
-              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-reclaim-ttl="168" data-busy-lock="1" id="btn-reclaim-ttl-168"></button>
-            </div>
-          </div>
-          <div class="reclaim-check-row" id="row-reclaim-skip-dirty" role="checkbox" aria-checked="true" tabindex="0">
-            <div class="reclaim-check-text">
-              <span class="policy-label" id="lbl-reclaim-skip-dirty" style="color:var(--fg);"></span>
-              <span class="tiny" id="hint-reclaim-skip-dirty"></span>
-            </div>
-            <span class="check-badge is-checkbox checked" id="badge-reclaim-skip-dirty" aria-hidden="true"><span class="check-mark">✓</span></span>
-          </div>
-          <div class="reclaim-actions">
-            <button type="button" class="btn btn-primary btn-xs" id="btn-reclaim-now"></button>
-            <button type="button" class="btn btn-warn-xs" id="btn-reclaim-force-dirty" hidden></button>
-          </div>
-        </div>
-      </div>
-
-      <div id="view-swarm" class="tab-panel" hidden>
-        <div class="global-picker-bar" id="global-picker-bar" hidden>
-          <span class="global-picker-label" id="global-picker-label"></span>
-          <select class="global-picker-select" id="global-plan-select"></select>
-          <span class="chip" id="global-picker-count"></span>
-        </div>
-
-        <div class="surface empty-box" id="swarm-empty">
-          <div id="swarm-empty-title"></div>
-          <div class="tiny" id="swarm-empty-hint" style="margin-top:4px;"></div>
-        </div>
-
-        <div class="swarm-board" id="swarm-board" hidden>
-          <div class="board-header-card">
-            <div class="board-title-row">
-              <div class="board-title-left">
-                <strong class="board-title-text truncate" id="plan-title"></strong>
-              </div>
-              <div class="board-title-right">
-                <button type="button" class="btn btn-xs btn-danger-xs" id="btn-stop-all" hidden></button>
-                <span class="live-pill" id="board-live-pill">
-                  <span class="live-dot" aria-hidden="true"></span>
-                  <span id="board-live-text"></span>
-                </span>
-              </div>
-            </div>
-
-            <div class="board-progress-wrap">
-              <div class="progress-track">
-                <div class="progress-fill" id="board-progress-fill"></div>
-              </div>
-              <div class="board-telemetry">
-                <span id="board-progress-text"></span>
-                <div class="telemetry-stats">
-                  <span class="telemetry-stat">
-                    <span id="lbl-stat-elapsed"></span>
-                    <strong class="mono" id="val-stat-elapsed">0.0s</strong>
-                  </span>
-                  <span class="telemetry-stat" id="wrap-stat-tokens">
-                    <span id="lbl-stat-tokens"></span>
-                    <strong class="mono" id="val-stat-tokens">in 0 / out 0</strong>
-                  </span>
+                <div class="progress-right">
+                  <span class="mono" id="overview-summary-stats"></span>
+                  <span id="tasks-caret" class="caret-rot">›</span>
+                </div>
+              </button>
+              <div id="tasks-acc" class="acc-wrap">
+                <div class="acc-inner">
+                  <div id="tasks-checklist" class="tasks-checklist"></div>
                 </div>
               </div>
             </div>
-          </div>
 
-          <div class="board-subnav">
-            <div class="board-subtabs" role="tablist">
-              <button type="button" class="board-subtab active" role="tab" aria-selected="true" data-subview="overview" id="subtab-overview">
-                <span id="lbl-subview-overview"></span>
-              </button>
-              <button type="button" class="board-subtab" role="tab" aria-selected="false" data-subview="feed" id="subtab-feed">
-                <span id="lbl-subview-feed"></span>
-                <span class="subtab-badge" id="badge-subview-feed">0</span>
-              </button>
-              <button type="button" class="board-subtab" role="tab" aria-selected="false" data-subview="workers" id="subtab-workers">
-                <span id="lbl-subview-workers"></span>
-                <span class="subtab-badge" id="badge-subview-workers">0</span>
-              </button>
-              <button type="button" class="board-subtab" role="tab" aria-selected="false" data-subview="graph" id="subtab-graph">
-                <span id="lbl-subview-graph"></span>
-              </button>
+            <div class="section-block">
+              <div class="section-eyebrow" id="lbl-overview-threads"></div>
+              <div id="overview-threads" class="threads-list"></div>
             </div>
-          </div>
 
-          <div id="subpanel-overview" class="board-subpanel">
-            <div class="goal-card">
-              <span class="goal-label" id="goal-card-label"></span>
-              <div class="goal-text" id="goal-card-text"></div>
-              <div class="goal-cwd mono truncate" id="goal-card-cwd" hidden></div>
+            <div class="section-block">
+              <div class="section-eyebrow" id="lbl-overview-team"></div>
+              <div id="overview-team" class="team-grid"></div>
             </div>
-            <div class="overview-grid" id="overview-workers-grid"></div>
-          </div>
+          </section>
 
-          <div id="subpanel-feed" class="board-subpanel" hidden>
-            <div class="surface">
-              <div class="feed-toolbar">
-                <div class="feed-filters" id="feed-filters"></div>
-                <button type="button" class="btn btn-xs" id="btn-feed-sort"></button>
+          <!-- TAB 2: LIVE FEED / NATIVE CONVERSATION WINDOW -->
+          <section id="pane-feed" class="pane-stack" hidden>
+            <div class="board-toolbar">
+              <div id="board-filters" class="board-filters"></div>
+              <div class="mode-switch">
+                <button type="button" id="btn-mode-chat" class="mode-switch-btn dala-trans active"></button>
+                <button type="button" id="btn-mode-raw" class="mode-switch-btn dala-trans"></button>
               </div>
-              <div class="empty-box" id="feed-empty" hidden></div>
-              <div class="feed-list" id="feed-list"></div>
             </div>
-          </div>
 
-          <div id="subpanel-workers" class="board-subpanel" hidden>
-            <div class="surface" id="workers-detail-list"></div>
-          </div>
-
-          <div id="subpanel-graph" class="board-subpanel" hidden>
-            <div class="graph-surface">
-              <div class="graph-stage" id="graph-stage"></div>
-              <div class="graph-footer" id="graph-footer"></div>
+            <div class="dala-surface board-window">
+              <div id="board-window-header" class="board-window-header"></div>
+              <div id="board-stream" class="board-stream"></div>
+              <div id="board-footer" class="board-footer"></div>
             </div>
-          </div>
+          </section>
+
+          <!-- TAB 3: MEMBERS -->
+          <section id="pane-members" class="members-list" hidden></section>
+
+          <!-- TAB 4: ORGANIC BEE-AVATAR CONSTELLATION GRAPH -->
+          <section id="pane-graph" class="dala-surface graph-panel" hidden>
+            <div class="graph-header">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+                <span style="color:var(--fg);font-weight:500;" id="lbl-graph-title"></span>
+                <span id="lbl-graph-legend"></span>
+              </div>
+              <div style="display:flex;align-items:center;gap:10px;">
+                <button type="button" id="btn-graph-relayout" class="dala-ghost-pill dala-trans" style="padding:3px 10px;font-size:11.5px;"></button>
+                <span style="color:var(--saffron);" id="lbl-graph-hover-hint"></span>
+              </div>
+            </div>
+            <div id="graph-stage" class="hive-stage graph-bg"></div>
+          </section>
         </div>
       </div>
+
+      <!-- =============================================================
+           SCREEN B: DEDICATED SETTINGS VIEW (3 Clean Cards, Zero Avatar Clutter)
+           ============================================================= -->
+      <div id="screen-settings" class="screen-stack" hidden>
+        <header class="settings-header">
+          <div class="settings-header-left">
+            <button type="button" id="btn-back-home" class="dala-ghost-pill dala-trans settings-back-btn">
+              <span>←</span>
+              <span id="lbl-back-home"></span>
+            </button>
+            <div>
+              <h2 class="settings-title" id="lbl-settings-title"></h2>
+              <div class="settings-sub" id="lbl-settings-sub"></div>
+            </div>
+          </div>
+          <button type="button" id="btn-locale" class="dala-ghost-pill dala-trans" style="padding:5px 12px;" data-busy-lock="1"></button>
+        </header>
+
+        <!-- Card 1: Launch Approval -->
+        <section class="dala-surface settings-card">
+          <div class="settings-card-row">
+            <div>
+              <div class="eyebrow" id="lbl-approval-mode"></div>
+              <div class="settings-card-desc" id="lbl-approval-desc"></div>
+            </div>
+            <div class="pill-seg" role="radiogroup">
+              <button type="button" class="pill-seg-btn dala-trans" data-approval="confirm" data-busy-lock="1" id="btn-approval-confirm"></button>
+              <button type="button" class="pill-seg-btn dala-trans" data-approval="auto" data-busy-lock="1" id="btn-approval-auto"></button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Card 2: Coupled Model Strategy & Model List -->
+        <section class="dala-surface models-card">
+          <div class="models-card-head">
+            <div>
+              <div class="eyebrow" id="lbl-strategy-models"></div>
+              <div class="settings-card-desc" id="lbl-strategy-models-desc"></div>
+            </div>
+            <div class="pill-seg" role="radiogroup">
+              <button type="button" class="pill-seg-btn dala-trans" data-selection="global_fixed" data-busy-lock="1" id="btn-selection-global"></button>
+              <button type="button" class="pill-seg-btn dala-trans" data-selection="agent_auto" data-busy-lock="1" id="btn-selection-agent"></button>
+            </div>
+          </div>
+
+          <div id="models-body-wrap" class="models-card-body">
+            <div id="models-empty" class="tiny" style="text-align:center;padding:18px;" hidden></div>
+            <div id="models-surface" hidden style="display:flex;flex-direction:column;gap:12px;">
+              <div class="models-toolbar">
+                <div>
+                  <div class="models-section-title" id="models-section-title"></div>
+                  <div class="models-section-hint" id="models-section-hint"></div>
+                </div>
+                <button type="button" id="btn-select-all-visible" class="dala-ghost-pill dala-trans" style="padding:4px 12px;" data-busy-lock="1"></button>
+              </div>
+              <div id="models-groups-list" class="models-scroll-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Card 3: History & Reclaim -->
+        <section class="dala-surface settings-card reclaim-stack">
+          <div class="settings-card-row">
+            <div>
+              <div class="eyebrow" id="lbl-reclaim-title"></div>
+              <div class="settings-card-desc" id="lbl-reclaim-desc"></div>
+            </div>
+            <span class="tiny mono" id="rc-last"></span>
+          </div>
+
+          <div class="reclaim-stats-row">
+            <span class="reclaim-stat-pill" id="rc-sess"></span>
+            <span class="reclaim-stat-pill" id="rc-wt"></span>
+            <span class="reclaim-stat-pill is-dirty" id="rc-dirty" hidden></span>
+          </div>
+
+          <div class="reclaim-grid">
+            <div class="reclaim-control-row">
+              <span id="lbl-rc-auto"></span>
+              <div class="pill-seg" role="radiogroup">
+                <button type="button" class="pill-seg-btn dala-trans" data-reclaim-auto="on" data-busy-lock="1" id="btn-rc-auto-on"></button>
+                <button type="button" class="pill-seg-btn dala-trans" data-reclaim-auto="off" data-busy-lock="1" id="btn-rc-auto-off"></button>
+              </div>
+            </div>
+            <div class="reclaim-control-row">
+              <span id="lbl-rc-ttl"></span>
+              <div class="pill-seg" role="radiogroup">
+                <button type="button" class="pill-seg-btn dala-trans" data-reclaim-ttl="1" data-busy-lock="1" id="btn-rc-ttl-1"></button>
+                <button type="button" class="pill-seg-btn dala-trans" data-reclaim-ttl="4" data-busy-lock="1" id="btn-rc-ttl-4"></button>
+                <button type="button" class="pill-seg-btn dala-trans" data-reclaim-ttl="24" data-busy-lock="1" id="btn-rc-ttl-24"></button>
+                <button type="button" class="pill-seg-btn dala-trans" data-reclaim-ttl="168" data-busy-lock="1" id="btn-rc-ttl-168"></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="reclaim-check-row dala-trans" id="row-rc-skip-dirty" role="checkbox" tabindex="0" aria-checked="true">
+            <div>
+              <div style="font-size:12px;color:var(--fg);" id="lbl-rc-skip-dirty"></div>
+              <div class="tiny" id="hint-rc-skip-dirty"></div>
+            </div>
+            <span class="check-badge checked" id="badge-rc-skip-dirty" aria-hidden="true">✓</span>
+          </div>
+
+          <div class="reclaim-actions-section">
+            <div class="reclaim-btn-row">
+              <button type="button" id="rc-btn-safe" class="dala-pill-cta dala-trans" style="padding:7px 16px;"></button>
+              <button type="button" id="rc-btn-dirty" class="dala-warn-pill dala-trans" hidden></button>
+            </div>
+            <div id="rc-confirm-acc" class="acc-wrap">
+              <div class="acc-inner">
+                <div id="rc-confirm-box" class="reclaim-confirm-box"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
     </div>
-    <div id="toast-layer" class="toast-layer" aria-live="polite" aria-atomic="false"></div>
   `;
 
-  dom.shell = document.getElementById('cs-shell');
-  dom.brandTitle = document.getElementById('brand-title');
-  dom.btnLang = document.getElementById('btn-lang');
-  dom.btnRefresh = document.getElementById('btn-refresh');
-  dom.lblApprovalMode = document.getElementById('lbl-approval-mode');
-  dom.btnApprovalConfirm = document.getElementById('btn-approval-confirm');
-  dom.btnApprovalAuto = document.getElementById('btn-approval-auto');
-  dom.lblSelectionMode = document.getElementById('lbl-selection-mode');
-  dom.btnSelectionGlobal = document.getElementById('btn-selection-global');
-  dom.btnSelectionAgent = document.getElementById('btn-selection-agent');
+  // Cache DOM refs
+  dom.shell = document.getElementById('shell');
   dom.toastLayer = document.getElementById('toast-layer');
-  dom.tabModelsBtn = document.getElementById('tab-models-btn');
-  dom.tabWorkersBtn = document.getElementById('tab-workers-btn');
-  dom.activeDefaultReadout = document.getElementById('active-default-readout');
-  dom.viewModels = document.getElementById('view-models');
-  dom.viewSwarm = document.getElementById('view-swarm');
-  dom.modelsEmpty = document.getElementById('models-empty');
-  dom.modelsSurface = document.getElementById('models-surface');
-  dom.agentPoolWrap = document.getElementById('agent-pool-wrap');
-  dom.agentPoolBar = document.getElementById('agent-pool-bar');
-  dom.agentPoolCount = document.getElementById('agent-pool-count');
-  dom.btnSelectAllVisible = document.getElementById('btn-select-all-visible');
-  dom.agentPoolHint = document.getElementById('agent-pool-hint');
-  dom.modelsGroupsList = document.getElementById('models-groups-list');
+  dom.screenHome = document.getElementById('screen-home');
+  dom.screenSettings = document.getElementById('screen-settings');
 
-  // Home page History & Reclaim DOM refs
-  dom.reclaimCard = document.getElementById('reclaim-card');
-  dom.reclaimCardTitle = document.getElementById('reclaim-card-title');
-  dom.reclaimLastRun = document.getElementById('reclaim-last-run');
-  dom.reclaimStatSessions = document.getElementById('reclaim-stat-sessions');
-  dom.reclaimStatWorktrees = document.getElementById('reclaim-stat-worktrees');
-  dom.reclaimStatDirty = document.getElementById('reclaim-stat-dirty');
-  dom.lblReclaimAuto = document.getElementById('lbl-reclaim-auto');
-  dom.btnReclaimAutoOn = document.getElementById('btn-reclaim-auto-on');
-  dom.btnReclaimAutoOff = document.getElementById('btn-reclaim-auto-off');
-  dom.lblReclaimTtl = document.getElementById('lbl-reclaim-ttl');
-  dom.btnReclaimTtl1 = document.getElementById('btn-reclaim-ttl-1');
-  dom.btnReclaimTtl24 = document.getElementById('btn-reclaim-ttl-24');
-  dom.btnReclaimTtl168 = document.getElementById('btn-reclaim-ttl-168');
-  dom.rowReclaimSkipDirty = document.getElementById('row-reclaim-skip-dirty');
-  dom.lblReclaimSkipDirty = document.getElementById('lbl-reclaim-skip-dirty');
-  dom.hintReclaimSkipDirty = document.getElementById('hint-reclaim-skip-dirty');
-  dom.badgeReclaimSkipDirty = document.getElementById('badge-reclaim-skip-dirty');
-  dom.btnReclaimNow = document.getElementById('btn-reclaim-now');
-  dom.btnReclaimForceDirty = document.getElementById('btn-reclaim-force-dirty');
+  dom.homeTitle = document.getElementById('home-title');
+  dom.stopAllArea = document.getElementById('stop-all-area');
+  dom.homeRunBadge = document.getElementById('home-run-badge');
+  dom.homeRunBadgeText = document.getElementById('home-run-badge-text');
+  dom.btnRefresh = document.getElementById('btn-refresh');
+  dom.btnOpenSettings = document.getElementById('btn-open-settings');
+  dom.lblSettingsBtn = document.getElementById('lbl-settings-btn');
+  dom.settingsDirtyDot = document.getElementById('settings-dirty-dot');
 
-  // Swarm Kanban Dashboard DOM refs
   dom.globalPickerBar = document.getElementById('global-picker-bar');
-  dom.globalPickerLabel = document.getElementById('global-picker-label');
+  dom.lblGlobalPicker = document.getElementById('lbl-global-picker');
   dom.globalPlanSelect = document.getElementById('global-plan-select');
   dom.globalPickerCount = document.getElementById('global-picker-count');
-  dom.swarmEmpty = document.getElementById('swarm-empty');
-  dom.swarmEmptyTitle = document.getElementById('swarm-empty-title');
-  dom.swarmEmptyHint = document.getElementById('swarm-empty-hint');
-  dom.swarmBoard = document.getElementById('swarm-board');
-  dom.planTitle = document.getElementById('plan-title');
-  dom.btnStopAll = document.getElementById('btn-stop-all');
-  dom.boardLivePill = document.getElementById('board-live-pill');
-  dom.boardLiveText = document.getElementById('board-live-text');
-  dom.boardProgressFill = document.getElementById('board-progress-fill');
-  dom.boardProgressText = document.getElementById('board-progress-text');
-  dom.lblStatElapsed = document.getElementById('lbl-stat-elapsed');
-  dom.valStatElapsed = document.getElementById('val-stat-elapsed');
-  dom.wrapStatTokens = document.getElementById('wrap-stat-tokens');
-  dom.lblStatTokens = document.getElementById('lbl-stat-tokens');
-  dom.valStatTokens = document.getElementById('val-stat-tokens');
-  dom.lblSubviewOverview = document.getElementById('lbl-subview-overview');
-  dom.lblSubviewFeed = document.getElementById('lbl-subview-feed');
-  dom.badgeSubviewFeed = document.getElementById('badge-subview-feed');
-  dom.lblSubviewWorkers = document.getElementById('lbl-subview-workers');
-  dom.badgeSubviewWorkers = document.getElementById('badge-subview-workers');
-  dom.lblSubviewGraph = document.getElementById('lbl-subview-graph');
-  dom.subpanelOverview = document.getElementById('subpanel-overview');
-  dom.subpanelFeed = document.getElementById('subpanel-feed');
-  dom.subpanelWorkers = document.getElementById('subpanel-workers');
-  dom.subpanelGraph = document.getElementById('subpanel-graph');
-  dom.goalCardLabel = document.getElementById('goal-card-label');
-  dom.goalCardText = document.getElementById('goal-card-text');
-  dom.goalCardCwd = document.getElementById('goal-card-cwd');
-  dom.overviewWorkersGrid = document.getElementById('overview-workers-grid');
-  dom.feedFilters = document.getElementById('feed-filters');
-  dom.btnFeedSort = document.getElementById('btn-feed-sort');
-  dom.feedEmpty = document.getElementById('feed-empty');
-  dom.feedList = document.getElementById('feed-list');
-  dom.workersDetailList = document.getElementById('workers-detail-list');
-  dom.graphStage = document.getElementById('graph-stage');
-  dom.graphFooter = document.getElementById('graph-footer');
 
-  // Bind static & delegated events ONCE
-  dom.btnLang.addEventListener('click', () => {
-    const nextLocale = getLocale() === 'en' ? 'zh-CN' : 'en';
-    saveSettingsPatch(
-      { locale: nextLocale },
-      () => t(nextLocale, 'toastLocaleSaved'),
-    );
+  dom.homeTabBar = document.getElementById('home-tab-bar');
+  dom.homeTabRail = document.getElementById('home-tab-rail');
+  dom.homeTabIndicator = document.getElementById('home-tab-indicator');
+  dom.homePolicyHint = document.getElementById('home-policy-hint');
+  dom.lblTabOverview = document.getElementById('lbl-tab-overview');
+  dom.lblTabFeed = document.getElementById('lbl-tab-feed');
+  dom.cntTabFeed = document.getElementById('cnt-tab-feed');
+  dom.lblTabWorkers = document.getElementById('lbl-tab-workers');
+  dom.cntTabWorkers = document.getElementById('cnt-tab-workers');
+  dom.lblTabGraph = document.getElementById('lbl-tab-graph');
+
+  dom.homeEmpty = document.getElementById('home-empty');
+  dom.homeEmptyTitle = document.getElementById('home-empty-title');
+  dom.homeEmptyHint = document.getElementById('home-empty-hint');
+  dom.btnEmptySettings = document.getElementById('btn-empty-settings');
+  dom.homeBoard = document.getElementById('home-board');
+
+  dom.paneOverview = document.getElementById('pane-overview');
+  dom.lblGoalEyebrow = document.getElementById('lbl-goal-eyebrow');
+  dom.overviewGoalText = document.getElementById('overview-goal-text');
+  dom.overviewGoalMeta = document.getElementById('overview-goal-meta');
+  dom.btnToggleTasks = document.getElementById('btn-toggle-tasks');
+  dom.overviewCheckBadge = document.getElementById('overview-check-badge');
+  dom.overviewSummaryLine = document.getElementById('overview-summary-line');
+  dom.overviewSummaryStats = document.getElementById('overview-summary-stats');
+  dom.tasksCaret = document.getElementById('tasks-caret');
+  dom.tasksAcc = document.getElementById('tasks-acc');
+  dom.tasksChecklist = document.getElementById('tasks-checklist');
+  dom.lblOverviewThreads = document.getElementById('lbl-overview-threads');
+  dom.overviewThreads = document.getElementById('overview-threads');
+  dom.lblOverviewTeam = document.getElementById('lbl-overview-team');
+  dom.overviewTeam = document.getElementById('overview-team');
+
+  dom.paneFeed = document.getElementById('pane-feed');
+  dom.boardFilters = document.getElementById('board-filters');
+  dom.btnModeChat = document.getElementById('btn-mode-chat');
+  dom.btnModeRaw = document.getElementById('btn-mode-raw');
+  dom.boardWindowHeader = document.getElementById('board-window-header');
+  dom.boardStream = document.getElementById('board-stream');
+  dom.boardFooter = document.getElementById('board-footer');
+
+  dom.paneMembers = document.getElementById('pane-members');
+
+  dom.paneGraph = document.getElementById('pane-graph');
+  dom.lblGraphTitle = document.getElementById('lbl-graph-title');
+  dom.lblGraphLegend = document.getElementById('lbl-graph-legend');
+  dom.btnGraphRelayout = document.getElementById('btn-graph-relayout');
+  dom.lblGraphHoverHint = document.getElementById('lbl-graph-hover-hint');
+  dom.graphStage = document.getElementById('graph-stage');
+
+  // Settings refs
+  dom.btnBackHome = document.getElementById('btn-back-home');
+  dom.lblBackHome = document.getElementById('lbl-back-home');
+  dom.lblSettingsTitle = document.getElementById('lbl-settings-title');
+  dom.lblSettingsSub = document.getElementById('lbl-settings-sub');
+  dom.btnLocale = document.getElementById('btn-locale');
+  dom.lblApprovalMode = document.getElementById('lbl-approval-mode');
+  dom.lblApprovalDesc = document.getElementById('lbl-approval-desc');
+  dom.btnApprovalConfirm = document.getElementById('btn-approval-confirm');
+  dom.btnApprovalAuto = document.getElementById('btn-approval-auto');
+  dom.lblStrategyModels = document.getElementById('lbl-strategy-models');
+  dom.lblStrategyModelsDesc = document.getElementById('lbl-strategy-models-desc');
+  dom.btnSelectionGlobal = document.getElementById('btn-selection-global');
+  dom.btnSelectionAgent = document.getElementById('btn-selection-agent');
+  dom.modelsBodyWrap = document.getElementById('models-body-wrap');
+  dom.modelsEmpty = document.getElementById('models-empty');
+  dom.modelsSurface = document.getElementById('models-surface');
+  dom.modelsSectionTitle = document.getElementById('models-section-title');
+  dom.modelsSectionHint = document.getElementById('models-section-hint');
+  dom.btnSelectAllVisible = document.getElementById('btn-select-all-visible');
+  dom.modelsGroupsList = document.getElementById('models-groups-list');
+
+  dom.lblReclaimTitle = document.getElementById('lbl-reclaim-title');
+  dom.lblReclaimDesc = document.getElementById('lbl-reclaim-desc');
+  dom.rcLast = document.getElementById('rc-last');
+  dom.rcSess = document.getElementById('rc-sess');
+  dom.rcWt = document.getElementById('rc-wt');
+  dom.rcDirty = document.getElementById('rc-dirty');
+  dom.lblRcAuto = document.getElementById('lbl-rc-auto');
+  dom.btnRcAutoOn = document.getElementById('btn-rc-auto-on');
+  dom.btnRcAutoOff = document.getElementById('btn-rc-auto-off');
+  dom.lblRcTtl = document.getElementById('lbl-rc-ttl');
+  dom.btnRcTtl1 = document.getElementById('btn-rc-ttl-1');
+  dom.btnRcTtl4 = document.getElementById('btn-rc-ttl-4');
+  dom.btnRcTtl24 = document.getElementById('btn-rc-ttl-24');
+  dom.btnRcTtl168 = document.getElementById('btn-rc-ttl-168');
+  dom.rowRcSkipDirty = document.getElementById('row-rc-skip-dirty');
+  dom.lblRcSkipDirty = document.getElementById('lbl-rc-skip-dirty');
+  dom.hintRcSkipDirty = document.getElementById('hint-rc-skip-dirty');
+  dom.badgeRcSkipDirty = document.getElementById('badge-rc-skip-dirty');
+  dom.rcBtnSafe = document.getElementById('rc-btn-safe');
+  dom.rcBtnDirty = document.getElementById('rc-btn-dirty');
+  dom.rcConfirmAcc = document.getElementById('rc-confirm-acc');
+  dom.rcConfirmBox = document.getElementById('rc-confirm-box');
+
+  bindEventsOnce();
+  state.mounted = true;
+  patchStaticI18n();
+  setSubView('overview');
+  setScreen(state.screen);
+}
+
+function bindEventsOnce() {
+  dom.btnOpenSettings.addEventListener('click', () => {
+    state.userPickedScreen = true;
+    setScreen('settings');
+  });
+  dom.btnEmptySettings.addEventListener('click', () => {
+    state.userPickedScreen = true;
+    setScreen('settings');
+  });
+  dom.btnBackHome.addEventListener('click', () => {
+    state.userPickedScreen = true;
+    setScreen('home');
   });
 
   dom.btnRefresh.addEventListener('click', () => {
@@ -668,135 +954,158 @@ function mountShellOnce() {
     loadState(false);
   });
 
-  dom.shell.querySelectorAll('[data-approval]').forEach((btn) => {
+  dom.btnLocale.addEventListener('click', () => {
+    const nextLocale = getLocale() === 'en' ? 'zh-CN' : 'en';
+    saveSettingsPatch({ locale: nextLocale }, () => t(nextLocale, 'toastLocaleSaved'));
+  });
+
+  // Tab rail clicks
+  dom.homeTabRail.querySelectorAll('.home-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const mode = btn.dataset.approval;
-      saveSettingsPatch(
-        { defaultApprovalMode: mode },
-        (loc) =>
-          t(
-            loc,
-            mode === 'confirm' ? 'toastApprovalConfirm' : 'toastApprovalAuto',
-          ),
-      );
+      setSubView(btn.dataset.subview);
+      patchMonitorViews();
     });
   });
 
-  dom.shell.querySelectorAll('[data-selection]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const mode = btn.dataset.selection;
-      saveSettingsPatch(
-        { modelSelectionMode: mode },
-        (loc) =>
-          t(
-            loc,
-            mode === 'global_fixed'
-              ? 'toastSelectionGlobal'
-              : 'toastSelectionAgent',
-          ),
-      );
-    });
-  });
-
-  // Home Page Reclaim policy bindings
-  dom.shell.querySelectorAll('[data-reclaim-auto]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const enabled = btn.dataset.reclaimAuto === 'on';
-      saveSettingsPatch({ autoReclaimEnabled: enabled }, (loc) =>
-        t(loc, enabled ? 'toastReclaimAutoOn' : 'toastReclaimAutoOff'),
-      );
-    });
-  });
-
-  dom.shell.querySelectorAll('[data-reclaim-ttl]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const ttl = Number(btn.dataset.reclaimTtl);
-      const ttlKey =
-        ttl === 1 ? 'reclaimTtl1h' : ttl === 168 ? 'reclaimTtl7d' : 'reclaimTtl24h';
-      saveSettingsPatch({ reclaimTtlHours: ttl }, (loc) =>
-        t(loc, 'toastReclaimTtlSaved', { ttl: t(loc, ttlKey) }),
-      );
-    });
-  });
-
-  const toggleSkipDirty = () => {
-    if (state.busy || !state.dashboard) return;
-    const cur = state.dashboard.settings?.reclaimSkipDirtyWorktrees !== false;
-    const next = !cur;
-    saveSettingsPatch({ reclaimSkipDirtyWorktrees: next }, (loc) =>
-      t(loc, next ? 'toastReclaimSkipDirtyOn' : 'toastReclaimSkipDirtyOff'),
-    );
-  };
-  dom.rowReclaimSkipDirty.addEventListener('click', toggleSkipDirty);
-  dom.rowReclaimSkipDirty.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      toggleSkipDirty();
-    }
-  });
-
-  dom.btnReclaimNow.addEventListener('click', () => {
-    runProactiveReclaim(false);
-  });
-
-  dom.btnReclaimForceDirty.addEventListener('click', () => {
-    if (state.reclaiming) return;
-    if (!state.dirtyForceArmed) {
-      state.dirtyForceArmed = true;
-      if (state.dirtyForceTimer) clearTimeout(state.dirtyForceTimer);
-      state.dirtyForceTimer = setTimeout(() => {
-        state.dirtyForceArmed = false;
-        state.dirtyForceTimer = null;
-        patchReclaimCard();
-      }, 5000);
-      patchReclaimCard();
-      return;
-    }
-    state.dirtyForceArmed = false;
-    if (state.dirtyForceTimer) {
-      clearTimeout(state.dirtyForceTimer);
-      state.dirtyForceTimer = null;
-    }
-    runProactiveReclaim(true);
-  });
-
-  dom.shell.querySelectorAll('[data-tab]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.userPickedTab = true;
-      state.tab = btn.dataset.tab;
-      patchTabVisibility();
-    });
-  });
-
-  dom.shell.querySelectorAll('[data-subview]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.swarmSubView = btn.dataset.subview;
-      patchSwarmSubViewVisibility();
-      patchSwarmDashboardIncremental();
-    });
-  });
-
+  // Global plan selector
   dom.globalPlanSelect.addEventListener('change', () => {
     const picked = dom.globalPlanSelect.value;
     if (!picked || picked === state.selectedGlobalPlanId) return;
     state.selectedGlobalPlanId = picked;
-    state.expandedWorkers.clear();
-    state.feedWorkerFilter = 'all';
+    state.boardFilter = 'all';
+    state.stopAllArmed = false;
+    state.stopSingleArmed = null;
+    state.expandedMembers.clear();
     loadState(false);
   });
 
-  dom.btnFeedSort.addEventListener('click', () => {
-    state.feedSort = state.feedSort === 'desc' ? 'asc' : 'desc';
-    patchFeedSubView();
+  // Overview progress summary accordion toggle
+  dom.btnToggleTasks.addEventListener('click', () => {
+    state.tasksOpen = !state.tasksOpen;
+    dom.tasksAcc.classList.toggle('is-open', state.tasksOpen);
+    dom.tasksCaret.classList.toggle('is-open', state.tasksOpen);
   });
 
-  dom.feedFilters.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-feed-filter]');
+  // Delegated jump-to-chat clicks in Overview
+  dom.paneOverview.addEventListener('click', (e) => {
+    const target = e.target.closest('[data-jump-worker]');
+    if (target?.dataset?.jumpWorker) {
+      jumpToWorkerChat(target.dataset.jumpWorker);
+    }
+  });
+
+  // Feed mode toggle
+  dom.btnModeChat.addEventListener('click', () => {
+    if (state.boardMode === 'chat') return;
+    state.boardMode = 'chat';
+    patchFeedSubView(true);
+  });
+  dom.btnModeRaw.addEventListener('click', () => {
+    if (state.boardMode === 'raw') return;
+    state.boardMode = 'raw';
+    patchFeedSubView(true);
+  });
+
+  // Feed filter pills
+  dom.boardFilters.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-bf]');
     if (!btn) return;
-    state.feedWorkerFilter = btn.dataset.feedFilter || 'all';
-    patchFeedSubView();
+    const next = btn.dataset.bf || 'all';
+    if (next === state.boardFilter) return;
+    state.boardFilter = next;
+    state.stopSingleArmed = null;
+    patchFeedSubView(true);
   });
 
+  // Feed stream delegated clicks (accordions, open single, open file, expand raw row)
+  dom.boardStream.addEventListener('click', (e) => {
+    const workedBtn = e.target.closest('button[data-toggle-worked]');
+    if (workedBtn) {
+      const id = workedBtn.dataset.toggleWorked;
+      if (state.expandedWorked.has(id)) state.expandedWorked.delete(id);
+      else state.expandedWorked.add(id);
+      patchFeedStreamOnly(false);
+      return;
+    }
+    const thoughtBtn = e.target.closest('button[data-toggle-thought]');
+    if (thoughtBtn) {
+      const id = thoughtBtn.dataset.toggleThought;
+      if (state.expandedThoughts.has(id)) state.expandedThoughts.delete(id);
+      else state.expandedThoughts.add(id);
+      patchFeedStreamOnly(false);
+      return;
+    }
+    const openSingleBtn = e.target.closest('button[data-open-single]');
+    if (openSingleBtn) {
+      jumpToWorkerChat(openSingleBtn.dataset.openSingle);
+      return;
+    }
+    const fileBtn = e.target.closest('button[data-open-file]');
+    if (fileBtn) {
+      openFileInAuxPaneOrCopy(fileBtn.dataset.openFile, fileBtn.dataset.baseDir);
+      return;
+    }
+    const rawRow = e.target.closest('.raw-log-row[data-raw-key]');
+    if (rawRow) {
+      const k = rawRow.dataset.rawKey;
+      if (state.expandedRawRows.has(k)) state.expandedRawRows.delete(k);
+      else state.expandedRawRows.add(k);
+      rawRow.classList.toggle('is-expanded', state.expandedRawRows.has(k));
+    }
+  });
+
+  // Members delegated clicks
+  dom.paneMembers.addEventListener('click', (e) => {
+    const winBtn = e.target.closest('button[data-open-win]');
+    if (winBtn) {
+      e.stopPropagation();
+      jumpToWorkerChat(winBtn.dataset.openWin);
+      return;
+    }
+    const fileBtn = e.target.closest('button[data-open-file]');
+    if (fileBtn) {
+      e.stopPropagation();
+      openFileInAuxPaneOrCopy(fileBtn.dataset.openFile, fileBtn.dataset.baseDir);
+      return;
+    }
+    const head = e.target.closest('[data-toggle-member]');
+    if (head) {
+      const name = head.dataset.toggleMember;
+      if (state.expandedMembers.has(name)) state.expandedMembers.delete(name);
+      else state.expandedMembers.add(name);
+      patchMembersSubView();
+    }
+  });
+
+  // Graph relayout button
+  dom.btnGraphRelayout.addEventListener('click', () => {
+    patchGraphSubView(true);
+    showToast(t(getLocale(), 'graphRelayoutToast'), 'info');
+  });
+
+  // Settings: Approval mode
+  dom.screenSettings.querySelectorAll('[data-approval]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.approval;
+      saveSettingsPatch({ defaultApprovalMode: mode }, (loc) =>
+        t(loc, mode === 'confirm' ? 'toastApprovalConfirm' : 'toastApprovalAuto'),
+      );
+    });
+  });
+
+  // Settings: Selection strategy (coupled to models list)
+  dom.screenSettings.querySelectorAll('[data-selection]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.selection;
+      saveSettingsPatch(
+        { modelSelectionMode: mode },
+        (loc) => t(loc, mode === 'global_fixed' ? 'toastSelectionGlobal' : 'toastSelectionAgent'),
+        true,
+      );
+    });
+  });
+
+  // Settings: Select all standard models
   dom.btnSelectAllVisible.addEventListener('click', () => {
     if (state.busy || !state.dashboard) return;
     const allGroups = state.dashboard.catalog?.groups || [];
@@ -808,114 +1117,13 @@ function mountShellOnce() {
     );
   });
 
-  dom.btnStopAll.addEventListener('click', () => {
-    const planId = state.dashboard?.activePlan?.id;
-    if (!planId) return;
-    stopWorkerAction(planId, null);
-  });
-
-  // Overview worker cards: Stop button OR click card to inspect in Workers sub-view
-  dom.overviewWorkersGrid.addEventListener('click', (e) => {
-    const stopBtn = e.target.closest('button[data-action="stop-worker"]');
-    if (stopBtn && !stopBtn.disabled) {
-      e.stopPropagation();
-      const planId = state.dashboard?.activePlan?.id;
-      const name = stopBtn.dataset.name;
-      if (planId && name) stopWorkerAction(planId, name);
-      return;
-    }
-    const card = e.target.closest('.ov-card');
-    if (card?.dataset?.workerName) {
-      jumpToWorkerDetail(card.dataset.workerName);
-    }
-  });
-
-  // Graph SVG: click any worker node to jump & expand in Workers sub-view
-  dom.graphStage.addEventListener('click', (e) => {
-    const node = e.target.closest('.graph-node');
-    if (node?.dataset?.workerName) {
-      jumpToWorkerDetail(node.dataset.workerName);
-    }
-  });
-
-  // Workers detail view: Stop, toggle expand, copy output, open/copy changed file, send follow-up
-  dom.workersDetailList.addEventListener('click', (e) => {
-    const stopBtn = e.target.closest('button[data-action="stop-worker"]');
-    if (stopBtn && !stopBtn.disabled) {
-      e.stopPropagation();
-      const planId = state.dashboard?.activePlan?.id;
-      const name = stopBtn.dataset.name;
-      if (planId && name) stopWorkerAction(planId, name);
-      return;
-    }
-    const sendBtn = e.target.closest('button[data-action="send-followup"]');
-    if (sendBtn && !sendBtn.disabled) {
-      e.stopPropagation();
-      const planId = state.dashboard?.activePlan?.id;
-      const name = sendBtn.dataset.name;
-      if (planId && name) sendFollowupAction(planId, name);
-      return;
-    }
-    const copyBtn = e.target.closest('button[data-action="copy-output"]');
-    if (copyBtn) {
-      e.stopPropagation();
-      const name = copyBtn.dataset.name;
-      const st = (state.dashboard?.workerStates || []).find((x) => x.workerName === name);
-      if (st?.lastMessage) {
-        copyTextToClipboard(st.lastMessage).then((ok) => {
-          showToast(t(getLocale(), ok ? 'toastOutputCopied' : 'toastCopyFailed'), ok ? 'info' : 'warn');
-        });
-      }
-      return;
-    }
-    const fileBtn = e.target.closest('button[data-action="open-file"]');
-    if (fileBtn) {
-      e.stopPropagation();
-      openFileInAuxPaneOrCopy(fileBtn.dataset.filePath, fileBtn.dataset.baseDir);
-      return;
-    }
-    const head = e.target.closest('.worker-detail-head');
-    if (head) {
-      const card = head.closest('.worker-detail-card');
-      const name = card?.dataset?.workerName;
-      if (!name) return;
-      if (state.expandedWorkers.has(name)) state.expandedWorkers.delete(name);
-      else state.expandedWorkers.add(name);
-      patchWorkersDetailSubView();
-    }
-  });
-
-  dom.workersDetailList.addEventListener('input', (e) => {
-    const ta = e.target.closest('textarea[data-followup-key]');
-    if (!ta) return;
-    state.followupDrafts.set(ta.dataset.followupKey, ta.value);
-    const card = ta.closest('.worker-detail-card');
-    const sendBtn = card?.querySelector('button[data-action="send-followup"]');
-    if (sendBtn && sendBtn.dataset.canSend === '1') {
-      sendBtn.disabled = !ta.value.trim();
-    }
-  });
-
-  dom.workersDetailList.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      const ta = e.target.closest('textarea[data-followup-key]');
-      if (!ta || ta.disabled) return;
-      e.preventDefault();
-      const planId = state.dashboard?.activePlan?.id;
-      const name = ta.dataset.workerName;
-      if (planId && name && ta.value.trim()) {
-        sendFollowupAction(planId, name);
-      }
-    }
-  });
-
-  const handleModelRowActivation = (row) => {
+  // Settings: Models list interactions
+  const activateModelRow = (row) => {
     if (!row || state.busy || !state.dashboard) return;
     const slug = row.dataset.modelSlug;
     if (!slug) return;
     const s = state.dashboard.settings || {};
-    const selectionMode =
-      s.modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
+    const selectionMode = s.modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
 
     if (selectionMode === 'global_fixed') {
       const m = findCatalogModelBySlug(slug);
@@ -929,13 +1137,8 @@ function mountShellOnce() {
             : m.supportedEfforts.includes('high')
               ? 'high'
               : m.defaultReasoningLevel || m.supportedEfforts[0] || 'high';
-      saveSettingsPatch(
-        { defaultCodexModel: slug, defaultCodexEffort: pickEff },
-        (loc) =>
-          t(loc, 'toastDefaultSaved', {
-            model: slug,
-            effort: formatEffortLabel(loc, pickEff),
-          }),
+      saveSettingsPatch({ defaultCodexModel: slug, defaultCodexEffort: pickEff }, (loc) =>
+        t(loc, 'toastDefaultSaved', { model: slug, effort: formatEffortLabel(loc, pickEff) }),
       );
       return;
     }
@@ -954,9 +1157,7 @@ function mountShellOnce() {
     } else {
       const allModels = state.dashboard.catalog?.allModels || [];
       const nextSet = new Set([...currentSlugs, slug]);
-      const orderedNext = allModels
-        .map((m) => m.slug)
-        .filter((x) => nextSet.has(x));
+      const orderedNext = allModels.map((m) => m.slug).filter((x) => nextSet.has(x));
       if (!orderedNext.includes(slug)) orderedNext.push(slug);
       saveSettingsPatch({ agentAllowedModels: orderedNext }, (loc) =>
         t(loc, 'toastAgentPoolSaved', { count: orderedNext.length }),
@@ -990,36 +1191,24 @@ function mountShellOnce() {
       const slug = effBtn.dataset.slug;
       const effort = effBtn.dataset.effort;
       const s = state.dashboard?.settings || {};
-      const selectionMode =
-        s.modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
-
-      if (selectionMode === 'agent_auto') {
-        const modelEntry = findCatalogModelBySlug(slug);
-        const modelLabel = modelEntry?.displayName || slug;
-        saveSettingsPatch(
-          { agentModelEfforts: { [slug]: effort } },
-          (loc) =>
-            t(loc, 'toastAgentEffortSaved', {
-              model: modelLabel,
-              effort: formatEffortLabel(loc, effort),
-            }),
+      const isAgent = s.modelSelectionMode === 'agent_auto';
+      if (isAgent) {
+        const entry = findCatalogModelBySlug(slug);
+        saveSettingsPatch({ agentModelEfforts: { [slug]: effort } }, (loc) =>
+          t(loc, 'toastAgentEffortSaved', {
+            model: entry?.displayName || slug,
+            effort: formatEffortLabel(loc, effort),
+          }),
         );
       } else {
-        saveSettingsPatch(
-          { defaultCodexModel: slug, defaultCodexEffort: effort },
-          (loc) =>
-            t(loc, 'toastDefaultSaved', {
-              model: slug,
-              effort: formatEffortLabel(loc, effort),
-            }),
+        saveSettingsPatch({ defaultCodexModel: slug, defaultCodexEffort: effort }, (loc) =>
+          t(loc, 'toastDefaultSaved', { model: slug, effort: formatEffortLabel(loc, effort) }),
         );
       }
       return;
     }
     const row = e.target.closest('.model-row');
-    if (row) {
-      handleModelRowActivation(row);
-    }
+    if (row) activateModelRow(row);
   });
 
   dom.modelsGroupsList.addEventListener('keydown', (e) => {
@@ -1028,272 +1217,1422 @@ function mountShellOnce() {
     const row = e.target.closest('.model-row');
     if (row && e.target === row) {
       e.preventDefault();
-      handleModelRowActivation(row);
+      activateModelRow(row);
     }
   });
 
-  state.mounted = true;
-  patchStaticI18n();
-  patchTabVisibility();
-  patchSwarmSubViewVisibility();
+  // Settings: Reclaim controls
+  dom.screenSettings.querySelectorAll('[data-reclaim-auto]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const enabled = btn.dataset.reclaimAuto === 'on';
+      saveSettingsPatch({ autoReclaimEnabled: enabled }, (loc) =>
+        t(loc, enabled ? 'toastReclaimAutoOn' : 'toastReclaimAutoOff'),
+      );
+    });
+  });
+
+  dom.screenSettings.querySelectorAll('[data-reclaim-ttl]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const ttl = Number(btn.dataset.reclaimTtl);
+      const ttlKey =
+        ttl === 1
+          ? 'reclaimTtl1h'
+          : ttl === 4
+            ? 'reclaimTtl4h'
+            : ttl === 168
+              ? 'reclaimTtl7d'
+              : 'reclaimTtl24h';
+      saveSettingsPatch({ reclaimTtlHours: ttl }, (loc) =>
+        t(loc, 'toastReclaimTtlSaved', { ttl: t(loc, ttlKey) }),
+      );
+    });
+  });
+
+  const toggleSkipDirty = () => {
+    if (state.busy || !state.dashboard) return;
+    const cur = state.dashboard.settings?.reclaimSkipDirtyWorktrees !== false;
+    const next = !cur;
+    saveSettingsPatch({ reclaimSkipDirtyWorktrees: next }, (loc) =>
+      t(loc, next ? 'toastReclaimSkipDirtyOn' : 'toastReclaimSkipDirtyOff'),
+    );
+  };
+  dom.rowRcSkipDirty.addEventListener('click', toggleSkipDirty);
+  dom.rowRcSkipDirty.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      toggleSkipDirty();
+    }
+  });
+
+  dom.rcBtnSafe.addEventListener('click', () => {
+    if (state.reclaiming) return;
+    state.reclaimPending = state.reclaimPending === 'safe' ? null : 'safe';
+    patchReclaimSettings();
+  });
+  dom.rcBtnDirty.addEventListener('click', () => {
+    if (state.reclaiming) return;
+    state.reclaimPending = state.reclaimPending === 'dirty' ? null : 'dirty';
+    patchReclaimSettings();
+  });
+
+  window.addEventListener('resize', () => {
+    syncTabIndicator();
+    if (state.screen === 'home' && state.swarmSubView === 'graph') {
+      patchGraphSubView(false);
+    }
+  });
 }
 
+// =========================================================================
+// STATIC I18N PATCH
+// =========================================================================
 function patchStaticI18n() {
   if (!state.mounted) return;
   const loc = getLocale();
   document.documentElement.lang = loc;
 
-  dom.brandTitle.textContent = t(loc, 'brandTitle');
-  dom.btnLang.textContent = t(loc, 'langSwitchText');
-  dom.btnLang.title = t(loc, 'langSwitchTitle');
   dom.btnRefresh.title = t(loc, 'refreshTitle');
+  dom.lblSettingsBtn.textContent = t(loc, 'settingsBtn');
+  dom.btnOpenSettings.title = t(loc, 'settingsBtnTitle');
+  dom.lblGlobalPicker.textContent = t(loc, 'globalPlanPickerLabel');
 
-  dom.lblApprovalMode.textContent = t(loc, 'approvalModeLabel');
-  dom.btnApprovalConfirm.textContent = t(loc, 'approvalConfirm');
-  dom.btnApprovalAuto.textContent = t(loc, 'approvalAuto');
+  dom.lblTabOverview.textContent = t(loc, 'subviewOverview');
+  dom.lblTabFeed.textContent = t(loc, 'subviewFeed');
+  dom.lblTabWorkers.textContent = t(loc, 'subviewWorkers');
+  dom.lblTabGraph.textContent = t(loc, 'subviewGraph');
 
-  dom.lblSelectionMode.textContent = t(loc, 'selectionModeLabel');
-  dom.btnSelectionGlobal.textContent = t(loc, 'selectionGlobal');
-  dom.btnSelectionAgent.textContent = t(loc, 'selectionAgent');
-
-  const visibleCount = state.dashboard?.catalog?.counts?.visible;
-  dom.tabModelsBtn.textContent =
-    visibleCount !== undefined
-      ? t(loc, 'tabModels', { count: visibleCount })
-      : t(loc, 'tabModelsPlain');
-  dom.tabWorkersBtn.textContent = t(loc, 'tabWorkers');
-
-  // Reclaim card labels
-  dom.reclaimCardTitle.textContent = t(loc, 'reclaimCardTitle');
-  dom.lblReclaimAuto.textContent = t(loc, 'reclaimAutoLabel');
-  dom.btnReclaimAutoOn.textContent = t(loc, 'reclaimOn');
-  dom.btnReclaimAutoOff.textContent = t(loc, 'reclaimOff');
-  dom.lblReclaimTtl.textContent = t(loc, 'reclaimTtlLabel');
-  dom.btnReclaimTtl1.textContent = t(loc, 'reclaimTtl1h');
-  dom.btnReclaimTtl24.textContent = t(loc, 'reclaimTtl24h');
-  dom.btnReclaimTtl168.textContent = t(loc, 'reclaimTtl7d');
-  dom.lblReclaimSkipDirty.textContent = t(loc, 'reclaimSkipDirtyLabel');
-  dom.hintReclaimSkipDirty.textContent = t(loc, 'reclaimSkipDirtyHint');
-
-  // Swarm monitoring labels
-  dom.globalPickerLabel.textContent = t(loc, 'globalPlanPickerLabel');
-  dom.swarmEmptyTitle.textContent = t(
+  dom.homeEmptyTitle.textContent = t(
     loc,
     state.isGlobalView ? 'globalEmptyTitle' : 'workersEmptyTitle',
   );
-  dom.swarmEmptyHint.textContent = t(
+  dom.homeEmptyHint.textContent = t(
     loc,
     state.isGlobalView ? 'globalEmptyHint' : 'workersEmptyHint',
   );
-  dom.btnStopAll.textContent = t(loc, 'workerStopAllBtn');
-  dom.btnStopAll.title = t(loc, 'workerStopAllTitle');
-  dom.lblStatElapsed.textContent = t(loc, 'statElapsedLabel');
-  dom.lblStatTokens.textContent = t(loc, 'statTokensLabel');
-  dom.lblSubviewOverview.textContent = t(loc, 'subviewOverview');
-  dom.lblSubviewFeed.textContent = t(loc, 'subviewFeed');
-  dom.lblSubviewWorkers.textContent = t(loc, 'subviewWorkers');
-  dom.lblSubviewGraph.textContent = t(loc, 'subviewGraph');
-  dom.goalCardLabel.textContent = t(loc, 'goalCardLabel');
-  dom.graphFooter.textContent = t(loc, 'graphHint');
+  dom.btnEmptySettings.textContent = t(loc, 'openSettingsCta');
+
+  dom.lblGoalEyebrow.textContent = t(loc, 'goalCardLabel');
+  dom.lblOverviewTeam.textContent = t(loc, 'overviewTeamTitle');
+
+  dom.btnModeChat.textContent = t(loc, 'feedModeChat');
+  dom.btnModeRaw.textContent = t(loc, 'feedModeRaw');
+
+  dom.lblGraphTitle.textContent = t(loc, 'graphTitle');
+  dom.lblGraphLegend.textContent = t(loc, 'graphLegend');
+  dom.btnGraphRelayout.textContent = t(loc, 'graphRelayoutBtn');
+  dom.lblGraphHoverHint.textContent = t(loc, 'graphHoverHint');
+
+  // Settings
+  dom.lblBackHome.textContent = t(loc, 'settingsBackBtn');
+  dom.lblSettingsTitle.textContent = t(loc, 'settingsTitle');
+  dom.lblSettingsSub.textContent = t(loc, 'settingsSub');
+  dom.btnLocale.textContent = t(loc, 'langSwitchText');
+  dom.btnLocale.title = t(loc, 'langSwitchTitle');
+
+  dom.lblApprovalMode.textContent = t(loc, 'approvalModeLabel');
+  dom.lblApprovalDesc.textContent = t(loc, 'settingsApprovalDesc');
+  dom.lblStrategyModels.textContent = t(loc, 'settingsStrategyModelsTitle');
+  dom.lblStrategyModelsDesc.textContent = t(loc, 'settingsStrategyModelsDesc');
+
+  dom.lblReclaimTitle.textContent = t(loc, 'reclaimCardTitle');
+  dom.lblReclaimDesc.textContent = t(loc, 'reclaimDesc');
+  dom.lblRcAuto.textContent = t(loc, 'reclaimAutoLabel');
+  dom.btnRcAutoOn.textContent = t(loc, 'reclaimOn');
+  dom.btnRcAutoOff.textContent = t(loc, 'reclaimOff');
+  dom.lblRcTtl.textContent = t(loc, 'reclaimTtlLabel');
+  dom.btnRcTtl1.textContent = t(loc, 'reclaimTtl1h');
+  dom.btnRcTtl4.textContent = t(loc, 'reclaimTtl4h');
+  dom.btnRcTtl24.textContent = t(loc, 'reclaimTtl24h');
+  dom.btnRcTtl168.textContent = t(loc, 'reclaimTtl7d');
+  dom.lblRcSkipDirty.textContent = t(loc, 'reclaimSkipDirtyLabel');
+  dom.hintRcSkipDirty.textContent = t(loc, 'reclaimSkipDirtyHint');
+  dom.btnSelectAllVisible.textContent = t(loc, 'agentSelectAllVisible');
+  dom.btnSelectAllVisible.title = t(loc, 'agentSelectAllTitle');
 }
 
-function findCatalogModelBySlug(slug) {
-  const all = state.dashboard?.catalog?.allModels || [];
-  return all.find((m) => m.slug === slug) || null;
-}
-
-function getEffectiveAgentAllowedSet() {
-  const allModels = state.dashboard?.catalog?.allModels || [];
-  const allGroups = state.dashboard?.catalog?.groups || [];
-  const visibleModels = allGroups.find((g) => !g.hidden)?.models || [];
-  const allSlugSet = new Set(allModels.map((m) => m.slug));
-  const saved = Array.isArray(state.dashboard?.settings?.agentAllowedModels)
-    ? state.dashboard.settings.agentAllowedModels.filter((x) => allSlugSet.has(x))
+// =========================================================================
+// HOME HEADER, GLOBAL PICKER & MONITOR VIEWS
+// =========================================================================
+function patchGlobalPlanPicker() {
+  if (!state.mounted || !state.dashboard) return;
+  const loc = getLocale();
+  const recentPlans = Array.isArray(state.dashboard.recentPlans)
+    ? state.dashboard.recentPlans
     : [];
+  const showPicker = state.isGlobalView && recentPlans.length > 0;
+  dom.globalPickerBar.hidden = !showPicker;
+  if (!showPicker) return;
 
-  let slugs;
-  if (saved.length > 0) {
-    const savedSet = new Set(saved);
-    slugs = allModels.map((m) => m.slug).filter((x) => savedSet.has(x));
+  dom.globalPickerCount.textContent = t(loc, 'globalPlanPickerCount', {
+    count: recentPlans.length,
+  });
+
+  const sig = recentPlans
+    .map(
+      (p) =>
+        `${p.id}|${p.status}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.swarmTitle}|${loc}`,
+    )
+    .join(';;');
+
+  if (dom.globalPlanSelect.dataset.sig !== sig) {
+    dom.globalPlanSelect.dataset.sig = sig;
+    const frag = document.createDocumentFragment();
+    for (const p of recentPlans) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      const stTxt = statusLabel(p.runningCount > 0 ? 'running' : p.status, loc);
+      const timeStr = formatPlanTimeShort(p.updatedAt || p.createdAt);
+      opt.textContent = `[${stTxt}] ${p.swarmTitle} (${p.completedCount}/${p.workerCount})${timeStr ? ` · ${timeStr}` : ''}`;
+      frag.appendChild(opt);
+    }
+    dom.globalPlanSelect.replaceChildren(frag);
+  }
+
+  const activeId =
+    state.dashboard.activePlan?.id || state.selectedGlobalPlanId || recentPlans[0]?.id;
+  if (activeId && dom.globalPlanSelect.value !== activeId) {
+    dom.globalPlanSelect.value = activeId;
+  }
+}
+
+function patchHomeHeader() {
+  if (!state.mounted || !state.dashboard) return;
+  const loc = getLocale();
+  const s = state.dashboard.settings || {};
+  const stats = state.dashboard.reclaimStats || {};
+  const plan = state.dashboard.activePlan;
+  const workerStates = state.dashboard.workerStates || [];
+
+  dom.settingsDirtyDot.hidden = !(stats.dirtyWorktrees > 0);
+
+  // Policy summary hint in tab rail
+  if (s.modelSelectionMode === 'agent_auto') {
+    const { slugs } = getEffectiveAgentAllowedSet();
+    dom.homePolicyHint.textContent = t(loc, 'readoutAgentAuto', { count: slugs.length });
   } else {
-    slugs = (visibleModels.length ? visibleModels : allModels).map((m) => m.slug);
+    const mEntry = findCatalogModelBySlug(s.defaultCodexModel);
+    dom.homePolicyHint.textContent = t(loc, 'readoutGlobalFixed', {
+      model: mEntry?.displayName || s.defaultCodexModel || 'gpt-6.2-sol',
+    });
   }
-  return { slugs, set: new Set(slugs), visibleCount: visibleModels.length };
+
+  if (!plan) {
+    dom.homeTitle.textContent = t(loc, 'brandTitle');
+    dom.homeTitle.title = t(loc, 'brandTitle');
+    dom.stopAllArea.innerHTML = '';
+    dom.homeRunBadge.classList.remove('is-running');
+    dom.homeRunBadgeText.textContent = t(loc, 'liveBadgeIdle');
+    return;
+  }
+
+  dom.homeTitle.textContent = plan.swarmTitle || t(loc, 'brandTitle');
+  dom.homeTitle.title = plan.swarmTitle || '';
+
+  const metrics = collectPlanMetrics(plan, workerStates);
+  const allDone = metrics.total > 0 && metrics.completed === metrics.total && metrics.running === 0;
+  dom.homeRunBadge.classList.toggle('is-running', metrics.running > 0);
+  dom.homeRunBadgeText.textContent =
+    metrics.running > 0
+      ? t(loc, 'liveBadgeRunning')
+      : allDone
+        ? t(loc, 'liveBadgeDone')
+        : t(loc, 'liveBadgeIdle');
+
+  // Stop All with inline two-step confirmation
+  if (metrics.running === 0) {
+    state.stopAllArmed = false;
+    dom.stopAllArea.innerHTML = '';
+    return;
+  }
+
+  const stoppingAll = state.stoppingKeys.has(`${plan.id}:__all__`);
+  const stopSig = `${plan.id}|${metrics.running}|${state.stopAllArmed}|${stoppingAll}|${loc}`;
+  if (dom.stopAllArea.dataset.sig === stopSig) return;
+  dom.stopAllArea.dataset.sig = stopSig;
+
+  if (!state.stopAllArmed) {
+    dom.stopAllArea.innerHTML = `<button type="button" id="btn-stop-all-arm" class="dala-danger-pill dala-trans" ${stoppingAll ? 'disabled' : ''} title="${escapeHtml(t(loc, 'workerStopAllTitle'))}">${escapeHtml(t(loc, 'workerStopAllBtn'))}</button>`;
+    document.getElementById('btn-stop-all-arm')?.addEventListener('click', () => {
+      state.stopAllArmed = true;
+      patchHomeHeader();
+    });
+  } else {
+    dom.stopAllArea.innerHTML = `
+      <span class="stop-confirm-inline motion-enter">
+        <span class="stop-confirm-label">${escapeHtml(t(loc, 'stopAllPrompt', { count: metrics.running }))}</span>
+        <button type="button" id="btn-stop-all-yes" class="dala-danger-pill is-solid dala-trans" style="padding:3px 10px;" ${stoppingAll ? 'disabled' : ''}>${escapeHtml(t(loc, 'confirmYes'))}</button>
+        <button type="button" id="btn-stop-all-no" class="dala-ghost-pill dala-trans" style="padding:3px 10px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
+      </span>
+    `;
+    document.getElementById('btn-stop-all-yes')?.addEventListener('click', () => {
+      state.stopAllArmed = false;
+      stopWorkerAction(plan.id, null);
+    });
+    document.getElementById('btn-stop-all-no')?.addEventListener('click', () => {
+      state.stopAllArmed = false;
+      patchHomeHeader();
+    });
+  }
 }
 
-function patchTabVisibility() {
-  if (!state.mounted) return;
-  const tabChanged = state.lastTab !== null && state.lastTab !== state.tab;
-  state.lastTab = state.tab;
+function patchMonitorViews() {
+  if (!state.mounted || !state.dashboard) return;
+  patchGlobalPlanPicker();
+  patchHomeHeader();
 
-  dom.shell.querySelectorAll('[data-tab]').forEach((btn) => {
-    const active = btn.dataset.tab === state.tab;
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  const plan = state.dashboard.activePlan;
+  const workerStates = state.dashboard.workerStates || [];
+
+  if (!plan) {
+    dom.homeEmpty.hidden = false;
+    dom.homeBoard.hidden = true;
+    dom.homeTabBar.hidden = true;
+    return;
+  }
+
+  dom.homeEmpty.hidden = true;
+  dom.homeBoard.hidden = false;
+  dom.homeTabBar.hidden = false;
+
+  const workers = plan.workers || [];
+  dom.cntTabFeed.textContent = String(workers.length);
+  dom.cntTabWorkers.textContent = String(workers.length);
+
+  // Auto-expand latest running or first worker turn once per new plan
+  if (state.lastPlanIdForAutoExpand !== plan.id) {
+    state.lastPlanIdForAutoExpand = plan.id;
+    state.expandedWorked.clear();
+    for (const w of workers) {
+      const st = workerStates.find((x) => x.workerName === w.name);
+      const turns = Array.isArray(st?.turns) ? st.turns : [];
+      if (turns.length > 0) {
+        state.expandedWorked.add(`${plan.id}:${w.name}:t${turns[turns.length - 1].turnIndex || turns.length}`);
+      }
+      state.expandedWorked.add(`${plan.id}:${w.name}:live${turns.length + 1}`);
+    }
+  }
+
+  patchOverviewSubView(plan, workerStates);
+  patchFeedSubView(false);
+  patchMembersSubView();
+  if (state.screen === 'home' && state.swarmSubView === 'graph') {
+    patchGraphSubView(false);
+  }
+  requestAnimationFrame(syncTabIndicator);
+}
+
+// =========================================================================
+// TAB 1: OVERVIEW
+// =========================================================================
+function patchOverviewSubView(plan, workerStates) {
+  const loc = getLocale();
+  const workers = plan.workers || [];
+  const m = collectPlanMetrics(plan, workerStates);
+
+  dom.overviewGoalText.textContent = plan.goal || plan.swarmTitle || t(loc, 'goalCardEmpty');
+
+  const metaParts = [];
+  if (m.completed) metaParts.push(`${m.completed} ${t(loc, 'statusCompleted')}`);
+  if (m.running) metaParts.push(`${m.running} ${t(loc, 'statusRunning')}`);
+  if (m.failed) metaParts.push(`${m.failed} ${t(loc, 'statusFailed')}`);
+  if (m.interrupted) metaParts.push(`${m.interrupted} ${t(loc, 'statusInterrupted')}`);
+  const summaryHtml = escapeHtml(metaParts.join(' · '));
+  const cwdHtml = plan.cwd ? ` · <span class="goal-cwd">${escapeHtml(plan.cwd)}</span>` : '';
+  const metaHtml = `${summaryHtml}${cwdHtml}`;
+  if (dom.overviewGoalMeta.dataset.sig !== metaHtml) {
+    dom.overviewGoalMeta.dataset.sig = metaHtml;
+    dom.overviewGoalMeta.innerHTML = metaHtml;
+  }
+
+  // Progress summary bar badge state
+  if (m.running > 0) {
+    dom.overviewCheckBadge.style.background = 'var(--iris-soft)';
+    dom.overviewCheckBadge.style.color = 'var(--iris-text)';
+    dom.overviewCheckBadge.innerHTML = '<span class="spin-ring"></span>';
+  } else if (m.failed > 0) {
+    dom.overviewCheckBadge.style.background = 'var(--danger-soft)';
+    dom.overviewCheckBadge.style.color = 'var(--danger)';
+    dom.overviewCheckBadge.textContent = '✕';
+  } else {
+    dom.overviewCheckBadge.style.background = 'var(--ok-soft)';
+    dom.overviewCheckBadge.style.color = 'var(--ok)';
+    dom.overviewCheckBadge.textContent = '✓';
+  }
+
+  // Progress summary bar
+  let sumHtml = escapeHtml(
+    t(loc, 'overviewProgressDone', { completed: m.completed, total: m.total }),
+  );
+  if (m.running) {
+    sumHtml += `<span style="color:var(--iris-text);">${escapeHtml(t(loc, 'progressRunningSuffix', { running: m.running }))}</span>`;
+  }
+  if (m.failed) {
+    sumHtml += `<span style="color:var(--danger);">${escapeHtml(t(loc, 'progressFailedSuffix', { failed: m.failed }))}</span>`;
+  }
+  if (m.interrupted) {
+    sumHtml += `<span style="color:var(--saffron);">${escapeHtml(t(loc, 'progressInterruptedSuffix', { interrupted: m.interrupted }))}</span>`;
+  }
+  if (dom.overviewSummaryLine.dataset.sig !== sumHtml) {
+    dom.overviewSummaryLine.dataset.sig = sumHtml;
+    dom.overviewSummaryLine.innerHTML = sumHtml;
+  }
+
+  const statTxt = `${formatDurationMs(m.elapsedMs)} · ${t(loc, 'workerTokens', {
+    input: formatCompactTokens(m.totalIn),
+    output: formatCompactTokens(m.totalOut),
+  })}`;
+  if (dom.overviewSummaryStats.textContent !== statTxt) {
+    dom.overviewSummaryStats.textContent = statTxt;
+  }
+
+  dom.tasksAcc.classList.toggle('is-open', state.tasksOpen);
+  dom.tasksCaret.classList.toggle('is-open', state.tasksOpen);
+
+  const ovSig = `${loc}|${plan.id}|${workers
+    .map((w) => {
+      const st = workerStates.find((x) => x.workerName === w.name);
+      const eff = getWorkerEffectiveStatus(plan, st);
+      return `${w.name}:${eff}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${(st?.currentActivity || '').slice(0, 40)}:${(st?.lastMessage || '').length}`;
+    })
+    .join('|')}`;
+
+  if (dom.paneOverview.dataset.sig === ovSig) return;
+  dom.paneOverview.dataset.sig = ovSig;
+
+  dom.lblOverviewThreads.textContent = t(loc, 'overviewThreadsTitle', { count: workers.length });
+
+  // Checklist rows
+  dom.tasksChecklist.innerHTML = workers
+    .map((w) => {
+      const st = workerStates.find((x) => x.workerName === w.name);
+      const eff = getWorkerEffectiveStatus(plan, st);
+      const sc = statusPalette(eff);
+      const av = getWorkerAvatar(w.name, workers);
+      const dur = st?.lastDurationMs ? ` · ${formatDurationMs(st.lastDurationMs)}` : '';
+      return `
+        <div class="task-check-row dala-trans" data-jump-worker="${escapeHtml(w.name)}">
+          <div class="task-check-left">
+            ${renderAvatarBadge(av, 22, eff)}
+            <span class="mono" style="color:var(--fg);">@${escapeHtml(w.name)}</span>
+            <span class="tiny truncate">${escapeHtml(stripMarkdownInline(w.task || w.role || '', 60))}</span>
+          </div>
+          <span class="mono tiny" style="color:${sc.text};flex-shrink:0;">${escapeHtml(statusLabel(eff, loc))}${escapeHtml(dur)}</span>
+        </div>
+      `;
+    })
+    .join('');
+
+  // Threads list
+  dom.overviewThreads.innerHTML = workers
+    .map((w) => {
+      const st = workerStates.find((x) => x.workerName === w.name);
+      const eff = getWorkerEffectiveStatus(plan, st);
+      const sc = statusPalette(eff);
+      const av = getWorkerAvatar(w.name, workers);
+      const oneLine = getWorkerOneLine(plan, w, st, loc);
+      const prog = getWorkerProgress(plan, st, loc);
+      return `
+        <div class="dala-row-card dala-trans thread-row" data-jump-worker="${escapeHtml(w.name)}">
+          <div class="thread-left">
+            ${renderAvatarBadge(av, 34, eff)}
+            <div class="thread-text">
+              <div class="thread-head">
+                <span class="thread-name mono">@${escapeHtml(w.name)}</span>
+                <span class="thread-status" style="color:${sc.text};">${escapeHtml(statusLabel(eff, loc))}</span>
+              </div>
+              <div class="thread-oneline">${escapeHtml(oneLine)}</div>
+            </div>
+          </div>
+          <div class="thread-right">
+            <div class="mini-bar-track">
+              <div class="mini-bar-fill" style="width:${prog.pct}%;background:${sc.main};"></div>
+            </div>
+            <span class="thread-meta-val">${escapeHtml(prog.label)}</span>
+            <span class="tiny">›</span>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  // Team grid (Queen Bee Coordinator + worker bees)
+  const coordTile = `
+    <div class="dala-row-card team-tile">
+      ${renderAvatarBadge(COORDINATOR_BEE_CFG, 42, m.running > 0 ? 'running' : 'coordinator', m.running > 0 ? 'st-running' : 'st-coordinator')}
+      <div class="team-tile-info">
+        <div class="team-tile-name">${escapeHtml(t(loc, 'overviewCoordinatorName'))}</div>
+        <div class="team-tile-sub">${escapeHtml(t(loc, 'overviewCoordinatorSub', { count: workers.length }))}</div>
+      </div>
+    </div>
+  `;
+
+  const memberTiles = workers
+    .map((w) => {
+      const st = workerStates.find((x) => x.workerName === w.name);
+      const eff = getWorkerEffectiveStatus(plan, st);
+      const sc = statusPalette(eff);
+      const av = getWorkerAvatar(w.name, workers);
+      return `
+        <div class="dala-row-card dala-trans team-tile is-clickable" data-jump-worker="${escapeHtml(w.name)}">
+          ${renderAvatarBadge(av, 42, eff)}
+          <div class="team-tile-info">
+            <div class="team-tile-top">
+              <span class="team-tile-name mono">@${escapeHtml(w.name)}</span>
+              <span class="tiny" style="color:${sc.text};flex-shrink:0;">· ${escapeHtml(statusLabel(eff, loc))}</span>
+            </div>
+            <div class="team-tile-sub">${escapeHtml(w.modelDisplayName || w.model)} · ${escapeHtml(w.reasoningEffort || 'high')}</div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  dom.overviewTeam.innerHTML = coordTile + memberTiles;
+}
+
+// =========================================================================
+// TAB 2: LIVE FEED / AUTHENTIC NATIVE CONVERSATION WINDOW
+// =========================================================================
+function renderStepIcon(kind, ok) {
+  if (ok === null) return '<span class="spin-ring"></span>';
+  if (ok === false) return '<span style="color:var(--danger);flex-shrink:0;">✕</span>';
+  if (kind === 'read') return '<span style="color:var(--fg-3);flex-shrink:0;">⌕</span>';
+  if (kind === 'edit') return '<span style="color:var(--ok);flex-shrink:0;">✎</span>';
+  return '<span style="color:var(--ok);flex-shrink:0;">✓</span>';
+}
+
+function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
+  const workedOpen = state.expandedWorked.has(turn.id);
+  const thoughtOpen = state.expandedThoughts.has(turn.id);
+  const eff = getWorkerEffectiveStatus(plan, st);
+  const sc = statusPalette(eff);
+  const workers = plan.workers || [];
+  const baseDir = st?.workingDirectory || st?.worktreePath || plan.cwd || '';
+  const hasTrace =
+    turn.thoughts.length > 0 || turn.steps.length > 0 || Boolean(turn.liveCommand);
+
+  return `
+    <div class="native-turn">
+      ${
+        turn.prompt
+          ? `
+        <div class="prompt-bubble-row">
+          <div class="prompt-bubble">
+            <div class="prompt-bubble-meta">
+              <span>${escapeHtml(turn.senderLabel)}</span>
+              <span class="mono">${escapeHtml(formatShortTime(turn.ts))}</span>
+            </div>
+            <div class="prompt-bubble-text">${escapeHtml(turn.prompt)}</div>
+          </div>
+        </div>
+      `
+          : ''
+      }
+
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        ${
+          showAgentBadge
+            ? `
+          <div class="agent-turn-head">
+            <button type="button" class="agent-jump-btn dala-trans" data-open-single="${escapeHtml(w.name)}">
+              ${renderAvatarBadge(getWorkerAvatar(w.name, workers), 28, eff)}
+              <span class="mono" style="font-size:12px;font-weight:500;">@${escapeHtml(w.name)}</span>
+              <span class="status-pill" style="background:${sc.bg};color:${sc.text};">${escapeHtml(statusLabel(eff, loc))}</span>
+              <span class="tiny" style="color:var(--saffron);">${escapeHtml(t(loc, 'feedOpenWindow'))}</span>
+            </button>
+            <span class="tiny mono">${escapeHtml(formatShortTime(turn.ts))}</span>
+          </div>
+        `
+            : ''
+        }
+
+        <div class="agent-turn-body${showAgentBadge ? ' is-indented' : ''}">
+          ${
+            hasTrace || turn.isRunning
+              ? `
+            <div>
+              <button type="button" class="acc-toggle-btn dala-trans" data-toggle-worked="${escapeHtml(turn.id)}">
+                ${turn.isRunning ? '<span class="spin-ring"></span>' : ''}
+                <span>${escapeHtml(turn.workedLabel)}</span>
+                <span class="caret-rot${workedOpen ? ' is-open' : ''}">›</span>
+              </button>
+              <div class="acc-wrap${workedOpen ? ' is-open' : ''}">
+                <div class="acc-inner">
+                  <div class="worked-timeline">
+                    ${
+                      turn.thoughts.length
+                        ? `
+                      <div>
+                        <button type="button" class="acc-toggle-btn dala-trans" data-toggle-thought="${escapeHtml(turn.id)}">
+                          <span style="color:var(--saffron);">✦</span>
+                          <span>${escapeHtml(t(loc, 'feedThoughtLabel', { count: turn.thoughts.length }))}</span>
+                          <span class="caret-rot${thoughtOpen ? ' is-open' : ''}">›</span>
+                        </button>
+                        <div class="acc-wrap${thoughtOpen ? ' is-open' : ''}">
+                          <div class="acc-inner">
+                            <div class="thought-box">${escapeHtml(turn.thoughts.join('\n'))}</div>
+                          </div>
+                        </div>
+                      </div>
+                    `
+                        : ''
+                    }
+
+                    ${
+                      turn.steps.length
+                        ? turn.steps
+                            .map(
+                              (s) => `
+                          <div class="step-card${s.ok === false ? ' is-fail' : ''}">
+                            <div class="step-card-top">
+                              <div class="step-card-left">
+                                ${renderStepIcon(s.kind, s.ok)}
+                                <span class="step-label" title="${escapeHtml(s.label)}">${escapeHtml(s.label)}</span>
+                              </div>
+                              <span class="tiny mono" style="flex-shrink:0;color:${s.ok === false ? 'var(--danger)' : 'var(--fg-3)'};">${escapeHtml(formatShortTime(s.ts))}</span>
+                            </div>
+                            ${s.detail ? `<div class="step-detail">${escapeHtml(s.detail)}</div>` : ''}
+                          </div>
+                        `,
+                            )
+                            .join('')
+                        : ''
+                    }
+
+                    ${
+                      turn.liveCommand
+                        ? `
+                      <div class="live-cmd-card">
+                        <div class="live-cmd-head">
+                          <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+                            <span class="spin-ring"></span>
+                            <span style="color:var(--iris-text);font-weight:500;flex-shrink:0;">${escapeHtml(t(loc, 'feedLiveCmdLabel'))}</span>
+                          </div>
+                          <span class="tiny mono" style="color:var(--saffron);">${escapeHtml(formatShortTime(turn.liveCommand.ts))}</span>
+                        </div>
+                        <div class="live-cmd-body">$ ${escapeHtml(turn.liveCommand.cmd)}<span class="blink-caret" style="color:var(--iris);margin-left:3px;">▍</span></div>
+                      </div>
+                    `
+                        : ''
+                    }
+                  </div>
+                </div>
+              </div>
+            </div>
+          `
+              : ''
+          }
+
+          ${turn.errorBanner ? `<div class="banner-error">✕ ${escapeHtml(turn.errorBanner)}</div>` : ''}
+          ${turn.interruptedBanner ? `<div class="banner-interrupted">■ ${escapeHtml(turn.interruptedBanner)}</div>` : ''}
+
+          ${
+            turn.files.length
+              ? `
+            <div class="file-pills-wrap">
+              ${turn.files
+                .map(
+                  (fPath) => `
+                <button type="button" class="file-pill-btn dala-trans" data-open-file="${escapeHtml(fPath)}" data-base-dir="${escapeHtml(baseDir)}" title="${escapeHtml(t(loc, 'detailFileOpenHint'))}">
+                  <span style="color:var(--ok);">✎</span>
+                  <span>${escapeHtml(fPath)}</span>
+                </button>
+              `,
+                )
+                .join('')}
+            </div>
+          `
+              : ''
+          }
+
+          ${turn.markdownHtml ? `<div class="md-body">${turn.markdownHtml}</div>` : ''}
+
+          ${
+            turn.isRunning
+              ? `
+            <div class="running-shimmer-row working-shimmer">
+              <span class="run-status-dot dot-live" style="background:var(--iris);"></span>
+              <span>${escapeHtml(t(loc, turn.liveCommand ? 'feedRunningHintCmd' : 'feedRunningHintThink'))}</span>
+            </div>
+          `
+              : ''
+          }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function patchFeedSubView(animateBody = false) {
+  if (!state.mounted || !state.dashboard?.activePlan) return;
+  const loc = getLocale();
+  const plan = state.dashboard.activePlan;
+  const workerStates = state.dashboard.workerStates || [];
+  const workers = plan.workers || [];
+
+  if (state.boardFilter !== 'all' && !workers.some((w) => w.name === state.boardFilter)) {
+    state.boardFilter = 'all';
+  }
+  const isAll = state.boardFilter === 'all';
+  const activeWorker = isAll ? null : workers.find((w) => w.name === state.boardFilter);
+  const activeSt = activeWorker
+    ? workerStates.find((x) => x.workerName === activeWorker.name)
+    : null;
+
+  // Mode toggle buttons
+  dom.btnModeChat.classList.toggle('active', state.boardMode === 'chat');
+  dom.btnModeRaw.classList.toggle('active', state.boardMode === 'raw');
+
+  // Filter pills bar
+  const filterSig = `${loc}|${plan.id}|${state.boardFilter}|${workers
+    .map((w) => `${w.name}:${getWorkerEffectiveStatus(plan, workerStates.find((x) => x.workerName === w.name))}`)
+    .join(',')}`;
+
+  if (dom.boardFilters.dataset.sig !== filterSig) {
+    dom.boardFilters.dataset.sig = filterSig;
+    const allPill = `
+      <button type="button" data-bf="all" class="bf-pill dala-trans${isAll ? ' is-all-active' : ''}">
+        ${escapeHtml(t(loc, 'feedFilterAllReadonly', { count: workers.length }))}
+      </button>
+    `;
+    const workerPills = workers
+      .map((w) => {
+        const st = workerStates.find((x) => x.workerName === w.name);
+        const eff = getWorkerEffectiveStatus(plan, st);
+        const av = getWorkerAvatar(w.name, workers);
+        const sc = statusPalette(eff);
+        const active = state.boardFilter === w.name;
+        const activeStyle = active
+          ? `background:color-mix(in srgb, ${av.color} 22%, transparent);color:var(--fg);border-color:${av.color};`
+          : '';
+        return `
+          <button type="button" data-bf="${escapeHtml(w.name)}" class="bf-pill has-av dala-trans" style="${activeStyle}">
+            ${renderAvatarBadge(av, 24, eff)}
+            <span>@${escapeHtml(w.name)}</span>
+            <span style="color:${sc.text};">${sc.icon}</span>
+          </button>
+        `;
+      })
+      .join('');
+    dom.boardFilters.innerHTML = allPill + workerPills;
+  }
+
+  // Window Header
+  if (isAll) {
+    const m = collectPlanMetrics(plan, workerStates);
+    const parts = [];
+    if (m.running) parts.push(`${m.running} ${t(loc, 'statusRunning')}`);
+    if (m.completed) parts.push(`${m.completed} ${t(loc, 'statusCompleted')}`);
+    if (m.failed) parts.push(`${m.failed} ${t(loc, 'statusFailed')}`);
+    if (m.interrupted) parts.push(`${m.interrupted} ${t(loc, 'statusInterrupted')}`);
+    const headSig = `all|${loc}|${plan.id}|${parts.join(',')}`;
+    if (dom.boardWindowHeader.dataset.sig !== headSig) {
+      dom.boardWindowHeader.dataset.sig = headSig;
+      dom.boardWindowHeader.innerHTML = `
+        <div class="board-all-head">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span style="font-weight:500;color:var(--fg);">${escapeHtml(t(loc, 'feedAllHeaderTitle', { count: workers.length }))}</span>
+            <span class="tiny">${escapeHtml(parts.join(' · '))}</span>
+          </div>
+          <span class="tiny" style="color:var(--saffron);">${escapeHtml(t(loc, 'feedAllHeaderHint'))}</span>
+        </div>
+      `;
+    }
+  } else if (activeWorker) {
+    const eff = getWorkerEffectiveStatus(plan, activeSt);
+    const isRun = normalizeAvatarStatus(eff) === 'running';
+    const sc = statusPalette(eff);
+    const armed = state.stopSingleArmed === activeWorker.name;
+    const stopping =
+      state.stoppingKeys.has(`${plan.id}:${activeWorker.name}`) ||
+      state.stoppingKeys.has(`${plan.id}:__all__`);
+    const durTxt = activeSt?.lastDurationMs ? formatDurationMs(activeSt.lastDurationMs) : '';
+    const tokTxt = formatWorkerTokens(activeSt, loc);
+    const shortBranch = activeSt?.branch ? activeSt.branch.split('/').pop() : '';
+    const headSig = `single|${loc}|${plan.id}|${activeWorker.name}|${eff}|${armed}|${stopping}|${durTxt}|${tokTxt}|${Boolean(activeSt?.lastMessage)}`;
+
+    if (dom.boardWindowHeader.dataset.sig !== headSig) {
+      dom.boardWindowHeader.dataset.sig = headSig;
+      dom.boardWindowHeader.innerHTML = `
+        <div class="board-single-head">
+          <div class="board-single-left">
+            ${renderAvatarBadge(getWorkerAvatar(activeWorker.name, workers), 42, eff)}
+            <div style="min-width:0;flex:1;">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+                <span class="mono" style="font-size:12.5px;font-weight:500;color:var(--fg);">@${escapeHtml(activeWorker.name)}</span>
+                <span class="status-pill" style="background:${sc.bg};color:${sc.text};">${sc.icon} ${escapeHtml(statusLabel(eff, loc))}</span>
+              </div>
+              <div class="board-single-meta">
+                <span>${escapeHtml(activeWorker.modelDisplayName || activeWorker.model)} · ${escapeHtml(activeWorker.reasoningEffort || 'high')}</span>
+                <span>${escapeHtml(activeWorker.workspace || 'share')}${shortBranch ? ` · ${escapeHtml(shortBranch)}` : ''}</span>
+                ${durTxt || tokTxt ? `<span>${escapeHtml([durTxt, tokTxt].filter(Boolean).join(' · '))}</span>` : ''}
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+            ${
+              activeSt?.lastMessage
+                ? `<button type="button" id="btn-single-copy" class="dala-ghost-pill dala-trans" style="padding:4px 10px;font-size:11.5px;">${escapeHtml(t(loc, 'detailCopyBtn'))}</button>`
+                : ''
+            }
+            ${
+              isRun
+                ? armed
+                  ? `
+                <span class="stop-confirm-inline motion-enter">
+                  <span class="stop-confirm-label">${escapeHtml(t(loc, 'stopSinglePrompt'))}</span>
+                  <button type="button" id="btn-single-stop-yes" class="dala-danger-pill is-solid dala-trans" style="padding:3px 10px;" ${stopping ? 'disabled' : ''}>${escapeHtml(t(loc, 'confirmYes'))}</button>
+                  <button type="button" id="btn-single-stop-no" class="dala-ghost-pill dala-trans" style="padding:3px 10px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
+                </span>
+              `
+                  : `<button type="button" id="btn-single-stop-arm" class="dala-danger-pill dala-trans" ${stopping ? 'disabled' : ''} title="${escapeHtml(t(loc, 'workerStopTitle', { name: activeWorker.name }))}">${escapeHtml(t(loc, 'stopSingleBtn'))}</button>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+
+      document.getElementById('btn-single-copy')?.addEventListener('click', () => {
+        if (!activeSt?.lastMessage) return;
+        copyTextToClipboard(activeSt.lastMessage).then((ok) => {
+          showToast(t(loc, ok ? 'toastOutputCopied' : 'toastCopyFailed'), ok ? 'info' : 'warn');
+        });
+      });
+      document.getElementById('btn-single-stop-arm')?.addEventListener('click', () => {
+        state.stopSingleArmed = activeWorker.name;
+        patchFeedSubView(false);
+      });
+      document.getElementById('btn-single-stop-no')?.addEventListener('click', () => {
+        state.stopSingleArmed = null;
+        patchFeedSubView(false);
+      });
+      document.getElementById('btn-single-stop-yes')?.addEventListener('click', () => {
+        state.stopSingleArmed = null;
+        stopWorkerAction(plan.id, activeWorker.name);
+      });
+    }
+  }
+
+  patchFeedStreamOnly(animateBody);
+  patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activeSt, loc);
+}
+
+function patchFeedStreamOnly(animateBody = false) {
+  const plan = state.dashboard?.activePlan;
+  if (!plan) return;
+  const loc = getLocale();
+  const workerStates = state.dashboard.workerStates || [];
+  const workers = plan.workers || [];
+  const isAll = state.boardFilter === 'all';
+  const targetWorkers = isAll ? workers : workers.filter((w) => w.name === state.boardFilter);
+
+  const streamSig = `${loc}|${plan.id}|${state.boardFilter}|${state.boardMode}|${[...state.expandedWorked].join(',')}|${[...state.expandedThoughts].join(',')}|${targetWorkers
+    .map((w) => {
+      const st = workerStates.find((x) => x.workerName === w.name);
+      return `${w.name}:${st?.status || ''}:${st?.recentEvents?.length || 0}:${st?.turns?.length || 0}:${(st?.lastMessage || '').length}:${st?.currentActivity || ''}:${st?.error || ''}`;
+    })
+    .join('|')}`;
+
+  if (!animateBody && dom.boardStream.dataset.sig === streamSig) return;
+  dom.boardStream.dataset.sig = streamSig;
+
+  const wasAtBottom =
+    dom.boardStream.scrollTop + dom.boardStream.clientHeight >= dom.boardStream.scrollHeight - 24;
+
+  if (state.boardMode === 'chat') {
+    const blocks = [];
+    for (const w of targetWorkers) {
+      const st = workerStates.find((x) => x.workerName === w.name);
+      const turns = buildWorkerTurnsViewModel(plan, w, st, loc);
+      for (const tr of turns) {
+        blocks.push(renderNativeTurnHtml(plan, w, st, tr, isAll, loc));
+      }
+    }
+    dom.boardStream.innerHTML = blocks.length
+      ? blocks.join('<hr class="board-divider" />')
+      : `<div class="tiny" style="text-align:center;padding:24px;">${escapeHtml(t(loc, 'feedEmpty'))}</div>`;
+  } else {
+    const rows = buildCompactLogEntries(workers, targetWorkers, workerStates);
+    if (rows.length === 0) {
+      dom.boardStream.innerHTML = `<div class="tiny" style="text-align:center;padding:24px;">${escapeHtml(t(loc, 'feedEmpty'))}</div>`;
+    } else {
+      dom.boardStream.innerHTML = `
+        <div class="raw-log-list">
+          ${rows
+            .map((r) => {
+              const av = getWorkerAvatar(r.workerName, workers);
+              const exp = state.expandedRawRows.has(r.key);
+              const badgeColor =
+                r.status === 'fail'
+                  ? 'var(--danger)'
+                  : r.status === 'running'
+                    ? 'var(--saffron)'
+                    : r.status === 'ok'
+                      ? 'var(--ok)'
+                      : 'var(--fg-3)';
+              return `
+                <div class="raw-log-row dala-trans${exp ? ' is-expanded' : ''}" data-raw-key="${escapeHtml(r.key)}">
+                  <span class="tiny" style="flex-shrink:0;">${escapeHtml(formatShortTime(r.ts))}</span>
+                  ${isAll ? `<span style="color:${av.color};flex-shrink:0;">@${escapeHtml(r.workerName)}</span>` : ''}
+                  <span class="raw-log-text">${escapeHtml(r.text)}</span>
+                  <span style="color:${badgeColor};flex-shrink:0;">${escapeHtml(r.badge)}</span>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      `;
+    }
+  }
+
+  if (animateBody) playEnter(dom.boardStream);
+  if (wasAtBottom) dom.boardStream.scrollTop = dom.boardStream.scrollHeight;
+}
+
+function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activeSt, loc) {
+  if (isAll) {
+    // STRICT READ-ONLY in "All" mode: NEVER render composer!
+    const failedW = workers.find(
+      (w) => getWorkerEffectiveStatus(plan, workerStates.find((x) => x.workerName === w.name)) === 'failed',
+    );
+    const runW = workers.find(
+      (w) => getWorkerEffectiveStatus(plan, workerStates.find((x) => x.workerName === w.name)) === 'running',
+    );
+    const jumpW = failedW || runW || workers[0];
+    const footSig = `all|${loc}|${plan.id}|${jumpW?.name || ''}|${failedW ? 'f' : 'r'}`;
+    if (dom.boardFooter.dataset.sig === footSig) return;
+    dom.boardFooter.dataset.sig = footSig;
+    dom.boardFooter.dataset.composerKey = '';
+    dom.boardFooter.innerHTML = `
+      <div class="board-all-footer">
+        <span>${escapeHtml(t(loc, 'feedAllFooterHint'))}</span>
+        ${
+          jumpW
+            ? `<button type="button" id="btn-all-jump-worker" class="board-all-jump">${escapeHtml(
+                t(loc, failedW ? 'feedJumpFailed' : 'feedJumpRunning', { name: jumpW.name }),
+              )}</button>`
+            : ''
+        }
+      </div>
+    `;
+    document.getElementById('btn-all-jump-worker')?.addEventListener('click', () => {
+      if (jumpW) jumpToWorkerChat(jumpW.name);
+    });
+    return;
+  }
+
+  if (!activeWorker) return;
+
+  const key = `${plan.id}:${activeWorker.name}`;
+  const eff = getWorkerEffectiveStatus(plan, activeSt);
+  const norm = normalizeAvatarStatus(eff);
+  const isRun = norm === 'running';
+  const isReclaimed = Boolean(activeSt?.sessionReclaimedAt);
+  const isSending = state.sendingFollowups.has(key);
+  const hasThread = Boolean(activeSt?.threadId);
+  const canSend = hasThread && !isRun && !isReclaimed && !isSending;
+
+  const placeholder = isReclaimed
+    ? t(loc, 'followupDisabledReclaimed')
+    : isRun
+      ? t(loc, 'composerPlaceholderRunning', { name: activeWorker.name })
+      : !hasThread
+        ? t(loc, 'followupDisabledNoThread')
+        : t(loc, 'composerPlaceholder', { name: activeWorker.name });
+
+  const hintText = isReclaimed
+    ? t(loc, 'followupDisabledReclaimed')
+    : !hasThread
+      ? t(loc, 'followupDisabledNoThread')
+      : norm === 'failed'
+        ? t(loc, 'composerHintFailed')
+        : norm === 'interrupted'
+          ? t(loc, 'composerHintInterrupted')
+          : isRun
+            ? t(loc, 'composerHintRunning')
+            : t(loc, 'composerHintReady');
+
+  const tokTxt = formatWorkerTokens(activeSt, loc);
+  const sendLabel = isSending
+    ? t(loc, 'followupSendingBtn')
+    : isRun
+      ? t(loc, 'composerRunningBtn')
+      : t(loc, 'composerSendBtn');
+
+  // Preserve mounted textarea in-place for the same worker so typing NEVER loses focus on 1.5s polls!
+  if (dom.boardFooter.dataset.composerKey !== key) {
+    dom.boardFooter.dataset.composerKey = key;
+    dom.boardFooter.dataset.sig = '';
+    dom.boardFooter.innerHTML = `
+      <div class="composer-wrap">
+        <div class="composer-box dala-trans">
+          <textarea id="native-composer-input" class="composer-textarea" rows="2"></textarea>
+          <div class="composer-bar">
+            <div class="composer-meta">
+              <span class="composer-model-pill" id="composer-model-pill"></span>
+              <span class="mono" id="composer-tok"></span>
+              <span id="composer-hint"></span>
+            </div>
+            <button type="button" id="native-composer-send" class="dala-pill-cta dala-trans composer-send-btn"></button>
+          </div>
+        </div>
+      </div>
+    `;
+    const ta = document.getElementById('native-composer-input');
+    const sendBtn = document.getElementById('native-composer-send');
+    ta.value = state.followupDrafts.get(key) || '';
+    ta.addEventListener('input', () => {
+      state.followupDrafts.set(key, ta.value);
+      if (sendBtn.dataset.canSend === '1') {
+        sendBtn.disabled = !ta.value.trim();
+      }
+    });
+    ta.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        if (sendBtn.dataset.canSend === '1' && ta.value.trim()) {
+          sendFollowupAction(plan.id, activeWorker.name);
+        }
+      }
+    });
+    sendBtn.addEventListener('click', () => {
+      if (sendBtn.dataset.canSend === '1' && ta.value.trim()) {
+        sendFollowupAction(plan.id, activeWorker.name);
+      }
+    });
+  }
+
+  const ta = document.getElementById('native-composer-input');
+  const modelPill = document.getElementById('composer-model-pill');
+  const tokEl = document.getElementById('composer-tok');
+  const hintEl = document.getElementById('composer-hint');
+  const sendBtn = document.getElementById('native-composer-send');
+  if (!ta || !sendBtn) return;
+
+  ta.disabled = !canSend;
+  ta.placeholder = placeholder;
+  const savedDraft = state.followupDrafts.get(key) ?? '';
+  if (document.activeElement !== ta && ta.value !== savedDraft) {
+    ta.value = savedDraft;
+  }
+
+  modelPill.innerHTML = `<span style="color:var(--iris);">✦</span> ${escapeHtml(activeWorker.modelDisplayName || activeWorker.model)} · ${escapeHtml(activeWorker.reasoningEffort || 'high')}`;
+  tokEl.textContent = tokTxt;
+  tokEl.hidden = !tokTxt;
+  hintEl.textContent = hintText;
+  sendBtn.dataset.canSend = canSend ? '1' : '0';
+  sendBtn.textContent = sendLabel;
+  sendBtn.disabled = !canSend || !ta.value.trim();
+}
+
+// =========================================================================
+// TAB 3: MEMBERS
+// =========================================================================
+function patchMembersSubView() {
+  if (!state.mounted || !state.dashboard?.activePlan) return;
+  const loc = getLocale();
+  const plan = state.dashboard.activePlan;
+  const workerStates = state.dashboard.workerStates || [];
+  const workers = plan.workers || [];
+
+  const sig = `${loc}|${plan.id}|${[...state.expandedMembers].join(',')}|${workers
+    .map((w) => {
+      const st = workerStates.find((x) => x.workerName === w.name);
+      const eff = getWorkerEffectiveStatus(plan, st);
+      return `${w.name}:${eff}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${(st?.lastMessage || '').length}:${(st?.currentActivity || '').slice(0, 32)}:${Boolean(st?.sessionReclaimedAt)}`;
+    })
+    .join('|')}`;
+
+  if (dom.paneMembers.dataset.sig === sig) return;
+  dom.paneMembers.dataset.sig = sig;
+
+  dom.paneMembers.innerHTML = workers
+    .map((w) => {
+      const st = workerStates.find((x) => x.workerName === w.name);
+      const eff = getWorkerEffectiveStatus(plan, st);
+      const av = getWorkerAvatar(w.name, workers);
+      const sc = statusPalette(eff);
+      const open = state.expandedMembers.has(w.name);
+      const durTxt = st?.lastDurationMs ? formatDurationMs(st.lastDurationMs) : '';
+      const tokTxt = formatWorkerTokens(st, loc);
+      const oneLine = getWorkerOneLine(plan, w, st, loc);
+      const files = Array.isArray(st?.changedFiles) ? st.changedFiles : [];
+      const baseDir = st?.workingDirectory || st?.worktreePath || plan.cwd || '';
+
+      return `
+        <div class="dala-surface member-card">
+          <div class="member-head dala-trans" data-toggle-member="${escapeHtml(w.name)}">
+            <div class="member-head-top">
+              <div class="member-head-left">
+                <span class="caret-rot${open ? ' is-open' : ''}">›</span>
+                ${renderAvatarBadge(av, 32, eff)}
+                <span class="mono" style="font-size:12.5px;font-weight:500;color:var(--fg);">@${escapeHtml(w.name)}</span>
+                <span class="tiny">${escapeHtml(w.modelDisplayName || w.model)} · ${escapeHtml(w.reasoningEffort || 'high')}</span>
+              </div>
+              <div class="member-head-right">
+                ${durTxt || tokTxt ? `<span class="tiny mono">${escapeHtml([durTxt, tokTxt].filter(Boolean).join(' · '))}</span>` : ''}
+                <span style="color:${sc.text};font-weight:500;">${sc.icon} ${escapeHtml(statusLabel(eff, loc))}</span>
+              </div>
+            </div>
+            <div class="member-oneline">${escapeHtml(oneLine)}</div>
+          </div>
+
+          <div class="acc-wrap${open ? ' is-open' : ''}">
+            <div class="acc-inner">
+              <div class="member-body">
+                <div class="member-body-top">
+                  <div class="meta-pills">
+                    <span class="meta-pill">${escapeHtml(t(loc, 'memberModeLabel'))}: ${escapeHtml(w.workspace || 'share')}</span>
+                    ${
+                      st?.threadId
+                        ? `<span class="meta-pill" title="${escapeHtml(st.threadId)}">${escapeHtml(t(loc, 'workerThreadLabel'))}: ${escapeHtml(st.threadId.slice(0, 14))}…</span>`
+                        : ''
+                    }
+                    ${
+                      st?.branch
+                        ? `<span class="meta-pill" title="${escapeHtml(st.worktreePath || st.branch)}">${escapeHtml(t(loc, 'workerBranchLabel'))}: ${escapeHtml(st.branch)}</span>`
+                        : ''
+                    }
+                    ${
+                      st?.sessionReclaimedAt
+                        ? `<span class="meta-pill" style="color:var(--saffron);border-color:var(--saffron-border);">${escapeHtml(t(loc, 'workerReclaimedTag'))}</span>`
+                        : ''
+                    }
+                  </div>
+                  <button type="button" class="dala-pill-cta dala-trans" style="padding:6px 14px;" data-open-win="${escapeHtml(w.name)}">
+                    ${escapeHtml(t(loc, 'memberOpenWindowBtn'))}
+                  </button>
+                </div>
+                ${
+                  files.length
+                    ? `
+                  <div class="file-pills-wrap">
+                    ${files
+                      .map(
+                        (fPath) => `
+                      <button type="button" class="file-pill-btn dala-trans" data-open-file="${escapeHtml(fPath)}" data-base-dir="${escapeHtml(baseDir)}" title="${escapeHtml(t(loc, 'detailFileOpenHint'))}">
+                        <span style="color:var(--ok);">✎</span>
+                        <span>${escapeHtml(fPath)}</span>
+                      </button>
+                    `,
+                      )
+                      .join('')}
+                  </div>
+                `
+                    : ''
+                }
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+// =========================================================================
+// TAB 4: ORGANIC BEE-AVATAR CONSTELLATION GRAPH (100% Steady Nodes!)
+// =========================================================================
+function computeOrganicPositions(plan, workerStates, W, H, reseed = false) {
+  if (reseed) graphPhysics.seedOffset += 0.92;
+  const workers = plan.workers || [];
+  const cx = W / 2;
+  const cy = H / 2;
+
+  const running = workers.filter(
+    (w) => normalizeAvatarStatus(getWorkerEffectiveStatus(plan, workerStates.find((x) => x.workerName === w.name))) === 'running',
+  );
+  const others = workers.filter(
+    (w) => normalizeAvatarStatus(getWorkerEffectiveStatus(plan, workerStates.find((x) => x.workerName === w.name))) !== 'running',
+  );
+
+  const raw = new Map();
+  const innerRx = Math.min(W * 0.25, 195);
+  const innerRy = Math.min(H * 0.27, 130);
+  running.forEach((w, idx) => {
+    const a = graphPhysics.seedOffset + idx * ((Math.PI * 2) / Math.max(running.length, 1)) + 0.35;
+    const jitterR = 0.92 + ((idx * 37) % 17) / 100;
+    raw.set(w.name, {
+      x: cx + Math.cos(a) * innerRx * jitterR,
+      y: cy + Math.sin(a) * innerRy * jitterR,
+    });
   });
-  dom.viewModels.hidden = state.tab !== 'models';
-  dom.viewSwarm.hidden = state.tab !== 'swarm';
 
-  if (tabChanged) {
-    const activePanel = state.tab === 'models' ? dom.viewModels : dom.viewSwarm;
-    activePanel.classList.remove('is-entering');
-    void activePanel.offsetWidth;
-    activePanel.classList.add('is-entering');
-  }
-}
-
-function patchSwarmSubViewVisibility() {
-  if (!state.mounted) return;
-  const changed =
-    state.lastSwarmSubView !== null && state.lastSwarmSubView !== state.swarmSubView;
-  state.lastSwarmSubView = state.swarmSubView;
-
-  dom.shell.querySelectorAll('[data-subview]').forEach((btn) => {
-    const active = btn.dataset.subview === state.swarmSubView;
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  const outerRx = Math.min(W * 0.40, 325);
+  const outerRy = Math.min(H * 0.39, 185);
+  others.forEach((w, idx) => {
+    const a = graphPhysics.seedOffset + 0.85 + idx * ((Math.PI * 2) / Math.max(others.length, 1));
+    const jitterR = 0.88 + ((idx * 53) % 21) / 100;
+    raw.set(w.name, {
+      x: cx + Math.cos(a) * outerRx * jitterR,
+      y: cy + Math.sin(a) * outerRy * jitterR,
+    });
   });
 
-  dom.subpanelOverview.hidden = state.swarmSubView !== 'overview';
-  dom.subpanelFeed.hidden = state.swarmSubView !== 'feed';
-  dom.subpanelWorkers.hidden = state.swarmSubView !== 'workers';
-  dom.subpanelGraph.hidden = state.swarmSubView !== 'graph';
+  // 42-step spring-repulsion so NO two nodes or pills collide
+  const names = workers.map((w) => w.name);
+  const minGap = W < 520 ? 84 : 112;
+  const padX = W < 520 ? 58 : 84;
+  const padY = 56;
+  const centerMinDist = W < 520 ? 90 : 116;
 
-  if (changed) {
-    const activeSub =
-      state.swarmSubView === 'overview'
-        ? dom.subpanelOverview
-        : state.swarmSubView === 'feed'
-          ? dom.subpanelFeed
-          : state.swarmSubView === 'workers'
-            ? dom.subpanelWorkers
-            : dom.subpanelGraph;
-    activeSub.classList.remove('is-entering');
-    void activeSub.offsetWidth;
-    activeSub.classList.add('is-entering');
+  for (let iter = 0; iter < 42; iter++) {
+    for (let i = 0; i < names.length; i++) {
+      const a = raw.get(names[i]);
+      const dcx = a.x - cx;
+      const dcy = a.y - cy;
+      const dc = Math.hypot(dcx, dcy) || 1;
+      if (dc < centerMinDist) {
+        const push = (centerMinDist - dc) * 0.28;
+        a.x += (dcx / dc) * push;
+        a.y += (dcy / dc) * push;
+      }
+      for (let j = i + 1; j < names.length; j++) {
+        const b = raw.get(names[j]);
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const d = Math.hypot(dx, dy) || 1;
+        if (d < minGap) {
+          const push = (minGap - d) * 0.26;
+          const ux = dx / d;
+          const uy = dy / d;
+          a.x -= ux * push;
+          a.y -= uy * push;
+          b.x += ux * push;
+          b.y += uy * push;
+        }
+      }
+      a.x = Math.max(padX, Math.min(W - padX, a.x));
+      a.y = Math.max(padY, Math.min(H - padY, a.y));
+    }
+  }
+
+  graphPhysics.nodes.clear();
+  for (const w of workers) {
+    const p = raw.get(w.name) || { x: cx, y: cy };
+    graphPhysics.nodes.set(w.name, { x: p.x, y: p.y, dragged: false });
   }
 }
 
-function patchPolicyBar() {
+function patchGraphSubView(forceRelayout = false) {
+  if (!state.mounted || !state.dashboard?.activePlan || !dom.graphStage) return;
+  const loc = getLocale();
+  const plan = state.dashboard.activePlan;
+  const workerStates = state.dashboard.workerStates || [];
+  const workers = plan.workers || [];
+
+  const rect = dom.graphStage.getBoundingClientRect();
+  const W = Math.max(340, Math.round(rect.width || graphPhysics.stageW || 640));
+  const H = Math.max(400, Math.round(rect.height || 460));
+  const planChanged = graphPhysics.planId !== plan.id;
+  const widthChanged = Math.abs(W - graphPhysics.stageW) > 28;
+  const countChanged = graphPhysics.nodes.size !== workers.length;
+
+  const sig = `${loc}|${plan.id}|${W}x${H}|${forceRelayout ? Math.random() : 'steady'}|${workers
+    .map((w) => {
+      const st = workerStates.find((x) => x.workerName === w.name);
+      const eff = getWorkerEffectiveStatus(plan, st);
+      const u = getEffectiveUsage(st);
+      return `${w.name}:${eff}:${st?.lastDurationMs || 0}:${u?.input_tokens || 0}:${u?.output_tokens || 0}`;
+    })
+    .join('|')}`;
+
+  if (!forceRelayout && !planChanged && !widthChanged && !countChanged && dom.graphStage.dataset.sig === sig) {
+    return;
+  }
+  dom.graphStage.dataset.sig = sig;
+  graphPhysics.planId = plan.id;
+  graphPhysics.stageW = W;
+  graphPhysics.stageH = H;
+
+  if (forceRelayout || planChanged || widthChanged || countChanged) {
+    computeOrganicPositions(plan, workerStates, W, H, forceRelayout);
+  }
+
+  const cx = W / 2;
+  const cy = H / 2;
+  const m = collectPlanMetrics(plan, workerStates);
+
+  const ambientTris = [
+    { x: 0.10, y: 0.16, c: '#8052ff', s: 7, r: 12 },
+    { x: 0.88, y: 0.14, c: '#ffb829', s: 6, r: 44 },
+    { x: 0.14, y: 0.84, c: '#22b89a', s: 7, r: -18 },
+    { x: 0.90, y: 0.82, c: '#8052ff', s: 6, r: 28 },
+    { x: 0.62, y: 0.10, c: '#5cc8ff', s: 5, r: 70 },
+    { x: 0.34, y: 0.90, c: '#ffb829', s: 5, r: -35 },
+  ]
+    .map((tr) => {
+      const px = (tr.x * W).toFixed(1);
+      const py = (tr.y * H).toFixed(1);
+      return `<polygon points="0,-${tr.s} ${tr.s},${tr.s} -${tr.s},${tr.s}" transform="translate(${px},${py}) rotate(${tr.r})" fill="none" stroke="${tr.c}" stroke-width="1" opacity="0.30" />`;
+    })
+    .join('');
+
+  dom.graphStage.innerHTML = `
+    <svg id="hive-edges-svg" class="hive-edges-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.25, 195)}" ry="${Math.min(H * 0.27, 130)}" fill="none" stroke="rgba(128,82,255,0.14)" stroke-width="1" stroke-dasharray="4 6" />
+      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.40, 325)}" ry="${Math.min(H * 0.39, 185)}" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="1" stroke-dasharray="3 8" />
+      ${ambientTris}
+      <g id="hive-edge-group"></g>
+    </svg>
+
+    <div class="hive-node is-hub" style="left:${cx}px;top:${cy}px;">
+      <div class="hive-halo">
+        ${renderAvatarBadge(COORDINATOR_BEE_CFG, 60, m.running > 0 ? 'running' : 'coordinator', m.running > 0 ? 'st-running' : 'st-coordinator')}
+      </div>
+      <div class="hive-node-pill" style="border-color:rgba(255,184,41,0.42);">
+        <span style="font-weight:500;">${escapeHtml(t(loc, 'graphCoordinatorTitle'))}</span>
+        <span style="color:var(--saffron);">${m.completed}/${m.total}</span>
+      </div>
+    </div>
+
+    ${workers
+      .map((w) => {
+        const st = workerStates.find((x) => x.workerName === w.name);
+        const eff = getWorkerEffectiveStatus(plan, st);
+        const norm = normalizeAvatarStatus(eff);
+        const pos = graphPhysics.nodes.get(w.name) || { x: cx, y: cy };
+        const av = getWorkerAvatar(w.name, workers);
+        const sc = statusPalette(eff);
+        const tipBelow = pos.y < 140;
+        const pillBorder =
+          norm === 'running'
+            ? 'border-color:transparent;'
+            : norm === 'interrupted'
+              ? 'border:1px dashed var(--saffron);'
+              : `border-color:${sc.border};`;
+        const durTxt = st?.lastDurationMs ? formatDurationMs(st.lastDurationMs) : '';
+        const tokTxt = formatWorkerTokens(st, loc);
+        const shortName = w.name.length > 14 ? `${w.name.slice(0, 13)}…` : w.name;
+
+        return `
+          <div class="hive-node${tipBelow ? ' tip-below' : ''}" data-hive-node="${escapeHtml(w.name)}" style="left:${pos.x.toFixed(1)}px;top:${pos.y.toFixed(1)}px;">
+            <div class="hive-tooltip">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <span class="mono" style="font-weight:500;color:var(--fg);">@${escapeHtml(w.name)}</span>
+                <span style="color:${sc.text};">${sc.icon} ${escapeHtml(statusLabel(eff, loc))}</span>
+              </div>
+              <div class="tiny" style="color:var(--fg-2);">${escapeHtml(stripMarkdownInline(w.task || w.role || '', 72))}</div>
+              <div class="tiny mono">${escapeHtml(w.modelDisplayName || w.model)} · ${escapeHtml(w.reasoningEffort || 'high')}${durTxt ? ` · ${escapeHtml(durTxt)}` : ''}</div>
+              <div class="tiny mono">${escapeHtml([tokTxt, w.workspace || 'share'].filter(Boolean).join(' · '))}</div>
+            </div>
+            <div class="hive-halo">
+              ${renderAvatarBadge(av, 48, eff)}
+            </div>
+            <div class="hive-node-pill" style="${pillBorder}">
+              <span class="hive-pill-dot" style="background:${sc.main};"></span>
+              <span class="mono">${escapeHtml(shortName)}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join('')}
+  `;
+
+  const edgeGroup = document.getElementById('hive-edge-group');
+  const drawSteadyEdges = () => {
+    if (!edgeGroup) return;
+    const html = [];
+    workers.forEach((w, idx) => {
+      const phys = graphPhysics.nodes.get(w.name);
+      if (!phys) return;
+      const st = workerStates.find((x) => x.workerName === w.name);
+      const eff = getWorkerEffectiveStatus(plan, st);
+      const norm = normalizeAvatarStatus(eff);
+      const sc = statusPalette(eff);
+      const isRun = norm === 'running';
+      const isHov = graphPhysics.hoveredName === w.name;
+      const dx = phys.x - cx;
+      const dy = phys.y - cy;
+      const bend = (idx % 2 === 0 ? 1 : -1) * 0.14;
+      const qx = (cx + phys.x) / 2 - dy * bend;
+      const qy = (cy + phys.y) / 2 + dx * bend;
+      const dashAttr =
+        norm === 'failed'
+          ? 'stroke-dasharray="5 5"'
+          : norm === 'interrupted'
+            ? 'stroke-dasharray="3 5"'
+            : '';
+      html.push(
+        `<path d="M ${cx} ${cy} Q ${qx.toFixed(1)} ${qy.toFixed(1)}, ${phys.x.toFixed(1)} ${phys.y.toFixed(1)}" fill="none" stroke="${sc.main}" stroke-width="${isHov ? '2.2' : isRun ? '1.6' : '1.25'}" opacity="${isHov ? '1' : isRun ? '0.78' : '0.46'}" ${dashAttr} />`,
+      );
+    });
+    edgeGroup.innerHTML = html.join('');
+  };
+  drawSteadyEdges();
+
+  // Steady hover + smooth pointer drag + click to open worker chat window
+  dom.graphStage.querySelectorAll('[data-hive-node]').forEach((el) => {
+    const name = el.dataset.hiveNode;
+    el.addEventListener('pointerenter', () => {
+      graphPhysics.hoveredName = name;
+      drawSteadyEdges();
+    });
+    el.addEventListener('pointerleave', () => {
+      graphPhysics.hoveredName = null;
+      drawSteadyEdges();
+    });
+    el.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      el.setPointerCapture(e.pointerId);
+      const phys = graphPhysics.nodes.get(name);
+      if (!phys) return;
+      const startClientX = e.clientX;
+      const startClientY = e.clientY;
+      const startX = phys.x;
+      const startY = phys.y;
+      let moved = false;
+
+      const onMove = (ev) => {
+        const dx = ev.clientX - startClientX;
+        const dy = ev.clientY - startClientY;
+        if (Math.hypot(dx, dy) > 5) moved = true;
+        phys.x = Math.max(52, Math.min(W - 52, startX + dx));
+        phys.y = Math.max(46, Math.min(H - 46, startY + dy));
+        phys.dragged = true;
+        el.style.left = `${phys.x.toFixed(1)}px`;
+        el.style.top = `${phys.y.toFixed(1)}px`;
+        el.classList.toggle('tip-below', phys.y < 140);
+        drawSteadyEdges();
+      };
+      const onUp = () => {
+        el.removeEventListener('pointermove', onMove);
+        el.removeEventListener('pointerup', onUp);
+        el.removeEventListener('pointercancel', onUp);
+        if (!moved) jumpToWorkerChat(name);
+      };
+      el.addEventListener('pointermove', onMove);
+      el.addEventListener('pointerup', onUp);
+      el.addEventListener('pointercancel', onUp);
+    });
+  });
+}
+
+// =========================================================================
+// SCREEN B: SETTINGS VIEW (Policy + Coupled Models + Safe Two-Step Reclaim)
+// =========================================================================
+function patchSettingsView(animateModels = false) {
   if (!state.mounted || !state.dashboard) return;
   const loc = getLocale();
   const s = state.dashboard.settings || {};
   const approval = s.defaultApprovalMode || 'confirm';
   const selection = s.modelSelectionMode || 'global_fixed';
 
-  dom.shell.querySelectorAll('[data-approval]').forEach((btn) => {
-    const active = btn.dataset.approval === approval;
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-checked', active ? 'true' : 'false');
-  });
-  dom.shell.querySelectorAll('[data-selection]').forEach((btn) => {
-    const active = btn.dataset.selection === selection;
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-checked', active ? 'true' : 'false');
-  });
+  dom.btnApprovalConfirm.className = `pill-seg-btn dala-trans${approval === 'confirm' ? ' active-ok' : ''}`;
+  dom.btnApprovalConfirm.textContent = `${approval === 'confirm' ? '✓ ' : ''}${t(loc, 'approvalConfirm')}`;
+  dom.btnApprovalAuto.className = `pill-seg-btn dala-trans${approval === 'auto' ? ' active-ok' : ''}`;
+  dom.btnApprovalAuto.textContent = `${approval === 'auto' ? '✓ ' : ''}${t(loc, 'approvalAuto')}`;
 
-  const modeChanged =
-    state.lastSelectionMode !== null && state.lastSelectionMode !== selection;
-  state.lastSelectionMode = selection;
+  dom.btnSelectionGlobal.className = `pill-seg-btn dala-trans${selection === 'global_fixed' ? ' active-iris' : ''}`;
+  dom.btnSelectionGlobal.textContent = `${selection === 'global_fixed' ? '✓ ' : ''}${t(loc, 'selectionGlobal')}`;
+  dom.btnSelectionAgent.className = `pill-seg-btn dala-trans${selection === 'agent_auto' ? ' active-iris' : ''}`;
+  dom.btnSelectionAgent.textContent = `${selection === 'agent_auto' ? '✓ ' : ''}${t(loc, 'selectionAgent')}`;
 
-  let nextReadout;
-  if (selection === 'agent_auto') {
-    const { slugs } = getEffectiveAgentAllowedSet();
-    nextReadout = t(loc, 'readoutAgentAuto', {
-      count: slugs.length,
-    });
-  } else {
-    const effLabel = formatEffortLabel(loc, s.defaultCodexEffort || 'high');
-    nextReadout = `${s.defaultCodexModel || 'gpt-6.2-sol'} · ${effLabel}`;
-  }
-  if (dom.activeDefaultReadout.textContent !== nextReadout) {
-    dom.activeDefaultReadout.textContent = nextReadout;
-  }
-  if (modeChanged) {
-    dom.activeDefaultReadout.classList.remove('is-switching');
-    void dom.activeDefaultReadout.offsetWidth;
-    dom.activeDefaultReadout.classList.add('is-switching');
-  }
+  patchModelsIncremental(animateModels);
+  patchReclaimSettings();
 }
 
-// Home Page: History & Reclaim section (incremental DOM patch)
-function patchReclaimCard() {
-  if (!state.mounted || !state.dashboard) return;
-  const loc = getLocale();
-  const s = state.dashboard.settings || {};
-  const stats = state.dashboard.reclaimStats || {
-    reclaimableSessions: 0,
-    reclaimableWorktrees: 0,
-    dirtyWorktrees: 0,
-    reclaimablePlans: 0,
-    isReclaiming: false,
-    lastReclaimAt: null,
-  };
-
-  const sessTxt = t(loc, 'reclaimStatSessions', { count: stats.reclaimableSessions || 0 });
-  if (dom.reclaimStatSessions.textContent !== sessTxt) {
-    dom.reclaimStatSessions.textContent = sessTxt;
-  }
-  dom.reclaimStatSessions.classList.toggle('accent', (stats.reclaimableSessions || 0) > 0);
-
-  const wtTxt = t(loc, 'reclaimStatWorktrees', { count: stats.reclaimableWorktrees || 0 });
-  if (dom.reclaimStatWorktrees.textContent !== wtTxt) {
-    dom.reclaimStatWorktrees.textContent = wtTxt;
-  }
-  dom.reclaimStatWorktrees.classList.toggle('accent', (stats.reclaimableWorktrees || 0) > 0);
-
-  const dirtyCount = stats.dirtyWorktrees || 0;
-  dom.reclaimStatDirty.hidden = dirtyCount === 0;
-  if (dirtyCount > 0) {
-    const dirtyTxt = t(loc, 'reclaimStatDirty', { count: dirtyCount });
-    if (dom.reclaimStatDirty.textContent !== dirtyTxt) {
-      dom.reclaimStatDirty.textContent = dirtyTxt;
-    }
-  } else {
-    state.dirtyForceArmed = false;
-  }
-
-  const lastTxt = stats.lastReclaimAt
-    ? t(loc, 'reclaimLastRun', { time: formatPlanTimeShort(stats.lastReclaimAt) })
-    : t(loc, 'reclaimLastNever');
-  if (dom.reclaimLastRun.textContent !== lastTxt) {
-    dom.reclaimLastRun.textContent = lastTxt;
-  }
-
-  const autoOn = s.autoReclaimEnabled !== false;
-  dom.shell.querySelectorAll('[data-reclaim-auto]').forEach((btn) => {
-    const active = (btn.dataset.reclaimAuto === 'on') === autoOn;
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-checked', active ? 'true' : 'false');
-  });
-
-  const ttlHours = Number(s.reclaimTtlHours) || 24;
-  dom.shell.querySelectorAll('[data-reclaim-ttl]').forEach((btn) => {
-    const active = Number(btn.dataset.reclaimTtl) === ttlHours;
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-checked', active ? 'true' : 'false');
-  });
-
-  const skipDirty = s.reclaimSkipDirtyWorktrees !== false;
-  dom.rowReclaimSkipDirty.setAttribute('aria-checked', skipDirty ? 'true' : 'false');
-  dom.badgeReclaimSkipDirty.classList.toggle('checked', skipDirty);
-
-  const isWorking = state.reclaiming || Boolean(stats.isReclaiming);
-  dom.btnReclaimNow.disabled = isWorking;
-  dom.btnReclaimNow.textContent = isWorking
-    ? t(loc, 'reclaimRunningBtn')
-    : t(loc, 'reclaimNowBtn');
-
-  dom.btnReclaimForceDirty.hidden = dirtyCount === 0;
-  dom.btnReclaimForceDirty.disabled = isWorking;
-  dom.btnReclaimForceDirty.classList.toggle('is-armed', state.dirtyForceArmed);
-  dom.btnReclaimForceDirty.textContent = state.dirtyForceArmed
-    ? t(loc, 'reclaimForceDirtyConfirm', { count: dirtyCount })
-    : t(loc, 'reclaimForceDirtyBtn', { count: dirtyCount });
-}
-
-// Single unified visible group + single collapsed hidden group (keyed incremental DOM diff)
-function patchModelsIncremental() {
+function patchModelsIncremental(animate = false) {
   if (!state.mounted) return;
   const loc = getLocale();
   if (!state.dashboard) {
@@ -1305,7 +2644,6 @@ function patchModelsIncremental() {
 
   const allGroups = state.dashboard.catalog?.groups || [];
   const s = state.dashboard.settings || {};
-
   if (!allGroups.length) {
     dom.modelsEmpty.textContent = t(loc, 'modelsEmpty');
     dom.modelsEmpty.hidden = false;
@@ -1317,46 +2655,36 @@ function patchModelsIncremental() {
   dom.modelsSurface.hidden = false;
 
   const isAgentMode = s.modelSelectionMode === 'agent_auto';
-  const selectionModeValue = isAgentMode ? 'agent_auto' : 'global_fixed';
-  dom.modelsGroupsList.dataset.selectionMode = selectionModeValue;
-
   const visibleGroup = allGroups.find((g) => !g.hidden);
   const hiddenGroup = allGroups.find((g) => g.hidden);
   const orderedGroups = [visibleGroup, hiddenGroup].filter(Boolean);
-  const { set: allowedSet, slugs: allowedSlugs, visibleCount } =
-    getEffectiveAgentAllowedSet();
+  const { set: allowedSet, slugs: allowedSlugs, visibleCount } = getEffectiveAgentAllowedSet();
 
   const visibleModels = visibleGroup?.models || [];
   const hiddenModels = hiddenGroup?.models || [];
   const visSelected = visibleModels.filter((m) => allowedSet.has(m.slug)).length;
   const hidSelected = hiddenModels.filter((m) => allowedSet.has(m.slug)).length;
-  const countLabel =
-    hidSelected > 0
-      ? t(loc, 'agentPoolCountWithHidden', {
-          selected: allowedSlugs.length,
-          visibleSelected: visSelected,
-          total: visibleCount,
-          hidden: hidSelected,
-        })
-      : t(loc, 'agentPoolCount', {
-          selected: visSelected,
-          total: visibleCount,
-        });
-  if (dom.agentPoolCount.textContent !== countLabel) {
-    dom.agentPoolCount.textContent = countLabel;
+
+  if (isAgentMode) {
+    dom.modelsSectionTitle.textContent =
+      hidSelected > 0
+        ? t(loc, 'agentPoolCountWithHidden', {
+            selected: allowedSlugs.length,
+            visibleSelected: visSelected,
+            total: visibleCount,
+            hidden: hidSelected,
+          })
+        : t(loc, 'agentPoolCount', { selected: visSelected, total: visibleCount });
+    dom.modelsSectionHint.textContent = t(loc, 'agentPoolHint');
+    dom.btnSelectAllVisible.hidden = false;
+  } else {
+    const defEntry = findCatalogModelBySlug(s.defaultCodexModel);
+    dom.modelsSectionTitle.textContent = t(loc, 'globalDefaultTitle', {
+      model: defEntry?.displayName || s.defaultCodexModel || 'gpt-6.2-sol',
+    });
+    dom.modelsSectionHint.textContent = t(loc, 'globalDefaultHint');
+    dom.btnSelectAllVisible.hidden = true;
   }
-  const selectAllText = t(loc, 'agentSelectAllVisible');
-  if (dom.btnSelectAllVisible.textContent !== selectAllText) {
-    dom.btnSelectAllVisible.textContent = selectAllText;
-  }
-  dom.btnSelectAllVisible.title = t(loc, 'agentSelectAllTitle');
-  const hintText = t(loc, 'agentPoolHint');
-  if (dom.agentPoolHint.textContent !== hintText) {
-    dom.agentPoolHint.textContent = hintText;
-  }
-  dom.agentPoolWrap.classList.toggle('is-open', isAgentMode);
-  dom.agentPoolWrap.setAttribute('aria-hidden', isAgentMode ? 'false' : 'true');
-  dom.btnSelectAllVisible.tabIndex = isAgentMode ? 0 : -1;
 
   const existingGroups = new Map();
   for (const el of dom.modelsGroupsList.children) {
@@ -1375,7 +2703,7 @@ function patchModelsIncremental() {
       groupEl.className = `group-acc${isOpen ? ' is-open' : ''}`;
       groupEl.dataset.groupKey = gKey;
       groupEl.innerHTML = `
-        <button type="button" class="group-acc-head" aria-expanded="${isOpen ? 'true' : 'false'}">
+        <button type="button" class="group-acc-head dala-trans" aria-expanded="${isOpen ? 'true' : 'false'}">
           <span class="group-head-left">
             <span class="group-caret" aria-hidden="true">▸</span>
             <span class="group-title-text"></span>
@@ -1391,23 +2719,20 @@ function patchModelsIncremental() {
       dom.modelsGroupsList.appendChild(groupEl);
     }
 
-    const titleText = g.hidden ? t(loc, 'groupHidden') : t(loc, 'groupVisible');
-    const titleEl = groupEl.querySelector('.group-title-text');
-    if (titleEl.textContent !== titleText) titleEl.textContent = titleText;
-
-    const countEl = groupEl.querySelector('.group-count-chip');
+    groupEl.querySelector('.group-title-text').textContent = g.hidden
+      ? t(loc, 'groupHidden')
+      : t(loc, 'groupVisible');
     const selectedInGroup = isAgentMode
       ? g.models.filter((m) => allowedSet.has(m.slug)).length
       : 0;
-    const countText =
+    const countChip = groupEl.querySelector('.group-count-chip');
+    countChip.textContent =
       isAgentMode && (!g.hidden || selectedInGroup > 0)
         ? `${selectedInGroup}/${g.models.length}`
         : String(g.models.length);
-    if (countEl.textContent !== countText) countEl.textContent = countText;
-    countEl.classList.toggle('ok', isAgentMode && selectedInGroup > 0);
+    countChip.classList.toggle('ok', isAgentMode && selectedInGroup > 0);
 
     const rowsHost = groupEl.querySelector('.group-rows');
-    rowsHost.setAttribute('role', isAgentMode ? 'group' : 'radiogroup');
     const existingRows = new Map();
     for (const row of rowsHost.children) {
       if (row.dataset?.modelSlug) existingRows.set(row.dataset.modelSlug, row);
@@ -1424,18 +2749,18 @@ function patchModelsIncremental() {
       let row = existingRows.get(m.slug);
       if (!row) {
         row = document.createElement('div');
-        row.className = 'model-row';
+        row.className = 'model-row dala-trans';
         row.dataset.modelSlug = m.slug;
         row.tabIndex = 0;
         row.innerHTML = `
-          <div class="model-row-info">
-            <div class="row-left">
+          <div class="model-row-top">
+            <div class="model-row-names">
               <span class="model-name-text"></span>
-              <span class="tiny mono model-slug-text"></span>
+              <span class="model-slug-text"></span>
             </div>
-            <div class="effort-strip"></div>
+            <span class="check-badge dala-trans" aria-hidden="true">✓</span>
           </div>
-          <span class="check-badge" aria-hidden="true"><span class="check-mark">✓</span></span>
+          <div class="effort-strip"></div>
         `;
         rowsHost.appendChild(row);
       }
@@ -1447,28 +2772,19 @@ function patchModelsIncremental() {
         ? t(loc, 'rowToggleAgentTitle', { model: m.displayName })
         : t(loc, 'rowSelectGlobalTitle', { model: m.displayName });
 
-      const nameSpan = row.querySelector('.model-name-text');
-      if (nameSpan.textContent !== m.displayName) nameSpan.textContent = m.displayName;
-
-      const slugSpan = row.querySelector('.model-slug-text');
-      if (slugSpan.textContent !== m.slug) slugSpan.textContent = m.slug;
-
-      const checkBadge = row.querySelector('.check-badge');
-      checkBadge.classList.toggle('is-radio', !isAgentMode);
-      checkBadge.classList.toggle('is-checkbox', isAgentMode);
-      checkBadge.classList.toggle('checked', isChecked);
+      row.querySelector('.model-name-text').textContent = m.displayName;
+      row.querySelector('.model-slug-text').textContent = m.slug;
+      row.querySelector('.check-badge').classList.toggle('checked', isChecked);
 
       const effortsInteractive = !isAgentMode || isChecked;
       const rowAgentEffort = s.agentModelEfforts?.[m.slug] || 'auto';
       const allEffortKeys = ['auto', ...m.supportedEfforts];
       const strip = row.querySelector('.effort-strip');
-      strip.setAttribute('role', effortsInteractive ? 'radiogroup' : 'presentation');
       const existingEffBtns = new Map();
       for (const eb of strip.children) {
         if (eb.dataset?.effort) existingEffBtns.set(eb.dataset.effort, eb);
       }
       const keepEffs = new Set();
-      let prevNode = null;
       for (const eff of allEffortKeys) {
         keepEffs.add(eff);
         let eb = existingEffBtns.get(eff);
@@ -1479,1164 +2795,152 @@ function patchModelsIncremental() {
           eb.dataset.busyLock = '1';
           eb.dataset.slug = m.slug;
           eb.dataset.effort = eff;
-          if (prevNode && prevNode.nextSibling) {
-            strip.insertBefore(eb, prevNode.nextSibling);
-          } else if (!prevNode && strip.firstChild) {
-            strip.insertBefore(eb, strip.firstChild);
-          } else {
-            strip.appendChild(eb);
-          }
+          strip.appendChild(eb);
         }
-        prevNode = eb;
-
         const label = formatEffortLabel(loc, eff);
-        if (eb.textContent !== label) eb.textContent = label;
+        eb.textContent = label;
         const isActiveEff = isAgentMode
           ? isChecked && eff === rowAgentEffort
           : isDef && eff === currentEff;
-        const classes = ['effort-tag'];
-        if (eff === 'auto') classes.push('auto-pill');
-        if (!effortsInteractive) {
-          classes.push('is-readonly');
-        } else if (isActiveEff) {
-          classes.push('active');
-        }
+        const classes = ['effort-tag', 'dala-trans'];
+        if (!effortsInteractive) classes.push('is-readonly');
+        else if (isActiveEff) classes.push('active');
         eb.className = classes.join(' ');
         eb.dataset.lockedDisabled = effortsInteractive ? '0' : '1';
         eb.disabled = !effortsInteractive || state.busy;
-        eb.tabIndex = effortsInteractive ? 0 : -1;
-        if (!effortsInteractive) {
-          eb.removeAttribute('role');
-          eb.removeAttribute('aria-checked');
-          eb.removeAttribute('title');
-          if (eff === 'auto') eb.setAttribute('aria-hidden', 'true');
-          else eb.removeAttribute('aria-hidden');
-        } else {
-          eb.removeAttribute('aria-hidden');
-          eb.setAttribute('role', 'radio');
-          eb.setAttribute('aria-checked', isActiveEff ? 'true' : 'false');
-          eb.title = t(loc, isAgentMode ? 'pickAgentEffortTitle' : 'pickEffortTitle', {
-            model: m.displayName,
-            effort: label,
-          });
-        }
+        eb.title = effortsInteractive
+          ? t(loc, isAgentMode ? 'pickAgentEffortTitle' : 'pickEffortTitle', {
+              model: m.displayName,
+              effort: label,
+            })
+          : '';
       }
       for (const [eff, eb] of existingEffBtns) {
         if (!keepEffs.has(eff)) eb.remove();
       }
     }
-
     for (const [slug, row] of existingRows) {
       if (!keepSlugs.has(slug)) row.remove();
     }
   }
-
   for (const [gKey, el] of existingGroups) {
     if (!keepGroupKeys.has(gKey)) el.remove();
   }
+
+  if (animate) playEnter(dom.modelsBodyWrap);
 }
 
-// Global History Plan Dropdown (strictly hidden in conversation aux_pane)
-function patchGlobalPlanPicker() {
+function patchReclaimSettings() {
   if (!state.mounted || !state.dashboard) return;
   const loc = getLocale();
-  const recentPlans = Array.isArray(state.dashboard.recentPlans)
-    ? state.dashboard.recentPlans
-    : [];
-  const showPicker = state.isGlobalView && recentPlans.length > 0;
-  dom.globalPickerBar.hidden = !showPicker;
-  if (!showPicker) return;
-
-  const countText = t(loc, 'globalPlanPickerCount', { count: recentPlans.length });
-  if (dom.globalPickerCount.textContent !== countText) {
-    dom.globalPickerCount.textContent = countText;
-  }
-
-  const sig = recentPlans
-    .map((p) => `${p.id}|${p.status}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.swarmTitle}|${loc}`)
-    .join(';;');
-
-  if (dom.globalPlanSelect.dataset.sig !== sig) {
-    dom.globalPlanSelect.dataset.sig = sig;
-    const frag = document.createDocumentFragment();
-    for (const p of recentPlans) {
-      const opt = document.createElement('option');
-      opt.value = p.id;
-      const [stLabel] = statusMeta(p.runningCount > 0 ? 'running' : p.status, loc);
-      const timeStr = formatPlanTimeShort(p.updatedAt || p.createdAt);
-      opt.textContent = `[${stLabel}] ${p.swarmTitle} (${p.completedCount}/${p.workerCount})${timeStr ? ` · ${timeStr}` : ''}`;
-      frag.appendChild(opt);
-    }
-    dom.globalPlanSelect.replaceChildren(frag);
-  }
-
-  const activeId = state.dashboard.activePlan?.id || state.selectedGlobalPlanId || recentPlans[0]?.id;
-  if (activeId && dom.globalPlanSelect.value !== activeId) {
-    dom.globalPlanSelect.value = activeId;
-  }
-}
-
-function collectPlanMetrics(plan, workerStates) {
-  const workers = Array.isArray(plan?.workers) ? plan.workers : [];
-  const total = workers.length;
-  let completed = 0;
-  let running = 0;
-  let failed = 0;
-  let totalIn = 0;
-  let totalOut = 0;
-  let totalCached = 0;
-  let totalReasoning = 0;
-  let maxDuration = 0;
-  let maxUpdatedMs = 0;
-  let totalEvents = 0;
-
-  for (const w of workers) {
-    const st = workerStates.find((x) => x.workerName === w.name);
-    const effStatus = st?.status || (plan.status === 'launched' ? 'pending' : plan.status);
-    if (effStatus === 'completed') completed++;
-    else if (effStatus === 'running') running++;
-    else if (effStatus === 'failed' || effStatus === 'interrupted') failed++;
-
-    const u = st?.totalUsage?.input_tokens || st?.totalUsage?.output_tokens
-      ? st.totalUsage
-      : st?.usage;
-    if (u) {
-      totalIn += Number(u.input_tokens || 0);
-      totalOut += Number(u.output_tokens || 0);
-      totalCached += Number(u.cached_input_tokens || 0);
-      totalReasoning += Number(u.reasoning_output_tokens || 0);
-    }
-    if (st?.lastDurationMs && st.lastDurationMs > maxDuration) {
-      maxDuration = st.lastDurationMs;
-    }
-    const updMs = Date.parse(st?.updatedAt || '');
-    if (Number.isFinite(updMs) && updMs > maxUpdatedMs) {
-      maxUpdatedMs = updMs;
-    }
-    totalEvents += Array.isArray(st?.recentEvents) ? st.recentEvents.length : 0;
-  }
-
-  const startMs = Date.parse(plan?.launchedAt || plan?.createdAt || '');
-  let elapsedMs = maxDuration;
-  if (running > 0 && Number.isFinite(startMs)) {
-    elapsedMs = Math.max(maxDuration, Date.now() - startMs);
-  } else if (Number.isFinite(startMs) && maxUpdatedMs > startMs) {
-    elapsedMs = maxUpdatedMs - startMs;
-  }
-
-  return {
-    total,
-    completed,
-    running,
-    failed,
-    totalIn,
-    totalOut,
-    totalCached,
-    totalReasoning,
-    elapsedMs,
-    totalEvents,
+  const s = state.dashboard.settings || {};
+  const stats = state.dashboard.reclaimStats || {
+    reclaimableSessions: 0,
+    reclaimableWorktrees: 0,
+    dirtyWorktrees: 0,
+    reclaimablePlans: 0,
+    isReclaiming: false,
+    lastReclaimAt: null,
   };
-}
 
-// Complete Visual Kanban Monitoring Board (4 sub-views: Overview / Feed / Workers / Graph)
-function patchSwarmDashboardIncremental() {
-  if (!state.mounted || !state.dashboard) return;
-  const loc = getLocale();
-  patchGlobalPlanPicker();
+  dom.rcLast.textContent = stats.lastReclaimAt
+    ? t(loc, 'reclaimLastRun', { time: formatPlanTimeShort(stats.lastReclaimAt) })
+    : t(loc, 'reclaimLastNever');
 
-  const plan = state.dashboard.activePlan;
-  const workerStates = state.dashboard.workerStates || [];
+  dom.rcSess.textContent = t(loc, 'reclaimStatSessions', {
+    count: stats.reclaimableSessions || 0,
+  });
+  dom.rcWt.textContent = t(loc, 'reclaimStatWorktrees', {
+    count: stats.reclaimableWorktrees || 0,
+  });
 
-  if (!plan) {
-    dom.swarmEmpty.hidden = false;
-    dom.swarmBoard.hidden = true;
+  const dirtyCount = stats.dirtyWorktrees || 0;
+  dom.rcDirty.hidden = dirtyCount === 0;
+  if (dirtyCount > 0) {
+    dom.rcDirty.textContent = t(loc, 'reclaimStatDirty', { count: dirtyCount });
+  } else if (state.reclaimPending === 'dirty') {
+    state.reclaimPending = null;
+  }
+
+  const autoOn = s.autoReclaimEnabled !== false;
+  dom.btnRcAutoOn.className = `pill-seg-btn dala-trans${autoOn ? ' active-iris' : ''}`;
+  dom.btnRcAutoOff.className = `pill-seg-btn dala-trans${!autoOn ? ' active-iris' : ''}`;
+
+  const ttlHours = Number(s.reclaimTtlHours) || 4;
+  dom.screenSettings.querySelectorAll('[data-reclaim-ttl]').forEach((btn) => {
+    const active = Number(btn.dataset.reclaimTtl) === ttlHours;
+    btn.className = `pill-seg-btn dala-trans${active ? ' active-iris' : ''}`;
+  });
+
+  const skipDirty = s.reclaimSkipDirtyWorktrees !== false;
+  dom.rowRcSkipDirty.setAttribute('aria-checked', skipDirty ? 'true' : 'false');
+  dom.badgeRcSkipDirty.classList.toggle('checked', skipDirty);
+
+  const isWorking = state.reclaiming || Boolean(stats.isReclaiming);
+  dom.rcBtnSafe.disabled = isWorking;
+  dom.rcBtnSafe.textContent = isWorking ? t(loc, 'reclaimRunningBtn') : t(loc, 'reclaimNowBtn');
+
+  dom.rcBtnDirty.hidden = dirtyCount === 0;
+  dom.rcBtnDirty.disabled = isWorking;
+  dom.rcBtnDirty.textContent = t(loc, 'reclaimForceDirtyBtn', { count: dirtyCount });
+
+  // Safe inline two-step confirmation accordion
+  if (!state.reclaimPending || isWorking) {
+    dom.rcConfirmAcc.classList.remove('is-open');
     return;
   }
 
-  dom.swarmEmpty.hidden = true;
-  dom.swarmBoard.hidden = false;
-
-  const metrics = collectPlanMetrics(plan, workerStates);
-
-  if (dom.planTitle.textContent !== plan.swarmTitle) {
-    dom.planTitle.textContent = plan.swarmTitle;
-    dom.planTitle.title = plan.swarmTitle;
-  }
-  dom.btnStopAll.hidden = metrics.running === 0;
-  dom.btnStopAll.disabled = state.stoppingKeys.has(`${plan.id}:__all__`);
-
-  const allDone = metrics.total > 0 && metrics.completed === metrics.total && metrics.running === 0;
-  let livePillClass = 'live-pill';
-  let liveLabel = statusMeta(plan.status, loc)[0];
-  if (metrics.running > 0) {
-    livePillClass = 'live-pill is-live';
-    liveLabel = t(loc, 'liveBadgeRunning');
-  } else if (allDone) {
-    livePillClass = 'live-pill is-done';
-    liveLabel = t(loc, 'liveBadgeDone');
-  }
-  if (dom.boardLivePill.className !== livePillClass) {
-    dom.boardLivePill.className = livePillClass;
-  }
-  if (dom.boardLiveText.textContent !== liveLabel) {
-    dom.boardLiveText.textContent = liveLabel;
-  }
-
-  const rawPct = metrics.total > 0 ? Math.round((metrics.completed / metrics.total) * 100) : 0;
-  const displayPct = metrics.running > 0 && rawPct === 0 ? 8 : rawPct;
-  dom.boardProgressFill.style.width = `${displayPct}%`;
-  const fillClasses = ['progress-fill'];
-  if (metrics.running > 0) fillClasses.push('is-active');
-  if (metrics.failed > 0 && metrics.completed === 0 && metrics.running === 0) {
-    fillClasses.push('all-failed');
-  } else if (metrics.failed > 0) {
-    fillClasses.push('has-failed');
-  }
-  dom.boardProgressFill.className = fillClasses.join(' ');
-
-  let progressText = t(loc, 'progressSummary', {
-    completed: metrics.completed,
-    total: metrics.total,
-  });
-  if (metrics.running > 0) {
-    progressText += t(loc, 'progressRunningSuffix', { running: metrics.running });
-  }
-  if (metrics.failed > 0) {
-    progressText += t(loc, 'progressFailedSuffix', { failed: metrics.failed });
-  }
-  if (dom.boardProgressText.textContent !== progressText) {
-    dom.boardProgressText.textContent = progressText;
-  }
-
-  const elapsedTxt = formatDurationMs(metrics.elapsedMs);
-  if (dom.valStatElapsed.textContent !== elapsedTxt) {
-    dom.valStatElapsed.textContent = elapsedTxt;
-  }
-
-  const tokensTxt = t(loc, 'workerTokens', {
-    input: formatCompactTokens(metrics.totalIn),
-    output: formatCompactTokens(metrics.totalOut),
-  });
-  if (dom.valStatTokens.textContent !== tokensTxt) {
-    dom.valStatTokens.textContent = tokensTxt;
-  }
-  dom.wrapStatTokens.title = `input=${metrics.totalIn}, cached=${metrics.totalCached}, output=${metrics.totalOut}, reasoning=${metrics.totalReasoning}`;
-
-  const feedBadgeTxt = String(metrics.totalEvents);
-  if (dom.badgeSubviewFeed.textContent !== feedBadgeTxt) {
-    dom.badgeSubviewFeed.textContent = feedBadgeTxt;
-  }
-  const workersBadgeTxt = String(metrics.total);
-  if (dom.badgeSubviewWorkers.textContent !== workersBadgeTxt) {
-    dom.badgeSubviewWorkers.textContent = workersBadgeTxt;
-  }
-
-  patchOverviewSubView(plan, workerStates);
-  patchFeedSubView();
-  patchWorkersDetailSubView();
-  patchGraphSubView(plan, workerStates);
-}
-
-function patchOverviewSubView(plan, workerStates) {
-  const loc = getLocale();
-  const goalTxt = plan.goal ? plan.goal : t(loc, 'goalCardEmpty');
-  if (dom.goalCardText.textContent !== goalTxt) {
-    dom.goalCardText.textContent = goalTxt;
-  }
-  if (plan.cwd) {
-    dom.goalCardCwd.hidden = false;
-    if (dom.goalCardCwd.textContent !== plan.cwd) {
-      dom.goalCardCwd.textContent = plan.cwd;
-      dom.goalCardCwd.title = plan.cwd;
-    }
-  } else {
-    dom.goalCardCwd.hidden = true;
-  }
-
-  const existingCards = new Map();
-  for (const el of dom.overviewWorkersGrid.children) {
-    if (el.dataset?.workerKey) existingCards.set(el.dataset.workerKey, el);
-  }
-  const keepKeys = new Set();
-  const planWorkers = plan.workers || [];
-
-  for (const w of planWorkers) {
-    const key = `${plan.id}:${w.name}`;
-    keepKeys.add(key);
-
-    const st = workerStates.find((x) => x.workerName === w.name);
-    const effStatus = st?.status || (plan.status === 'launched' ? 'pending' : plan.status);
-    const [wLabel, wTone] = statusMeta(effStatus, loc);
-    const isRunning = effStatus === 'running';
-    const hueCls = workerHueClass(w.name, planWorkers);
-
-    let card = existingCards.get(key);
-    if (!card) {
-      card = document.createElement('div');
-      card.className = 'ov-card';
-      card.dataset.workerKey = key;
-      card.dataset.workerName = w.name;
-      card.innerHTML = `
-        <div class="row-head">
-          <div class="row-left truncate">
-            <span class="status-dot ov-dot"></span>
-            <span class="worker-tag ov-name"></span>
-            <span class="chip accent ov-model"></span>
-          </div>
-          <div class="w-actions">
-            <button type="button" class="btn btn-xs btn-danger-xs ov-stop-btn" data-action="stop-worker" hidden></button>
-            <span class="chip ov-status"></span>
-          </div>
-        </div>
-        <div class="ov-activity"></div>
-        <div class="ov-footer">
-          <span class="tiny truncate ov-meta"></span>
-          <span class="tiny" style="color:var(--accent);flex-shrink:0;" data-ov-inspect></span>
-        </div>
-      `;
-      dom.overviewWorkersGrid.appendChild(card);
-    }
-
-    const cardTone =
-      effStatus === 'running'
-        ? 'tone-running'
-        : effStatus === 'completed'
-          ? 'tone-completed'
-          : effStatus === 'failed'
-            ? 'tone-failed'
-            : effStatus === 'cancelled' || effStatus === 'interrupted'
-              ? 'tone-warn'
-              : '';
-    card.className = `ov-card${cardTone ? ` ${cardTone}` : ''}`;
-
-    card.querySelector('.ov-dot').className = `status-dot ${wTone}${isRunning ? ' is-pulsing' : ''} ov-dot`;
-    const nameEl = card.querySelector('.ov-name');
-    nameEl.className = `worker-tag ${hueCls} ov-name`;
-    const nameTxt = `@${w.name}`;
-    if (nameEl.textContent !== nameTxt) nameEl.textContent = nameTxt;
-
-    const modelEl = card.querySelector('.ov-model');
-    const modelTxt = `${w.modelDisplayName || w.model} · ${w.reasoningEffort}`;
-    if (modelEl.textContent !== modelTxt) modelEl.textContent = modelTxt;
-
-    const stopBtn = card.querySelector('.ov-stop-btn');
-    stopBtn.dataset.name = w.name;
-    stopBtn.hidden = !isRunning;
-    stopBtn.disabled = state.stoppingKeys.has(key) || state.stoppingKeys.has(`${plan.id}:__all__`);
-    stopBtn.textContent = t(loc, 'workerStopBtn');
-    stopBtn.title = t(loc, 'workerStopTitle', { name: w.name });
-
-    const statusEl = card.querySelector('.ov-status');
-    statusEl.className = `chip ${wTone} ov-status`;
-    if (statusEl.textContent !== wLabel) statusEl.textContent = wLabel;
-
-    const actText = isRunning
-      ? st?.currentActivity || t(loc, 'overviewNoActivity')
-      : st?.error
-        ? st.error
-        : st?.lastMessage
-          ? String(st.lastMessage).replace(/\s+/g, ' ').trim().slice(0, 150)
-          : st?.currentActivity || t(loc, 'overviewNoActivity');
-    const actEl = card.querySelector('.ov-activity');
-    if (actEl.textContent !== actText) actEl.textContent = actText;
-
-    const metaParts = [w.workspace || 'share'];
-    if (st?.changedFiles?.length) {
-      metaParts.push(t(loc, 'workerFiles', { count: st.changedFiles.length }));
-    }
-    if (st?.turns?.length) {
-      metaParts.push(t(loc, 'workerTurns', { count: st.turns.length }));
-    }
-    if (st?.lastDurationMs) {
-      metaParts.push(formatDurationMs(st.lastDurationMs));
-    }
-    const metaTxt = metaParts.join(' · ');
-    const metaEl = card.querySelector('.ov-meta');
-    if (metaEl.textContent !== metaTxt) metaEl.textContent = metaTxt;
-
-    const inspectEl = card.querySelector('[data-ov-inspect]');
-    const inspectTxt = `${t(loc, 'overviewCardInspect')} ›`;
-    if (inspectEl.textContent !== inspectTxt) inspectEl.textContent = inspectTxt;
-  }
-
-  for (const [key, card] of existingCards) {
-    if (!keepKeys.has(key)) card.remove();
-  }
-}
-
-function patchFeedSubView() {
-  if (!state.mounted || !state.dashboard?.activePlan) return;
-  const loc = getLocale();
-  const plan = state.dashboard.activePlan;
-  const workerStates = state.dashboard.workerStates || [];
-  const planWorkers = plan.workers || [];
-
-  const sortText =
-    state.feedSort === 'desc' ? t(loc, 'feedSortNewest') : t(loc, 'feedSortOldest');
-  if (dom.btnFeedSort.textContent !== sortText) {
-    dom.btnFeedSort.textContent = sortText;
-  }
-
-  const filterItems = [
-    { key: 'all', label: t(loc, 'feedFilterAll') },
-    ...planWorkers.map((w) => ({ key: w.name, label: `@${w.name}` })),
-  ];
-  if (
-    state.feedWorkerFilter !== 'all' &&
-    !planWorkers.some((w) => w.name === state.feedWorkerFilter)
-  ) {
-    state.feedWorkerFilter = 'all';
-  }
-  const filterSig = `${loc}|${state.feedWorkerFilter}|${filterItems.map((x) => x.key).join(',')}`;
-  if (dom.feedFilters.dataset.sig !== filterSig) {
-    dom.feedFilters.dataset.sig = filterSig;
-    const frag = document.createDocumentFragment();
-    for (const f of filterItems) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `feed-filter-btn${state.feedWorkerFilter === f.key ? ' active' : ''}`;
-      btn.dataset.feedFilter = f.key;
-      btn.textContent = f.label;
-      frag.appendChild(btn);
-    }
-    dom.feedFilters.replaceChildren(frag);
-  }
-
-  const merged = [];
-  for (const w of planWorkers) {
-    if (state.feedWorkerFilter !== 'all' && state.feedWorkerFilter !== w.name) continue;
-    const st = workerStates.find((x) => x.workerName === w.name);
-    const events = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
-    const hueCls = workerHueClass(w.name, planWorkers);
-    for (let i = 0; i < events.length; i++) {
-      const ev = events[i];
-      const tsMs = Date.parse(ev.ts || '') || 0;
-      merged.push({
-        key: `${plan.id}:${w.name}:${i}:${ev.ts || ''}`,
-        workerName: w.name,
-        hueCls,
-        ts: ev.ts || '',
-        tsMs,
-        seq: i,
-        type: String(ev.type || ''),
-        text: String(ev.text || ''),
-      });
-    }
-  }
-
-  merged.sort((a, b) => {
-    const diff = state.feedSort === 'desc' ? b.tsMs - a.tsMs : a.tsMs - b.tsMs;
-    if (diff !== 0) return diff;
-    return state.feedSort === 'desc' ? b.seq - a.seq : a.seq - b.seq;
-  });
-
-  if (merged.length === 0) {
-    dom.feedEmpty.hidden = false;
-    dom.feedEmpty.textContent = t(loc, 'feedEmpty');
-    dom.feedList.replaceChildren();
-    return;
-  }
-
-  dom.feedEmpty.hidden = true;
-
-  const existingRows = new Map();
-  for (const row of dom.feedList.children) {
-    if (row.dataset?.feedKey) existingRows.set(row.dataset.feedKey, row);
-  }
-  const keepKeys = new Set();
-  let prevNode = null;
-
-  for (const item of merged) {
-    keepKeys.add(item.key);
-    let row = existingRows.get(item.key);
-    if (!row) {
-      row = document.createElement('div');
-      row.dataset.feedKey = item.key;
-      row.innerHTML = `
-        <span class="feed-ts mono"></span>
-        <span class="worker-tag"></span>
-        <span class="feed-text"></span>
-      `;
-    }
-
-    const toneCls =
-      item.type === 'error' || item.type === 'turn.failed' || item.type === 'interrupted'
-        ? ' is-error'
-        : item.type === 'turn.completed'
-          ? ' is-done'
-          : '';
-    const nextClass = `feed-row${toneCls}`;
-    if (row.className !== nextClass) row.className = nextClass;
-
-    const tsEl = row.querySelector('.feed-ts');
-    const tsTxt = formatShortTime(item.ts);
-    if (tsEl.textContent !== tsTxt) tsEl.textContent = tsTxt;
-    tsEl.title = item.ts;
-
-    const tagEl = row.querySelector('.worker-tag');
-    const tagCls = `worker-tag ${item.hueCls}`;
-    if (tagEl.className !== tagCls) tagEl.className = tagCls;
-    const tagTxt = `@${item.workerName}`;
-    if (tagEl.textContent !== tagTxt) tagEl.textContent = tagTxt;
-
-    const txtEl = row.querySelector('.feed-text');
-    if (txtEl.textContent !== item.text) txtEl.textContent = item.text;
-
-    const expectedNext = prevNode ? prevNode.nextSibling : dom.feedList.firstChild;
-    if (row !== expectedNext) {
-      dom.feedList.insertBefore(row, expectedNext);
-    }
-    prevNode = row;
-  }
-
-  for (const [k, row] of existingRows) {
-    if (!keepKeys.has(k)) row.remove();
-  }
-}
-
-function patchWorkersDetailSubView() {
-  if (!state.mounted || !state.dashboard?.activePlan) return;
-  const loc = getLocale();
-  const plan = state.dashboard.activePlan;
-  const workerStates = state.dashboard.workerStates || [];
-  const planWorkers = plan.workers || [];
-
-  const existingCards = new Map();
-  for (const el of dom.workersDetailList.children) {
-    if (el.dataset?.workerKey) existingCards.set(el.dataset.workerKey, el);
-  }
-  const keepKeys = new Set();
-
-  for (const w of planWorkers) {
-    const key = `${plan.id}:${w.name}`;
-    keepKeys.add(key);
-
-    const st = workerStates.find((x) => x.workerName === w.name);
-    const effStatus = st?.status || (plan.status === 'launched' ? 'pending' : plan.status);
-    const [wLabel, wTone] = statusMeta(effStatus, loc);
-    const isRunning = effStatus === 'running';
-    const isReclaimed = Boolean(st?.sessionReclaimedAt);
-    const isSending = state.sendingFollowups.has(key);
-    const isOpen = state.expandedWorkers.has(w.name);
-    const hueCls = workerHueClass(w.name, planWorkers);
-    const baseDir = st?.workingDirectory || st?.worktreePath || plan.cwd || '';
-
-    let card = existingCards.get(key);
-    if (!card) {
-      card = document.createElement('div');
-      card.className = 'worker-detail-card';
-      card.dataset.workerKey = key;
-      card.dataset.workerName = w.name;
-      card.innerHTML = `
-        <div class="worker-detail-head">
-          <div class="row-head">
-            <div class="row-left truncate">
-              <span class="worker-caret" aria-hidden="true">▸</span>
-              <span class="status-dot wd-dot"></span>
-              <span class="worker-tag wd-name"></span>
-              <span class="chip accent wd-model"></span>
-            </div>
-            <div class="w-actions">
-              <button type="button" class="btn btn-xs btn-danger-xs wd-stop-btn" data-action="stop-worker" hidden></button>
-              <span class="chip wd-status"></span>
-            </div>
-          </div>
-          <div class="w-submeta wd-submeta" hidden></div>
-        </div>
-        <div class="collapse-wrap wd-body-wrap" aria-hidden="true">
-          <div class="collapse-inner">
-            <div class="worker-detail-body">
-              <div class="inline-err wd-err" hidden></div>
-              <div class="detail-section">
-                <div class="detail-sec-head">
-                  <span class="detail-sec-title wd-turns-label"></span>
-                  <button type="button" class="btn btn-xs btn-ghost wd-copy-btn" data-action="copy-output" hidden></button>
-                </div>
-                <div class="turns-timeline wd-turns-list"></div>
-              </div>
-              <div class="detail-section">
-                <div class="followup-box">
-                  <textarea class="followup-input wd-followup-input" rows="2"></textarea>
-                  <div class="followup-foot">
-                    <span class="followup-note wd-followup-note"></span>
-                    <button type="button" class="btn btn-primary btn-xs wd-followup-send" data-action="send-followup"></button>
-                  </div>
-                </div>
-              </div>
-              <div class="detail-section">
-                <div class="detail-sec-head">
-                  <span class="detail-sec-title wd-files-label"></span>
-                </div>
-                <div class="file-link-list wd-files-list"></div>
-              </div>
-              <div class="detail-section">
-                <div class="detail-sec-head">
-                  <span class="detail-sec-title wd-logs-label"></span>
-                </div>
-                <pre class="log-pre wd-log-pre"></pre>
-              </div>
-            </div>
-          </div>
-        </div>
-      `;
-      dom.workersDetailList.appendChild(card);
-    }
-
-    card.classList.toggle('is-open', isOpen);
-    card.querySelector('.wd-dot').className = `status-dot ${wTone}${isRunning ? ' is-pulsing' : ''} wd-dot`;
-
-    const nameEl = card.querySelector('.wd-name');
-    nameEl.className = `worker-tag ${hueCls} wd-name`;
-    const nameTxt = `@${w.name}`;
-    if (nameEl.textContent !== nameTxt) nameEl.textContent = nameTxt;
-
-    const modelEl = card.querySelector('.wd-model');
-    const modelTxt = `${w.modelDisplayName || w.model} · ${w.reasoningEffort}`;
-    if (modelEl.textContent !== modelTxt) modelEl.textContent = modelTxt;
-
-    const stopBtn = card.querySelector('.wd-stop-btn');
-    stopBtn.dataset.name = w.name;
-    stopBtn.hidden = !isRunning;
-    stopBtn.disabled = state.stoppingKeys.has(key) || state.stoppingKeys.has(`${plan.id}:__all__`);
-    stopBtn.textContent = t(loc, 'workerStopBtn');
-    stopBtn.title = t(loc, 'workerStopTitle', { name: w.name });
-
-    const statusEl = card.querySelector('.wd-status');
-    statusEl.className = `chip ${wTone} wd-status`;
-    if (statusEl.textContent !== wLabel) statusEl.textContent = wLabel;
-
-    // Submeta pills
-    const submetaEl = card.querySelector('.wd-submeta');
-    const pills = [{ text: w.workspace || 'share', title: baseDir || (w.workspace || 'share') }];
-    if (st?.turns?.length) {
-      pills.push({ text: t(loc, 'workerTurns', { count: st.turns.length }), title: '' });
-    }
-    if (st?.lastDurationMs) {
-      pills.push({ text: formatDurationMs(st.lastDurationMs), title: '' });
-    }
-    if (st?.threadId) {
-      const shortTid = st.threadId.length > 14 ? `${st.threadId.slice(0, 12)}…` : st.threadId;
-      pills.push({
-        text: `${t(loc, 'workerThreadLabel')}: ${shortTid}`,
-        title: `threadId: ${st.threadId}`,
-      });
-    }
-    if (isReclaimed) {
-      pills.push({
-        text: t(loc, 'workerReclaimedTag'),
-        title: `sessionReclaimedAt: ${st.sessionReclaimedAt}`,
-      });
-    }
-    if (st?.branch) {
-      pills.push({
-        text: `${t(loc, 'workerBranchLabel')}: ${st.branch}`,
-        title: st.worktreePath ? `${st.branch}\n${st.worktreePath}` : st.branch,
-      });
-    }
-    const usageObj = st?.totalUsage?.input_tokens || st?.totalUsage?.output_tokens
-      ? st.totalUsage
-      : st?.usage;
-    if (usageObj && (usageObj.input_tokens || usageObj.output_tokens)) {
-      pills.push({
-        text: t(loc, 'workerTokens', {
-          input: formatCompactTokens(usageObj.input_tokens),
-          output: formatCompactTokens(usageObj.output_tokens),
+  if (state.reclaimPending === 'safe') {
+    dom.rcConfirmBox.className = 'reclaim-confirm-box';
+    dom.rcConfirmBox.innerHTML = `
+      <div style="font-weight:500;color:var(--fg);">${escapeHtml(t(loc, 'reclaimConfirmSafeTitle'))}</div>
+      <div style="color:var(--fg-2);line-height:1.55;">${escapeHtml(
+        t(loc, 'reclaimConfirmSafeDesc', {
+          sessions: stats.reclaimableSessions || 0,
+          worktrees: stats.reclaimableWorktrees || 0,
+          dirty: dirtyCount,
         }),
-        title: `input=${usageObj.input_tokens || 0}, cached=${usageObj.cached_input_tokens || 0}, output=${usageObj.output_tokens || 0}, reasoning=${usageObj.reasoning_output_tokens || 0}`,
-      });
-    }
-    const pillSig = pills.map((p) => `${p.text}|${p.title}`).join(';;');
-    submetaEl.hidden = pills.length === 0;
-    if (submetaEl.dataset.sig !== pillSig) {
-      submetaEl.dataset.sig = pillSig;
-      const frag = document.createDocumentFragment();
-      for (const p of pills) {
-        const span = document.createElement('span');
-        span.className = 'w-pill mono';
-        span.textContent = p.text;
-        if (p.title) span.title = p.title;
-        frag.appendChild(span);
-      }
-      submetaEl.replaceChildren(frag);
-    }
-
-    const bodyWrap = card.querySelector('.wd-body-wrap');
-    bodyWrap.classList.toggle('is-open', isOpen);
-    bodyWrap.setAttribute('aria-hidden', isOpen ? 'false' : 'true');
-
-    const errEl = card.querySelector('.wd-err');
-    errEl.hidden = !st?.error;
-    if (st?.error && errEl.textContent !== st.error) errEl.textContent = st.error;
-
-    // 1. Multi-Turn Conversation Timeline (Instruction vs Response)
-    const turns = Array.isArray(st?.turns) ? st.turns : [];
-    card.querySelector('.wd-turns-label').textContent = t(loc, 'detailTurnsLabel', {
-      count: turns.length,
+      )}</div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button type="button" id="rc-do-safe" class="dala-pill-cta dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'reclaimConfirmSafeBtn'))}</button>
+        <button type="button" id="rc-do-cancel" class="dala-ghost-pill dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
+      </div>
+    `;
+    document.getElementById('rc-do-safe')?.addEventListener('click', () => {
+      state.reclaimPending = null;
+      runProactiveReclaim(false);
     });
-    const copyBtn = card.querySelector('.wd-copy-btn');
-    copyBtn.dataset.name = w.name;
-    copyBtn.textContent = t(loc, 'detailCopyBtn');
-    copyBtn.hidden = !st?.lastMessage;
-
-    const turnsHost = card.querySelector('.wd-turns-list');
-    const turnsSig = `${loc}|${turns.length}|${w.task || ''}|${st?.lastMessage || ''}|${isRunning}|${turns.map((tr) => `${tr.turnIndex}:${tr.completedAt || tr.ts || ''}:${(tr.response || '').length}`).join(',')}`;
-    if (turnsHost.dataset.sig !== turnsSig) {
-      turnsHost.dataset.sig = turnsSig;
-      const frag = document.createDocumentFragment();
-
-      if (turns.length === 0) {
-        // Initial pre-completion card showing assigned Task Brief (+ live activity/partial output)
-        const tc = document.createElement('div');
-        tc.className = 'turn-card';
-        const head = document.createElement('div');
-        head.className = 'turn-card-head';
-        head.textContent = `${t(loc, 'detailTaskLabel')}`;
-
-        const promptBubble = document.createElement('div');
-        promptBubble.className = 'turn-bubble role-prompt';
-        const pRole = document.createElement('span');
-        pRole.className = 'turn-role-tag';
-        pRole.textContent = t(loc, 'detailPromptRole');
-        const pBody = document.createElement('div');
-        pBody.className = 'turn-body-text';
-        pBody.textContent = w.task || t(loc, 'taskToggleEmpty');
-        promptBubble.append(pRole, pBody);
-
-        tc.append(head, promptBubble);
-        if (st?.lastMessage || isRunning) {
-          const respBubble = document.createElement('div');
-          respBubble.className = 'turn-bubble role-response';
-          const rRole = document.createElement('span');
-          rRole.className = 'turn-role-tag';
-          rRole.textContent = t(loc, 'detailResponseRole');
-          const rBody = document.createElement('div');
-          rBody.className = 'turn-body-text';
-          rBody.textContent = st?.lastMessage || st?.currentActivity || t(loc, 'overviewNoActivity');
-          respBubble.append(rRole, rBody);
-          tc.appendChild(respBubble);
-        }
-        frag.appendChild(tc);
-      } else {
-        for (const tr of turns) {
-          const tc = document.createElement('div');
-          tc.className = 'turn-card';
-
-          const head = document.createElement('div');
-          head.className = 'turn-card-head';
-          const leftHead = document.createElement('span');
-          const tsPart = formatShortTime(tr.ts || tr.completedAt);
-          leftHead.textContent = `${t(loc, 'detailTurnIndex', { n: tr.turnIndex || 1 })}${tsPart ? ` · ${tsPart}` : ''}`;
-          const rightHead = document.createElement('span');
-          rightHead.className = 'mono';
-          const headMeta = [];
-          if (tr.durationMs) headMeta.push(formatDurationMs(tr.durationMs));
-          if (tr.usage && (tr.usage.input_tokens || tr.usage.output_tokens)) {
-            headMeta.push(
-              t(loc, 'workerTokens', {
-                input: formatCompactTokens(tr.usage.input_tokens),
-                output: formatCompactTokens(tr.usage.output_tokens),
-              }),
-            );
-          }
-          rightHead.textContent = headMeta.join(' · ');
-          head.append(leftHead, rightHead);
-
-          const promptBubble = document.createElement('div');
-          promptBubble.className = 'turn-bubble role-prompt';
-          const pRole = document.createElement('span');
-          pRole.className = 'turn-role-tag';
-          pRole.textContent = t(loc, 'detailPromptRole');
-          const pBody = document.createElement('div');
-          pBody.className = 'turn-body-text';
-          pBody.textContent = tr.prompt || tr.promptPreview || w.task || '';
-          promptBubble.append(pRole, pBody);
-
-          const respBubble = document.createElement('div');
-          respBubble.className = 'turn-bubble role-response';
-          const rRole = document.createElement('span');
-          rRole.className = 'turn-role-tag';
-          rRole.textContent = t(loc, 'detailResponseRole');
-          const rBody = document.createElement('div');
-          rBody.className = 'turn-body-text';
-          rBody.textContent =
-            tr.response || tr.lastMessagePreview || tr.error || t(loc, 'detailOutputEmpty');
-          respBubble.append(rRole, rBody);
-
-          tc.append(head, promptBubble, respBubble);
-          frag.appendChild(tc);
-        }
-      }
-      turnsHost.replaceChildren(frag);
-    }
-
-    // 2. Quick Follow-Up Composer (never clobber user's active typing during poll!)
-    const canFollowUp = Boolean(st?.threadId) && !isRunning && !isReclaimed && !isSending;
-    const ta = card.querySelector('.wd-followup-input');
-    ta.dataset.followupKey = key;
-    ta.dataset.workerName = w.name;
-    ta.placeholder = isReclaimed
-      ? t(loc, 'followupDisabledReclaimed')
-      : isRunning
-        ? t(loc, 'followupDisabledRunning')
-        : !st?.threadId
-          ? t(loc, 'followupDisabledNoThread')
-          : t(loc, 'followupPlaceholder');
-    ta.disabled = !canFollowUp;
-    const savedDraft = state.followupDrafts.get(key) ?? '';
-    if (document.activeElement !== ta && ta.value !== savedDraft) {
-      ta.value = savedDraft;
-    }
-
-    const noteEl = card.querySelector('.wd-followup-note');
-    let noteTxt = '';
-    let noteWarn = false;
-    if (isReclaimed) {
-      noteTxt = t(loc, 'followupDisabledReclaimed');
-      noteWarn = true;
-    } else if (isRunning) {
-      noteTxt = t(loc, 'followupDisabledRunning');
-    } else if (!st?.threadId) {
-      noteTxt = t(loc, 'followupDisabledNoThread');
-    }
-    if (noteEl.textContent !== noteTxt) noteEl.textContent = noteTxt;
-    noteEl.classList.toggle('is-warn', noteWarn);
-
-    const sendBtn = card.querySelector('.wd-followup-send');
-    sendBtn.dataset.name = w.name;
-    sendBtn.dataset.canSend = canFollowUp ? '1' : '0';
-    sendBtn.textContent = isSending ? t(loc, 'followupSendingBtn') : t(loc, 'followupSendBtn');
-    sendBtn.disabled = !canFollowUp || !ta.value.trim();
-
-    // 3. Clickable Changed Files (toggle-aux-pane -> graceful clipboard copy fallback)
-    const files = Array.isArray(st?.changedFiles) ? st.changedFiles : [];
-    card.querySelector('.wd-files-label').textContent = t(loc, 'detailFilesLabel', {
-      count: files.length,
-    });
-    const filesList = card.querySelector('.wd-files-list');
-    const filesSig = `${loc}|${baseDir}|${files.join('\n')}`;
-    if (filesList.dataset.sig !== filesSig) {
-      filesList.dataset.sig = filesSig;
-      if (files.length === 0) {
-        const emptySpan = document.createElement('div');
-        emptySpan.className = 'detail-box is-empty';
-        emptySpan.textContent = t(loc, 'detailFilesEmpty');
-        filesList.replaceChildren(emptySpan);
-      } else {
-        const frag = document.createDocumentFragment();
-        for (const fPath of files) {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'file-link-btn';
-          btn.dataset.action = 'open-file';
-          btn.dataset.filePath = fPath;
-          btn.dataset.baseDir = baseDir;
-          btn.title = `${resolveFileFullPath(fPath, baseDir)}\n${t(loc, 'detailFileOpenHint')}`;
-
-          const pathSpan = document.createElement('span');
-          pathSpan.className = 'file-link-path';
-          pathSpan.textContent = fPath;
-
-          const actionSpan = document.createElement('span');
-          actionSpan.className = 'file-link-action';
-          actionSpan.textContent = state.isGlobalView ? t(loc, 'detailCopyBtn') : '↗';
-
-          btn.append(pathSpan, actionSpan);
-          frag.appendChild(btn);
-        }
-        filesList.replaceChildren(frag);
-      }
-    }
-
-    // 4. Full Event Log
-    const events = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
-    card.querySelector('.wd-logs-label').textContent = t(loc, 'detailLogsLabel', {
-      count: events.length,
-    });
-    const preEl = card.querySelector('.wd-log-pre');
-    const logText = events.length
-      ? events.map((e) => `[${formatShortTime(e.ts)}] ${e.text}`).join('\n')
-      : t(loc, 'detailLogsEmpty');
-    if (preEl.textContent !== logText) {
-      const wasAtBottom =
-        preEl.scrollTop + preEl.clientHeight >= preEl.scrollHeight - 8;
-      preEl.textContent = logText;
-      if (wasAtBottom) preEl.scrollTop = preEl.scrollHeight;
-    }
-  }
-
-  for (const [key, card] of existingCards) {
-    if (!keepKeys.has(key)) card.remove();
-  }
-}
-
-// 4th Sub-View: Pure Native SVG Star-Topology Graph (Coordinator -> @workers)
-function svgEl(tag, attrs = {}, text = null) {
-  const el = document.createElementNS(SVG_NS, tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    el.setAttribute(k, String(v));
-  }
-  if (text !== null) el.textContent = String(text);
-  return el;
-}
-
-function truncateSvgLabel(str, maxLen) {
-  const s = String(str || '');
-  return s.length <= maxLen ? s : `${s.slice(0, Math.max(0, maxLen - 1))}…`;
-}
-
-function patchGraphSubView(plan, workerStates) {
-  if (!state.mounted || !plan) return;
-  const loc = getLocale();
-  const workers = Array.isArray(plan.workers) ? plan.workers : [];
-
-  const sig = `${loc}|${plan.id}|${workers
-    .map((w) => {
-      const st = workerStates.find((x) => x.workerName === w.name);
-      const effStatus = st?.status || (plan.status === 'launched' ? 'pending' : plan.status);
-      const u = st?.totalUsage?.input_tokens || st?.totalUsage?.output_tokens ? st.totalUsage : st?.usage;
-      return `${w.name}:${w.model}:${effStatus}:${st?.lastDurationMs || 0}:${u?.input_tokens || 0}:${u?.output_tokens || 0}`;
-    })
-    .join('|')}`;
-
-  if (dom.graphStage.dataset.sig === sig) return;
-  dom.graphStage.dataset.sig = sig;
-
-  const W = 560;
-  const count = workers.length;
-  const H = count <= 2 ? 276 : count <= 4 ? 360 : 410;
-  const hubW = 148;
-  const hubH = 48;
-  const nodeW = 160;
-  const nodeH = 60;
-
-  const cx = W / 2;
-  const cy = count <= 2 ? 64 : H / 2;
-
-  const positions = [];
-  if (count === 1) {
-    positions.push({ x: cx, y: 204 });
-  } else if (count === 2) {
-    positions.push({ x: 144, y: 204 });
-    positions.push({ x: 416, y: 204 });
   } else {
-    const rx = 186;
-    const ry = count <= 4 ? 124 : 148;
-    for (let i = 0; i < count; i++) {
-      const angle = -Math.PI / 2 + (2 * Math.PI * i) / count;
-      positions.push({
-        x: Math.round(cx + rx * Math.cos(angle)),
-        y: Math.round(cy + ry * Math.sin(angle)),
-      });
-    }
-  }
-
-  const svg = svgEl('svg', {
-    class: 'graph-svg',
-    viewBox: `0 0 ${W} ${H}`,
-    role: 'img',
-    'aria-label': plan.swarmTitle || 'Codex Swarm Graph',
-  });
-
-  // Edges layer (drawn beneath nodes)
-  const edgesLayer = svgEl('g');
-  const nodesLayer = svgEl('g');
-
-  workers.forEach((w, idx) => {
-    const pos = positions[idx];
-    const st = workerStates.find((x) => x.workerName === w.name);
-    const effStatus = st?.status || (plan.status === 'launched' ? 'pending' : plan.status);
-    const [statusLabel, statusTone] = statusMeta(effStatus, loc);
-
-    const edgeClass =
-      effStatus === 'running'
-        ? 'graph-edge is-running'
-        : effStatus === 'completed'
-          ? 'graph-edge is-completed'
-          : effStatus === 'failed'
-            ? 'graph-edge is-failed'
-            : effStatus === 'interrupted' || effStatus === 'cancelled'
-              ? 'graph-edge is-warn'
-              : 'graph-edge';
-
-    const midX = (cx + pos.x) / 2;
-    const midY = (cy + pos.y) / 2;
-    const pathD = `M ${cx} ${cy} Q ${midX} ${count <= 2 ? midY : cy} ${pos.x} ${pos.y}`;
-    edgesLayer.appendChild(svgEl('path', { class: edgeClass, d: pathD }));
-
-    const toneClass =
-      effStatus === 'running'
-        ? 'tone-running'
-        : effStatus === 'completed'
-          ? 'tone-completed'
-          : effStatus === 'failed'
-            ? 'tone-failed'
-            : effStatus === 'interrupted' || effStatus === 'cancelled'
-              ? 'tone-warn'
-              : '';
-
-    const g = svgEl('g', {
-      class: `graph-node${toneClass ? ` ${toneClass}` : ''}`,
-      transform: `translate(${pos.x - nodeW / 2}, ${pos.y - nodeH / 2})`,
+    dom.rcConfirmBox.className = 'reclaim-confirm-box is-danger';
+    dom.rcConfirmBox.innerHTML = `
+      <div style="font-weight:500;color:var(--danger);">${escapeHtml(t(loc, 'reclaimConfirmDirtyTitle'))}</div>
+      <div style="color:var(--fg);line-height:1.55;">${escapeHtml(
+        t(loc, 'reclaimConfirmDirtyDesc', { count: dirtyCount }),
+      )}</div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button type="button" id="rc-do-dirty" class="dala-danger-pill is-solid dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'reclaimConfirmDirtyBtn'))}</button>
+        <button type="button" id="rc-do-cancel" class="dala-ghost-pill dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
+      </div>
+    `;
+    document.getElementById('rc-do-dirty')?.addEventListener('click', () => {
+      state.reclaimPending = null;
+      runProactiveReclaim(true);
     });
-    g.dataset.workerName = w.name;
-
-    g.appendChild(
-      svgEl('rect', {
-        class: 'node-rect',
-        x: 0,
-        y: 0,
-        width: nodeW,
-        height: nodeH,
-        rx: 9,
-      }),
-    );
-
-    const dotFill =
-      statusTone === 'ok'
-        ? 'var(--ok)'
-        : statusTone === 'accent'
-          ? 'var(--accent)'
-          : statusTone === 'danger'
-            ? 'var(--danger)'
-            : statusTone === 'warn'
-              ? 'var(--warn)'
-              : 'var(--fg-3)';
-
-    g.appendChild(
-      svgEl('circle', {
-        cx: 13,
-        cy: 17,
-        r: 4,
-        fill: dotFill,
-      }),
-    );
-
-    g.appendChild(
-      svgEl(
-        'text',
-        {
-          x: 23,
-          y: 21,
-          fill: 'var(--fg)',
-          'font-size': '11.5',
-          'font-weight': '600',
-          'font-family': 'var(--font-mono)',
-        },
-        truncateSvgLabel(`@${w.name}`, 16),
-      ),
-    );
-
-    g.appendChild(
-      svgEl(
-        'text',
-        {
-          x: nodeW - 9,
-          y: 20,
-          'text-anchor': 'end',
-          fill: dotFill,
-          'font-size': '10',
-          'font-weight': '600',
-        },
-        truncateSvgLabel(statusLabel, 10),
-      ),
-    );
-
-    g.appendChild(
-      svgEl(
-        'text',
-        {
-          x: 11,
-          y: 37,
-          fill: 'var(--fg-2)',
-          'font-size': '10.5',
-          'font-family': 'var(--font-mono)',
-        },
-        truncateSvgLabel(`${w.model} · ${w.reasoningEffort}`, 22),
-      ),
-    );
-
-    const u = st?.totalUsage?.input_tokens || st?.totalUsage?.output_tokens ? st.totalUsage : st?.usage;
-    const statsParts = [];
-    if (st?.lastDurationMs) statsParts.push(formatDurationMs(st.lastDurationMs));
-    if (u && (u.input_tokens || u.output_tokens)) {
-      statsParts.push(`${formatCompactTokens(u.input_tokens)}/${formatCompactTokens(u.output_tokens)} tok`);
-    }
-    if (statsParts.length === 0) statsParts.push(w.workspace || 'share');
-
-    g.appendChild(
-      svgEl(
-        'text',
-        {
-          x: 11,
-          y: 51,
-          fill: 'var(--fg-3)',
-          'font-size': '9.8',
-          'font-family': 'var(--font-mono)',
-        },
-        truncateSvgLabel(statsParts.join(' · '), 24),
-      ),
-    );
-
-    nodesLayer.appendChild(g);
+  }
+  document.getElementById('rc-do-cancel')?.addEventListener('click', () => {
+    state.reclaimPending = null;
+    patchReclaimSettings();
   });
-
-  // Center Coordinator Hub Node
-  const hubG = svgEl('g', {
-    transform: `translate(${cx - hubW / 2}, ${cy - hubH / 2})`,
-  });
-  hubG.appendChild(
-    svgEl('rect', {
-      class: 'graph-hub-rect',
-      x: 0,
-      y: 0,
-      width: hubW,
-      height: hubH,
-      rx: 10,
-    }),
-  );
-  hubG.appendChild(
-    svgEl('circle', {
-      cx: 16,
-      cy: 19,
-      r: 4.5,
-      fill: 'var(--accent)',
-    }),
-  );
-  hubG.appendChild(
-    svgEl(
-      'text',
-      {
-        x: 27,
-        y: 23,
-        fill: 'var(--fg)',
-        'font-size': '12',
-        'font-weight': '700',
-      },
-      t(loc, 'graphCoordinatorTitle'),
-    ),
-  );
-  hubG.appendChild(
-    svgEl(
-      'text',
-      {
-        x: 16,
-        y: 38,
-        fill: 'var(--fg-3)',
-        'font-size': '10',
-      },
-      truncateSvgLabel(t(loc, 'graphCoordinatorSub'), 20),
-    ),
-  );
-  nodesLayer.appendChild(hubG);
-
-  svg.append(edgesLayer, nodesLayer);
-  dom.graphStage.replaceChildren(svg);
+  dom.rcConfirmAcc.classList.add('is-open');
 }
 
+// =========================================================================
+// SERVER ACTIONS & SMART POLLING
+// =========================================================================
 async function runProactiveReclaim(forceDirtyWorktrees = false) {
   if (state.reclaiming) return;
   state.reclaiming = true;
-  patchReclaimCard();
+  patchReclaimSettings();
 
   try {
     const args = {
@@ -2650,9 +2954,8 @@ async function runProactiveReclaim(forceDirtyWorktrees = false) {
       name: 'codex_reclaim_resources',
       arguments: args,
     });
-    if (res?.isError) {
-      throw new Error(res.content?.[0]?.text || 'Reclaim failed');
-    }
+    if (res?.isError) throw new Error(res.content?.[0]?.text || 'Reclaim failed');
+
     const sc = res?.structuredContent;
     const loc = getLocale();
     if (sc?.reclaimStats && state.dashboard) {
@@ -2661,9 +2964,7 @@ async function runProactiveReclaim(forceDirtyWorktrees = false) {
     const s = sc?.summary;
     if (s) {
       const totalCleaned =
-        (s.reclaimedSessions || 0) +
-        (s.reclaimedWorktrees || 0) +
-        (s.reclaimedPlans || 0);
+        (s.reclaimedSessions || 0) + (s.reclaimedWorktrees || 0) + (s.reclaimedPlans || 0);
       if (totalCleaned === 0 && (s.skippedDirtyWorktrees || 0) === 0) {
         showToast(t(loc, 'toastReclaimNothing'), 'info');
       } else if ((s.skippedDirtyWorktrees || 0) > 0) {
@@ -2688,13 +2989,10 @@ async function runProactiveReclaim(forceDirtyWorktrees = false) {
     }
     await loadState(true);
   } catch (err) {
-    showToast(
-      t(getLocale(), 'toastReclaimFailed', { error: err?.message || err }),
-      'error',
-    );
+    showToast(t(getLocale(), 'toastReclaimFailed', { error: err?.message || err }), 'error');
   } finally {
     state.reclaiming = false;
-    patchReclaimCard();
+    patchReclaimSettings();
   }
 }
 
@@ -2705,31 +3003,24 @@ async function sendFollowupAction(planId, workerName) {
   if (!draft) return;
 
   state.sendingFollowups.add(key);
-  patchWorkersDetailSubView();
+  patchFeedSubView(false);
 
   try {
     const res = await app.callServerTool({
       name: 'codex_worker_send',
-      arguments: {
-        planId,
-        workerName,
-        message: draft,
-      },
+      arguments: { planId, workerName, message: draft },
     });
-    if (res?.isError) {
-      throw new Error(res.content?.[0]?.text || 'Follow-up failed');
-    }
+    if (res?.isError) throw new Error(res.content?.[0]?.text || 'Follow-up failed');
     state.followupDrafts.set(key, '');
+    const ta = document.getElementById('native-composer-input');
+    if (ta && dom.boardFooter.dataset.composerKey === key) ta.value = '';
     showToast(t(getLocale(), 'toastFollowupSent', { name: workerName }), 'success');
     await loadState(true);
   } catch (err) {
-    showToast(
-      t(getLocale(), 'toastFollowupFailed', { error: err?.message || err }),
-      'error',
-    );
+    showToast(t(getLocale(), 'toastFollowupFailed', { error: err?.message || err }), 'error');
   } finally {
     state.sendingFollowups.delete(key);
-    patchWorkersDetailSubView();
+    patchFeedSubView(false);
   }
 }
 
@@ -2737,7 +3028,7 @@ async function stopWorkerAction(planId, workerName) {
   const stopKey = `${planId}:${workerName || '__all__'}`;
   if (state.stoppingKeys.has(stopKey)) return;
   state.stoppingKeys.add(stopKey);
-  patchSwarmDashboardIncremental();
+  patchMonitorViews();
 
   try {
     const args = { planId };
@@ -2746,44 +3037,59 @@ async function stopWorkerAction(planId, workerName) {
       name: 'codex_worker_stop',
       arguments: args,
     });
-    if (res?.isError) {
-      throw new Error(res.content?.[0]?.text || 'Stop failed');
-    }
+    if (res?.isError) throw new Error(res.content?.[0]?.text || 'Stop failed');
     const loc = getLocale();
     showToast(
-      workerName
-        ? t(loc, 'toastWorkerStopped', { name: workerName })
-        : t(loc, 'toastAllStopped'),
+      workerName ? t(loc, 'toastWorkerStopped', { name: workerName }) : t(loc, 'toastAllStopped'),
       'info',
     );
     await loadState(true);
   } catch (err) {
-    showToast(
-      t(getLocale(), 'toastStopFailed', { error: err?.message || err }),
-      'error',
-    );
+    showToast(t(getLocale(), 'toastStopFailed', { error: err?.message || err }), 'error');
   } finally {
     state.stoppingKeys.delete(stopKey);
-    patchSwarmDashboardIncremental();
+    patchMonitorViews();
+  }
+}
+
+async function saveSettingsPatch(patch, okMsgBuilder, animateModels = false) {
+  setBusy(true);
+  try {
+    const res = await app.callServerTool({
+      name: 'codex_set_settings',
+      arguments: patch,
+    });
+    if (res?.isError) throw new Error(res.content?.[0]?.text || 'Save failed');
+    if (res?.structuredContent?.settings && state.dashboard) {
+      state.dashboard.settings = res.structuredContent.settings;
+      if (res.structuredContent.effectiveAgentAllowedModels) {
+        state.dashboard.effectiveAgentAllowedModels =
+          res.structuredContent.effectiveAgentAllowedModels;
+      }
+      patchStaticI18n();
+      patchSettingsView(animateModels);
+      patchMonitorViews();
+    }
+    const loc = getLocale();
+    const msg = typeof okMsgBuilder === 'function' ? okMsgBuilder(loc) : okMsgBuilder;
+    if (msg) showToast(msg, 'success');
+  } catch (err) {
+    showToast(t(getLocale(), 'toastSaveFailed', { error: err?.message || err }), 'error');
+  } finally {
+    setBusy(false);
   }
 }
 
 function patchAll() {
   mountShellOnce();
   patchStaticI18n();
-  patchPolicyBar();
-  patchTabVisibility();
-  patchSwarmSubViewVisibility();
-  patchModelsIncremental();
-  patchReclaimCard();
-  patchSwarmDashboardIncremental();
+  patchSettingsView(false);
+  patchMonitorViews();
 }
 
 function hasActiveRunningWork(sc) {
   if (!sc?.activePlan) return false;
-  return (sc.workerStates || []).some(
-    (w) => w.status === 'running' || w.status === 'pending',
-  );
+  return (sc.workerStates || []).some((w) => w.status === 'running' || w.status === 'pending');
 }
 
 function scheduleSmartPoll() {
@@ -2798,15 +3104,11 @@ function scheduleSmartPoll() {
 }
 
 function buildScopedArgs() {
-  if (state.boundConversationId) {
-    return { conversationId: state.boundConversationId };
-  }
+  if (state.boundConversationId) return { conversationId: state.boundConversationId };
   if (state.isGlobalView && state.selectedGlobalPlanId) {
     return { planId: state.selectedGlobalPlanId };
   }
-  if (state.boundPlanId) {
-    return { planId: state.boundPlanId };
-  }
+  if (state.boundPlanId) return { planId: state.boundPlanId };
   return {};
 }
 
@@ -2825,12 +3127,10 @@ async function loadState(isSilent = false) {
     }
     if (sc.activePlan?.id) {
       state.boundPlanId = sc.activePlan.id;
-      if (state.isGlobalView) {
-        state.selectedGlobalPlanId = sc.activePlan.id;
-      }
+      if (state.isGlobalView) state.selectedGlobalPlanId = sc.activePlan.id;
     }
 
-    // In left-sidebar global view (no conversationId), auto-select the most recent plan
+    // In left-sidebar global view, auto-select the most recent mission
     if (
       state.isGlobalView &&
       !sc.activePlan &&
@@ -2838,9 +3138,6 @@ async function loadState(isSilent = false) {
       sc.recentPlans.length > 0
     ) {
       state.selectedGlobalPlanId = sc.recentPlans[0].id;
-      if (!state.userPickedTab && sc.recentPlans[0].runningCount > 0) {
-        state.tab = 'swarm';
-      }
       await loadState(true);
       return;
     }
@@ -2849,45 +3146,8 @@ async function loadState(isSilent = false) {
     scheduleSmartPoll();
   } catch (err) {
     if (!isSilent) {
-      showToast(
-        t(getLocale(), 'toastSyncFailed', { error: err?.message || err }),
-        true,
-      );
+      showToast(t(getLocale(), 'toastSyncFailed', { error: err?.message || err }), 'error');
     }
-  }
-}
-
-async function saveSettingsPatch(patch, okMsgBuilder) {
-  setBusy(true);
-  try {
-    const res = await app.callServerTool({
-      name: 'codex_set_settings',
-      arguments: patch,
-    });
-    if (res?.isError) throw new Error(res.content?.[0]?.text || 'Save failed');
-    if (res?.structuredContent?.settings && state.dashboard) {
-      state.dashboard.settings = res.structuredContent.settings;
-      if (res.structuredContent.effectiveAgentAllowedModels) {
-        state.dashboard.effectiveAgentAllowedModels =
-          res.structuredContent.effectiveAgentAllowedModels;
-      }
-      patchStaticI18n();
-      patchPolicyBar();
-      patchModelsIncremental();
-      patchReclaimCard();
-      patchSwarmDashboardIncremental();
-    }
-    const loc = getLocale();
-    const msg =
-      typeof okMsgBuilder === 'function' ? okMsgBuilder(loc) : okMsgBuilder;
-    if (msg) showToast(msg);
-  } catch (err) {
-    showToast(
-      t(getLocale(), 'toastSaveFailed', { error: err?.message || err }),
-      true,
-    );
-  } finally {
-    setBusy(false);
   }
 }
 
@@ -2904,14 +3164,14 @@ app.ontoolinput = ({ arguments: args }) => {
     document.body.classList.remove('is-global-view');
   }
   if (args?.planId) state.boundPlanId = args.planId;
+  state.requestedTab = args?.tab || null;
   if (args?.tab === 'models') {
-    state.userPickedTab = true;
-    state.tab = 'models';
+    state.userPickedScreen = true;
+    setScreen('settings');
   } else if (args?.tab === 'swarm' || args?.tab === 'workers' || args?.tab === 'plan') {
-    state.userPickedTab = true;
-    state.tab = 'swarm';
+    state.userPickedScreen = true;
+    setScreen('home');
   }
-  patchTabVisibility();
 };
 
 app.ontoolresult = (result) => {
@@ -2922,12 +3182,15 @@ app.ontoolresult = (result) => {
     document.body.classList.remove('is-global-view');
   }
   if (sc?.planId) state.boundPlanId = sc.planId;
-  if (sc?.tab === 'models') {
-    state.userPickedTab = true;
-    state.tab = 'models';
-  } else if (sc?.tab === 'swarm' || sc?.tab === 'workers' || sc?.tab === 'plan') {
-    state.userPickedTab = true;
-    state.tab = 'swarm';
+  // Only jump to Settings when the caller EXPLICITLY requested tab="models"
+  // (prevents legacy/default server responses from hijacking Home -> Settings)
+  const explicit = sc?.explicitTab || state.requestedTab;
+  if (explicit === 'models') {
+    state.userPickedScreen = true;
+    setScreen('settings');
+  } else if (explicit === 'swarm' || explicit === 'workers' || explicit === 'plan') {
+    state.userPickedScreen = true;
+    setScreen('home');
   }
   loadState(true);
 };
@@ -2950,7 +3213,6 @@ async function init() {
   }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
-  // Detect left-sidebar global surface (no conversation capabilities & no bound conversationId)
   const caps = app.getHostCapabilities() || {};
   state.isGlobalView =
     !state.boundConversationId && !caps.message && !caps.updateModelContext;
@@ -2960,8 +3222,5 @@ async function init() {
 }
 
 init().catch((err) => {
-  showToast(
-    t(getLocale(), 'toastConnectFailed', { error: err?.message || err }),
-    true,
-  );
+  showToast(t(getLocale(), 'toastConnectFailed', { error: err?.message || err }), 'error');
 });

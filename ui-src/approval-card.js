@@ -3,6 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import { renderQueenBeeLogo } from './bee-avatars.js';
 import { normalizeLocale, t } from './i18n.js';
 import {
   applyThemeToDocument,
@@ -12,7 +13,7 @@ import {
   renderRosterEditorRows,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm Approval', version: '2.2.0' }, {});
+const app = new App({ name: 'Codex Swarm Approval', version: '2.3.0' }, {});
 
 const state = {
   planId: null,
@@ -235,7 +236,7 @@ function render() {
     footerHtml = `<span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterApproved'))}</span>`;
   } else {
     footerHtml = `
-      <button type="button" class="btn btn-xs" id="btn-add">${escapeHtml(t(loc, 'addWorkerBtn'))}</button>
+      <button type="button" class="dala-ghost-pill dala-trans" style="padding:5px 13px;color:var(--fg);" id="btn-add">${escapeHtml(t(loc, 'addWorkerBtn'))}</button>
       <span class="sync-note" id="sync-note"></span>
     `;
   }
@@ -250,7 +251,7 @@ function render() {
       <div class="inline-dialog ${editable ? '' : 'readonly'}" role="region" aria-label="${escapeHtml(headerTitle)}">
         <div class="card-header">
           <div class="card-title-wrap truncate">
-            <span class="status-dot ${tone}"></span>
+            ${renderQueenBeeLogo(26)}
             <div class="truncate">
               <div class="card-title truncate">${escapeHtml(headerTitle)}</div>
               <div class="tiny truncate">${escapeHtml(headerSub)}</div>
@@ -259,7 +260,7 @@ function render() {
           <span class="chip ${tone}${statusPopped ? ' is-pop' : ''}">${escapeHtml(badgeText)}</span>
         </div>
         <div class="card-body" id="inline-roster">
-          ${renderRosterEditorRows(state.dashboard, workersToRender, state.expandedTasks, editable, loc)}
+          ${renderRosterEditorRows(state.dashboard, workersToRender, state.expandedTasks, editable, loc, plan.status)}
         </div>
         <div class="card-footer">
           ${footerHtml}

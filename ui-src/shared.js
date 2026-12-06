@@ -1,3 +1,5 @@
+import { AVATAR_PRESETS, renderAvatarBadge } from './bee-avatars.js';
+import { stripMarkdownInline } from './feed-utils.js';
 import { normalizeLocale, t } from './i18n.js';
 
 export function escapeHtml(str) {
@@ -63,42 +65,55 @@ export function renderRosterEditorRows(
   expandedTasks,
   editable = true,
   locale = 'zh-CN',
+  planStatus = 'awaiting_approval',
 ) {
   const loc = normalizeLocale(locale);
+  const avStatus =
+    planStatus === 'cancelled'
+      ? 'interrupted'
+      : planStatus === 'approved' || planStatus === 'launched'
+        ? 'running'
+        : 'pending';
+
   return draftWorkers
     .map((w, idx) => {
       const isOpen = expandedTasks.has(idx);
-      const taskPreview = (w.task || '').replace(/\s+/g, ' ').slice(0, 64);
+      const taskPreview = stripMarkdownInline(w.task || '', 88);
+      const preset = AVATAR_PRESETS[idx % AVATAR_PRESETS.length];
       return `
-        <div class="roster-item" data-worker-idx="${idx}">
+        <div class="roster-item dala-trans" data-worker-idx="${idx}">
           <div class="roster-top ${editable ? '' : 'readonly'}">
-            <input type="text" class="mono" data-field="name" data-idx="${idx}" value="${escapeHtml(w.name)}" placeholder="${escapeHtml(t(loc, 'workerNamePlaceholder'))}" ${editable ? '' : 'disabled'} />
+            ${renderAvatarBadge(preset, 32, avStatus)}
+            <div class="roster-name-wrap">
+              <span class="roster-at" style="color:${preset.color};">@</span>
+              <input type="text" class="mono roster-name-input" data-field="name" data-idx="${idx}" value="${escapeHtml(w.name)}" placeholder="${escapeHtml(t(loc, 'workerNamePlaceholder'))}" ${editable ? '' : 'disabled'} />
+            </div>
             ${
               editable
-                ? `<button type="button" class="icon-btn" style="width:24px;height:24px;font-size:12px;" data-action="remove-worker" data-idx="${idx}" title="${escapeHtml(t(loc, 'removeWorkerTitle'))}" ${draftWorkers.length <= 1 ? 'disabled' : ''}>×</button>`
+                ? `<button type="button" class="icon-btn dala-trans roster-remove-btn" data-action="remove-worker" data-idx="${idx}" title="${escapeHtml(t(loc, 'removeWorkerTitle'))}" ${draftWorkers.length <= 1 ? 'disabled' : ''}>×</button>`
                 : ''
             }
           </div>
           <div class="roster-controls">
-            <select data-field="model" data-idx="${idx}" title="${escapeHtml(t(loc, 'modelTitle'))}" ${editable ? '' : 'disabled'}>
+            <select class="roster-select dala-trans" data-field="model" data-idx="${idx}" title="${escapeHtml(t(loc, 'modelTitle'))}" ${editable ? '' : 'disabled'}>
               ${renderModelOptions(dashboard, w, loc)}
             </select>
-            <select data-field="reasoningEffort" data-idx="${idx}" title="${escapeHtml(t(loc, 'effortTitle'))}" ${editable ? '' : 'disabled'}>
+            <select class="roster-select dala-trans" data-field="reasoningEffort" data-idx="${idx}" title="${escapeHtml(t(loc, 'effortTitle'))}" ${editable ? '' : 'disabled'}>
               ${renderEffortOptions(dashboard, w.model, w.reasoningEffort)}
             </select>
-            <select data-field="workspace" data-idx="${idx}" title="${escapeHtml(t(loc, 'workspaceTitle'))}" ${editable ? '' : 'disabled'}>
+            <select class="roster-select dala-trans" data-field="workspace" data-idx="${idx}" title="${escapeHtml(t(loc, 'workspaceTitle'))}" ${editable ? '' : 'disabled'}>
               <option value="share" ${w.workspace === 'share' ? 'selected' : ''}>share</option>
               <option value="inherit" ${w.workspace === 'inherit' ? 'selected' : ''}>inherit</option>
               <option value="branch" ${w.workspace === 'branch' ? 'selected' : ''}>branch</option>
             </select>
           </div>
-          <div class="roster-task-toggle ${isOpen ? 'is-open' : ''}" data-action="toggle-task" data-idx="${idx}" aria-expanded="${isOpen ? 'true' : 'false'}">
-            <span class="task-caret" aria-hidden="true">▸</span>
+          <div class="roster-task-toggle dala-trans ${isOpen ? 'is-open' : ''}" data-action="toggle-task" data-idx="${idx}" aria-expanded="${isOpen ? 'true' : 'false'}">
+            <span class="task-caret" aria-hidden="true">›</span>
             <span class="truncate">${escapeHtml(taskPreview || t(loc, 'taskToggleEmpty'))}</span>
           </div>
           <div class="collapse-wrap task-collapse-wrap ${isOpen ? 'is-open' : ''}" data-task-wrap="${idx}" aria-hidden="${isOpen ? 'false' : 'true'}">
             <div class="collapse-inner">
-              <textarea data-field="task" data-idx="${idx}" ${editable ? '' : 'disabled'} tabindex="${isOpen ? '0' : '-1'}">${escapeHtml(w.task || '')}</textarea>
+              <textarea class="roster-textarea" data-field="task" data-idx="${idx}" ${editable ? '' : 'disabled'} tabindex="${isOpen ? '0' : '-1'}">${escapeHtml(w.task || '')}</textarea>
             </div>
           </div>
         </div>
@@ -157,6 +172,23 @@ export function bindRosterInputs(
   container.querySelectorAll('[data-action="remove-worker"]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const idx = Number(btn.dataset.idx);
+      const w = draftWorkers[idx];
+      const hasTask = Boolean(w && String(w.task || '').trim().length > 0);
+      if (hasTask && btn.dataset.armed !== '1') {
+        btn.dataset.armed = '1';
+        btn.classList.add('is-armed');
+        btn.textContent = '?';
+        btn.title = t(dashboard?.settings?.locale, 'removeWorkerConfirmTitle');
+        setTimeout(() => {
+          if (btn.isConnected && btn.dataset.armed === '1') {
+            btn.dataset.armed = '0';
+            btn.classList.remove('is-armed');
+            btn.textContent = '×';
+            btn.title = t(dashboard?.settings?.locale, 'removeWorkerTitle');
+          }
+        }, 4000);
+        return;
+      }
       draftWorkers.splice(idx, 1);
       expandedTasks.clear();
       onRerender();

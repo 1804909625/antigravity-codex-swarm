@@ -18,11 +18,12 @@ export function isValidUuid(value) {
 }
 
 /**
- * Inspect whether a worktree exists and has uncommitted changes.
- * Runs `git -C <worktreePath> status --porcelain`.
+ * Inspect whether a worktree exists and has uncommitted changes OR unmerged commits ahead of main HEAD.
+ * Runs `git -C <worktreePath> status --porcelain` and (when repoRoot+branch are known)
+ * `git -C <repoRoot> rev-list --count HEAD..<branch>`.
  * Conservatively treats unreadable/erroring git directories as dirty so auto-reclaim never loses work.
  */
-export function inspectWorktreeState(worktreePath) {
+export function inspectWorktreeState(worktreePath, { repoRoot = null, branch = null } = {}) {
   if (!worktreePath) return { exists: false, dirty: false };
   try {
     if (!fs.existsSync(worktreePath)) {
@@ -38,11 +39,39 @@ export function inspectWorktreeState(worktreePath) {
     shell: false,
   });
   if (res.error || res.status !== 0) {
-    return { exists: true, dirty: true };
+    return { exists: true, dirty: true, reason: 'git_error' };
+  }
+  if (res.stdout && res.stdout.trim().length > 0) {
+    return { exists: true, dirty: true, reason: 'uncommitted' };
+  }
+  if (repoRoot && branch) {
+    try {
+      if (fs.existsSync(repoRoot)) {
+        const revRes = spawnSync(
+          'git',
+          ['-C', repoRoot, 'rev-list', '--count', `HEAD..${branch}`],
+          {
+            encoding: 'utf8',
+            timeout: 5000,
+            windowsHide: true,
+            shell: false,
+          },
+        );
+        if (!revRes.error && revRes.status === 0) {
+          const aheadCount = Number.parseInt(String(revRes.stdout || '').trim(), 10);
+          if (Number.isFinite(aheadCount) && aheadCount > 0) {
+            return { exists: true, dirty: true, reason: 'unmerged_commits', aheadCount };
+          }
+        }
+      }
+    } catch {
+      // Conservative fallback: if rev-list throws unexpectedly, keep worktree protected
+      return { exists: true, dirty: true, reason: 'rev_list_error' };
+    }
   }
   return {
     exists: true,
-    dirty: Boolean(res.stdout && res.stdout.trim().length > 0),
+    dirty: false,
   };
 }
 
@@ -231,7 +260,10 @@ export class CodexResourceReclaimer {
           reclaimableSessions++;
         }
         if (st.worktreePath && !st.worktreeReclaimedAt) {
-          const wt = inspectWorktreeState(st.worktreePath);
+          const wt = inspectWorktreeState(st.worktreePath, {
+            repoRoot: st.repoRoot,
+            branch: st.branch,
+          });
           if (wt.exists) {
             if (wt.dirty) {
               dirtyWorktrees++;
@@ -302,7 +334,7 @@ export class CodexResourceReclaimer {
     this.isRunning = true;
     const nowMs = this.nowFn();
     const nowIso = new Date(nowMs).toISOString();
-    const ttlHours = normalizeReclaimTtlHours(settings.reclaimTtlHours, 24);
+    const ttlHours = normalizeReclaimTtlHours(settings.reclaimTtlHours, 4);
     const workerCutoffMs = nowMs - ttlHours * 3600 * 1000;
     const planCutoffMs = nowMs - Math.max(ttlHours, 24) * 3600 * 1000;
     const skipDirty = forceDirtyWorktrees
@@ -407,9 +439,12 @@ export class CodexResourceReclaimer {
             }
           }
 
-          // Step B: Reclaim Worktree (protecting uncommitted changes unless forceDirtyWorktrees)
+          // Step B: Reclaim Worktree (protecting uncommitted changes & unmerged commits unless forceDirtyWorktrees)
           if (currentState.worktreePath && !currentState.worktreeReclaimedAt) {
-            const wt = inspectWorktreeState(currentState.worktreePath);
+            const wt = inspectWorktreeState(currentState.worktreePath, {
+              repoRoot: currentState.repoRoot,
+              branch: currentState.branch,
+            });
             if (!wt.exists) {
               if (currentState.repoRoot) reposToPrune.add(currentState.repoRoot);
               currentState = this.store.upsertWorkerState(plan.id, st.workerName, {

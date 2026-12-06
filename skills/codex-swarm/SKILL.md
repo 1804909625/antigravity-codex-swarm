@@ -9,8 +9,7 @@ description: >-
   isolation, and strict per-conversation isolation.
 disable-model-invocation: true
 metadata:
-  icon: hub
-  logo: ../../assets/logo.svg
+  logo: logo.svg
 ---
 
 # Codex Swarm Coordinator (`/codex-swarm`)
