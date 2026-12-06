@@ -14,9 +14,11 @@ import {
 import {
   DEFAULT_SETTINGS,
   normalizeShellEffort,
+  normalizeSlugList,
   parseNativeModelCatalog,
   parseNativeModelEntry,
   pickEffortForRole,
+  resolveAgentAllowedPool,
   resolveNativeShellModel,
   resolveWorkerDraft,
   validateWorkerName,
@@ -184,7 +186,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '1.4.0',
+    version: '1.5.0',
   });
 
   function getCatalog(includeHidden) {
@@ -234,6 +236,7 @@ export function createCodexSwarmServer({
       includeHidden: true,
     });
     const nativeCatalog = parseNativeModelCatalog(settings.nativeModelsSnapshot);
+    const effectiveAgentPool = resolveAgentAllowedPool(catalog, settings);
     const { activePlan, boundConversationId } = resolveScopedPlan({
       planId,
       conversationId,
@@ -244,6 +247,7 @@ export function createCodexSwarmServer({
       settings,
       catalog,
       nativeCatalog,
+      effectiveAgentAllowedModels: effectiveAgentPool.slugs,
       activePlan,
       workerStates,
       boundConversationId,
@@ -396,15 +400,48 @@ export function createCodexSwarmServer({
           content: [{ type: 'text', text: catalog.error }],
         };
       }
+      const fullCatalog = loadCodexCatalog({
+        cachePath: modelsCachePath,
+        includeHidden: true,
+      });
+      const effectiveAllowed = resolveAgentAllowedPool(
+        fullCatalog.ok ? fullCatalog : catalog,
+        settings,
+      );
 
       const lines = [
         `Local Codex models (client=${catalog.clientVersion || 'unknown'}, visible=${catalog.counts.visible}, hidden=${catalog.counts.hidden}):`,
         `Settings: approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, codex=${settings.defaultCodexModel} (effort=${settings.defaultCodexEffort}), nativeShell=${settings.defaultShellModel} (${settings.defaultShellEffort}), locale=${settings.locale}`,
-        '',
+        `Agent Allowed Pool (${effectiveAllowed.isCustom ? 'custom whitelist' : 'default: all visible'}): ${effectiveAllowed.slugs.join(', ')}`,
       ];
+      if (settings.modelSelectionMode === 'agent_auto') {
+        lines.push(
+          `Active Mode = agent_auto: you MUST ONLY select Codex worker models from [${effectiveAllowed.slugs.join(', ')}].`,
+        );
+      }
+      lines.push('');
+
+      const listedSlugs = new Set();
       for (const g of catalog.groups) {
         lines.push(`## ${g.name}`);
         for (const m of g.models) {
+          listedSlugs.add(m.slug);
+          const tiers = m.serviceTiers.length
+            ? ` | tiers: ${m.serviceTiers.map((t) => t.id).join(', ')}`
+            : '';
+          lines.push(
+            `- \`${m.slug}\` (${m.displayName}) — default=${m.defaultReasoningLevel} | efforts: ${m.supportedEfforts.join(', ')}${tiers}`,
+          );
+        }
+      }
+
+      // If user explicitly whitelisted any hidden models while includeHidden is false, surface their details too
+      const extraAllowedHidden = effectiveAllowed.models.filter(
+        (m) => !listedSlugs.has(m.slug),
+      );
+      if (extraAllowedHidden.length > 0) {
+        lines.push('## Whitelisted Hidden / Special Models');
+        for (const m of extraAllowedHidden) {
           const tiers = m.serviceTiers.length
             ? ` | tiers: ${m.serviceTiers.map((t) => t.id).join(', ')}`
             : '';
@@ -416,7 +453,11 @@ export function createCodexSwarmServer({
 
       return {
         content: [{ type: 'text', text: lines.join('\n') }],
-        structuredContent: { catalog, settings },
+        structuredContent: {
+          catalog,
+          settings,
+          effectiveAgentAllowedModels: effectiveAllowed.slugs,
+        },
       };
     },
   );
@@ -427,7 +468,7 @@ export function createCodexSwarmServer({
     {
       title: 'Get Codex Swarm Settings',
       description:
-        'Read persistent Codex Swarm settings (defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort including "auto", defaultShellModel, defaultShellEffort, locale, showHiddenModels, roleOverrides).',
+        'Read persistent Codex Swarm settings (defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort including "auto", agentAllowedModels, defaultShellModel, defaultShellEffort, locale, showHiddenModels, roleOverrides).',
       inputSchema: {},
     },
     async () => {
@@ -445,13 +486,15 @@ export function createCodexSwarmServer({
     {
       title: 'Update Codex Swarm Settings',
       description:
-        'Persist Codex Swarm settings including defaultApprovalMode ("confirm"|"auto"), modelSelectionMode ("global_fixed"|"agent_auto"), defaultCodexModel, defaultCodexEffort (concrete effort or "auto"), defaultCodexServiceTier, defaultShellModel, defaultShellEffort ("low"|"medium"|"high"|"extra"|"default"), locale ("zh-CN"|"en"), showHiddenModels, or roleOverrides.',
+        'Persist Codex Swarm settings including defaultApprovalMode ("confirm"|"auto"), modelSelectionMode ("global_fixed"|"agent_auto"), defaultCodexModel, defaultCodexEffort (concrete effort or "auto"), defaultCodexServiceTier, agentAllowedModels (non-empty Codex slug[] whitelist for agent_auto, or resetAgentAllowedModels: true), defaultShellModel, defaultShellEffort ("low"|"medium"|"high"|"extra"|"default"), locale ("zh-CN"|"en"), showHiddenModels, or roleOverrides.',
       inputSchema: {
         defaultApprovalMode: z.enum(['confirm', 'auto']).optional(),
         modelSelectionMode: z.enum(['global_fixed', 'agent_auto']).optional(),
         defaultCodexModel: z.string().optional(),
         defaultCodexEffort: z.string().optional(),
         defaultCodexServiceTier: z.string().optional(),
+        agentAllowedModels: z.array(z.string()).optional(),
+        resetAgentAllowedModels: z.boolean().optional(),
         defaultShellModel: z.string().optional(),
         defaultShellEffort: z.enum(['low', 'medium', 'high', 'extra', 'default']).optional(),
         locale: z.enum(['zh-CN', 'en']).optional(),
@@ -492,16 +535,80 @@ export function createCodexSwarmServer({
         patch.nativeModelsSnapshot = args.nativeModelsSnapshot;
       }
 
+      const needsFullCatalog =
+        args.defaultCodexModel !== undefined ||
+        args.defaultCodexEffort !== undefined ||
+        args.defaultCodexServiceTier !== undefined ||
+        args.agentAllowedModels !== undefined;
+      const fullCatalog = needsFullCatalog
+        ? loadCodexCatalog({
+            cachePath: modelsCachePath,
+            includeHidden: true,
+          })
+        : null;
+
+      if (args.resetAgentAllowedModels === true) {
+        patch.agentAllowedModels = [];
+      } else if (args.agentAllowedModels !== undefined) {
+        const dedupedRaw = normalizeSlugList(args.agentAllowedModels);
+        if (dedupedRaw.length === 0) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: 'agentAllowedModels must contain at least 1 Codex model (use resetAgentAllowedModels: true to reset to all visible models).',
+              },
+            ],
+          };
+        }
+        if (fullCatalog?.ok) {
+          const invalid = [];
+          const canonical = [];
+          const seenSlug = new Set();
+          for (const raw of dedupedRaw) {
+            const entry = findCodexModel(fullCatalog, raw);
+            if (!entry) {
+              invalid.push(raw);
+            } else if (!seenSlug.has(entry.slug)) {
+              seenSlug.add(entry.slug);
+              canonical.push(entry.slug);
+            }
+          }
+          if (invalid.length > 0) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text: `Unknown Codex model(s) in agentAllowedModels: ${invalid.join(', ')}`,
+                },
+              ],
+            };
+          }
+          if (canonical.length === 0) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text: 'agentAllowedModels must contain at least 1 valid Codex model.',
+                },
+              ],
+            };
+          }
+          patch.agentAllowedModels = canonical;
+        } else {
+          patch.agentAllowedModels = dedupedRaw;
+        }
+      }
+
       if (
         args.defaultCodexModel !== undefined ||
         args.defaultCodexEffort !== undefined ||
         args.defaultCodexServiceTier !== undefined
       ) {
-        const fullCatalog = loadCodexCatalog({
-          cachePath: modelsCachePath,
-          includeHidden: true,
-        });
-        if (fullCatalog.ok) {
+        if (fullCatalog?.ok) {
           const check = validateCodexSelection(fullCatalog, {
             model: args.defaultCodexModel || current.defaultCodexModel,
             reasoningEffort:
@@ -532,14 +639,24 @@ export function createCodexSwarmServer({
 
       const updated = store.updateSettings(patch);
       const nativeCatalog = parseNativeModelCatalog(updated.nativeModelsSnapshot);
+      const effectiveCatalog =
+        fullCatalog ||
+        loadCodexCatalog({ cachePath: modelsCachePath, includeHidden: true });
+      const effectiveAgentAllowedModels = effectiveCatalog.ok
+        ? resolveAgentAllowedPool(effectiveCatalog, updated).slugs
+        : updated.agentAllowedModels;
       return {
         content: [
           {
             type: 'text',
-            text: `Settings updated: approval=${updated.defaultApprovalMode}, selection=${updated.modelSelectionMode}, codex=${updated.defaultCodexModel} (${updated.defaultCodexEffort}), shell=${updated.defaultShellModel} (${updated.defaultShellEffort}), locale=${updated.locale}.`,
+            text: `Settings updated: approval=${updated.defaultApprovalMode}, selection=${updated.modelSelectionMode}, codex=${updated.defaultCodexModel} (${updated.defaultCodexEffort}), agentPool=${updated.agentAllowedModels.length ? updated.agentAllowedModels.join(',') : 'all-visible'}, shell=${updated.defaultShellModel} (${updated.defaultShellEffort}), locale=${updated.locale}.`,
           },
         ],
-        structuredContent: { settings: updated, nativeCatalog },
+        structuredContent: {
+          settings: updated,
+          nativeCatalog,
+          effectiveAgentAllowedModels,
+        },
       };
     },
   );

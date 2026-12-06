@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_SETTINGS, normalizeShellEffort } from './router.mjs';
+import {
+  DEFAULT_SETTINGS,
+  normalizeShellEffort,
+  normalizeSlugList,
+} from './router.mjs';
 
 export function resolveDataDir(explicitDir) {
   if (explicitDir && String(explicitDir).trim()) {
@@ -85,6 +89,7 @@ export class CodexSwarmStore {
         ...(DEFAULT_SETTINGS.roleOverrides || {}),
         ...(saved?.roleOverrides || {}),
       },
+      agentAllowedModels: normalizeSlugList(saved?.agentAllowedModels),
       nativeModelsSnapshot: Array.isArray(saved?.nativeModelsSnapshot)
         ? saved.nativeModelsSnapshot
         : [],
@@ -115,6 +120,10 @@ export class CodexSwarmStore {
         patch.roleOverrides !== undefined
           ? patch.roleOverrides
           : current.roleOverrides,
+      agentAllowedModels:
+        patch.agentAllowedModels !== undefined
+          ? normalizeSlugList(patch.agentAllowedModels)
+          : current.agentAllowedModels,
       nativeModelsSnapshot:
         patch.nativeModelsSnapshot !== undefined
           ? patch.nativeModelsSnapshot

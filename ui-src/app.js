@@ -11,7 +11,7 @@ import {
 } from './i18n.js';
 import { applyThemeToDocument } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '1.4.0' }, {});
+const app = new App({ name: 'Codex Swarm', version: '1.5.0' }, {});
 
 const FALLBACK_NATIVE_MODELS = [
   { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'extra'], hasEfforts: true },
@@ -120,16 +120,16 @@ function mountShellOnce() {
       <div class="policy-card">
         <div class="policy-row">
           <span class="policy-label" id="lbl-approval-mode"></span>
-          <div class="seg" role="group">
-            <button type="button" class="seg-btn active" data-approval="confirm" data-busy-lock="1" id="btn-approval-confirm"></button>
-            <button type="button" class="seg-btn" data-approval="auto" data-busy-lock="1" id="btn-approval-auto"></button>
+          <div class="seg" role="radiogroup" aria-labelledby="lbl-approval-mode">
+            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-approval="confirm" data-busy-lock="1" id="btn-approval-confirm"></button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-approval="auto" data-busy-lock="1" id="btn-approval-auto"></button>
           </div>
         </div>
         <div class="policy-row">
           <span class="policy-label" id="lbl-selection-mode"></span>
-          <div class="seg" role="group">
-            <button type="button" class="seg-btn active" data-selection="global_fixed" data-busy-lock="1" id="btn-selection-global"></button>
-            <button type="button" class="seg-btn" data-selection="agent_auto" data-busy-lock="1" id="btn-selection-agent"></button>
+          <div class="seg" role="radiogroup" aria-labelledby="lbl-selection-mode">
+            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-selection="global_fixed" data-busy-lock="1" id="btn-selection-global"></button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-selection="agent_auto" data-busy-lock="1" id="btn-selection-agent"></button>
           </div>
         </div>
       </div>
@@ -137,9 +137,9 @@ function mountShellOnce() {
       <div class="toast" id="toast-slot" hidden></div>
 
       <div class="tabs-row">
-        <div class="subtabs">
-          <button type="button" class="subtab-btn active" data-tab="models" id="tab-models-btn"></button>
-          <button type="button" class="subtab-btn" data-tab="swarm" id="tab-workers-btn"></button>
+        <div class="subtabs" role="tablist">
+          <button type="button" class="subtab-btn active" role="tab" aria-selected="true" data-tab="models" id="tab-models-btn"></button>
+          <button type="button" class="subtab-btn" role="tab" aria-selected="false" data-tab="swarm" id="tab-workers-btn"></button>
         </div>
         <span class="tiny mono" id="active-default-readout"></span>
       </div>
@@ -147,6 +147,13 @@ function mountShellOnce() {
       <div id="view-models">
         <div class="surface empty-box" id="models-empty"></div>
         <div class="surface" id="models-surface" hidden>
+          <div class="agent-pool-bar" id="agent-pool-bar" hidden>
+            <div class="agent-pool-top">
+              <span class="agent-pool-count" id="agent-pool-count"></span>
+              <button type="button" class="btn btn-xs" id="btn-select-all-visible" data-busy-lock="1"></button>
+            </div>
+            <div class="tiny agent-pool-hint" id="agent-pool-hint"></div>
+          </div>
           <div id="models-groups-list"></div>
         </div>
 
@@ -221,6 +228,10 @@ function mountShellOnce() {
   dom.viewSwarm = document.getElementById('view-swarm');
   dom.modelsEmpty = document.getElementById('models-empty');
   dom.modelsSurface = document.getElementById('models-surface');
+  dom.agentPoolBar = document.getElementById('agent-pool-bar');
+  dom.agentPoolCount = document.getElementById('agent-pool-count');
+  dom.btnSelectAllVisible = document.getElementById('btn-select-all-visible');
+  dom.agentPoolHint = document.getElementById('agent-pool-hint');
   dom.modelsGroupsList = document.getElementById('models-groups-list');
   dom.shellCard = document.getElementById('shell-card');
   dom.shellCardTitle = document.getElementById('shell-card-title');
@@ -356,14 +367,82 @@ function mountShellOnce() {
     );
   });
 
-  // Event delegation on single-group models list
+  // Select all visible Codex models into agentAllowedModels
+  dom.btnSelectAllVisible.addEventListener('click', () => {
+    if (state.busy || !state.dashboard) return;
+    const allGroups = state.dashboard.catalog?.groups || [];
+    const visibleGroup = allGroups.find((g) => !g.hidden);
+    const visibleSlugs = (visibleGroup?.models || []).map((m) => m.slug);
+    if (!visibleSlugs.length) return;
+    saveSettingsPatch({ agentAllowedModels: visibleSlugs }, (loc) =>
+      t(loc, 'toastAgentAllVisible', { count: visibleSlugs.length }),
+    );
+  });
+
+  // Event delegation on single-group & hidden-group models list (full-row click + effort pills)
+  const handleModelRowActivation = (row) => {
+    if (!row || state.busy || !state.dashboard) return;
+    const slug = row.dataset.modelSlug;
+    if (!slug) return;
+    const s = state.dashboard.settings || {};
+    const selectionMode =
+      s.modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
+
+    if (selectionMode === 'global_fixed') {
+      const m = findCatalogModelBySlug(slug);
+      if (!m) return;
+      const currentEff = s.defaultCodexEffort || 'high';
+      const pickEff =
+        currentEff === 'auto'
+          ? 'auto'
+          : m.supportedEfforts.includes(currentEff)
+            ? currentEff
+            : m.supportedEfforts.includes('high')
+              ? 'high'
+              : m.defaultReasoningLevel || m.supportedEfforts[0] || 'high';
+      saveSettingsPatch(
+        { defaultCodexModel: slug, defaultCodexEffort: pickEff },
+        (loc) =>
+          t(loc, 'toastDefaultSaved', {
+            model: slug,
+            effort: formatEffortLabel(loc, pickEff),
+          }),
+      );
+      return;
+    }
+
+    // agent_auto multi-select toggle
+    const { slugs: currentSlugs } = getEffectiveAgentAllowedSet();
+    const currentSet = new Set(currentSlugs);
+    if (currentSet.has(slug)) {
+      if (currentSlugs.length <= 1) {
+        showToast(t(getLocale(), 'toastAgentMinOne'), true);
+        return;
+      }
+      const nextSlugs = currentSlugs.filter((x) => x !== slug);
+      saveSettingsPatch({ agentAllowedModels: nextSlugs }, (loc) =>
+        t(loc, 'toastAgentPoolSaved', { count: nextSlugs.length }),
+      );
+    } else {
+      const allModels = state.dashboard.catalog?.allModels || [];
+      const nextSet = new Set([...currentSlugs, slug]);
+      const orderedNext = allModels
+        .map((m) => m.slug)
+        .filter((x) => nextSet.has(x));
+      if (!orderedNext.includes(slug)) orderedNext.push(slug);
+      saveSettingsPatch({ agentAllowedModels: orderedNext }, (loc) =>
+        t(loc, 'toastAgentPoolSaved', { count: orderedNext.length }),
+      );
+    }
+  };
+
   dom.modelsGroupsList.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-action]');
-    if (!btn || state.busy) return;
-    const action = btn.dataset.action;
-    const slug = btn.dataset.slug;
-    const effort = btn.dataset.effort;
-    if (action === 'pick-effort' || action === 'use-default') {
+    if (state.busy) return;
+    const effBtn = e.target.closest('button[data-action="pick-effort"]');
+    if (effBtn && !effBtn.disabled && !effBtn.classList.contains('is-readonly')) {
+      e.stopPropagation();
+      const slug = effBtn.dataset.slug;
+      const effort = effBtn.dataset.effort;
       saveSettingsPatch(
         { defaultCodexModel: slug, defaultCodexEffort: effort },
         (loc) =>
@@ -372,6 +451,21 @@ function mountShellOnce() {
             effort: formatEffortLabel(loc, effort),
           }),
       );
+      return;
+    }
+    const row = e.target.closest('.model-row');
+    if (row) {
+      handleModelRowActivation(row);
+    }
+  });
+
+  dom.modelsGroupsList.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target.closest('button[data-action="pick-effort"]')) return;
+    const row = e.target.closest('.model-row');
+    if (row && e.target === row) {
+      e.preventDefault();
+      handleModelRowActivation(row);
     }
   });
 
@@ -426,10 +520,36 @@ function patchStaticI18n() {
   dom.swarmEmptyHint.textContent = t(loc, 'workersEmptyHint');
 }
 
+function findCatalogModelBySlug(slug) {
+  const all = state.dashboard?.catalog?.allModels || [];
+  return all.find((m) => m.slug === slug) || null;
+}
+
+function getEffectiveAgentAllowedSet() {
+  const allModels = state.dashboard?.catalog?.allModels || [];
+  const allGroups = state.dashboard?.catalog?.groups || [];
+  const visibleModels = allGroups.find((g) => !g.hidden)?.models || [];
+  const allSlugSet = new Set(allModels.map((m) => m.slug));
+  const saved = Array.isArray(state.dashboard?.settings?.agentAllowedModels)
+    ? state.dashboard.settings.agentAllowedModels.filter((x) => allSlugSet.has(x))
+    : [];
+
+  let slugs;
+  if (saved.length > 0) {
+    const savedSet = new Set(saved);
+    slugs = allModels.map((m) => m.slug).filter((x) => savedSet.has(x));
+  } else {
+    slugs = (visibleModels.length ? visibleModels : allModels).map((m) => m.slug);
+  }
+  return { slugs, set: new Set(slugs), visibleCount: visibleModels.length };
+}
+
 function patchTabVisibility() {
   if (!state.mounted) return;
   dom.shell.querySelectorAll('[data-tab]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.tab === state.tab);
+    const active = btn.dataset.tab === state.tab;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
   });
   dom.viewModels.hidden = state.tab !== 'models';
   dom.viewSwarm.hidden = state.tab !== 'swarm';
@@ -443,14 +563,25 @@ function patchPolicyAndShell() {
   const selection = s.modelSelectionMode || 'global_fixed';
 
   dom.shell.querySelectorAll('[data-approval]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.approval === approval);
+    const active = btn.dataset.approval === approval;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
   });
   dom.shell.querySelectorAll('[data-selection]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.selection === selection);
+    const active = btn.dataset.selection === selection;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
   });
 
-  const effLabel = formatEffortLabel(loc, s.defaultCodexEffort || 'high');
-  dom.activeDefaultReadout.textContent = `${s.defaultCodexModel || 'gpt-6.2-sol'} · ${effLabel}`;
+  if (selection === 'agent_auto') {
+    const { slugs } = getEffectiveAgentAllowedSet();
+    dom.activeDefaultReadout.textContent = t(loc, 'readoutAgentAuto', {
+      count: slugs.length,
+    });
+  } else {
+    const effLabel = formatEffortLabel(loc, s.defaultCodexEffort || 'high');
+    dom.activeDefaultReadout.textContent = `${s.defaultCodexModel || 'gpt-6.2-sol'} · ${effLabel}`;
+  }
 
   // Incrementally patch linked Native Relay Shell Model + Effort dropdowns
   const curModelName = s.defaultShellModel || 'Gemini 4 Hydrogen';
@@ -553,9 +684,44 @@ function patchModelsIncremental() {
   dom.modelsEmpty.hidden = true;
   dom.modelsSurface.hidden = false;
 
+  const isAgentMode = s.modelSelectionMode === 'agent_auto';
   const visibleGroup = allGroups.find((g) => !g.hidden);
   const hiddenGroup = allGroups.find((g) => g.hidden);
   const orderedGroups = [visibleGroup, hiddenGroup].filter(Boolean);
+  const { set: allowedSet, slugs: allowedSlugs, visibleCount } =
+    getEffectiveAgentAllowedSet();
+
+  // Agent Auto mode pool bar (shown ONLY in agent_auto mode)
+  dom.agentPoolBar.hidden = !isAgentMode;
+  if (isAgentMode) {
+    const visibleModels = visibleGroup?.models || [];
+    const hiddenModels = hiddenGroup?.models || [];
+    const visSelected = visibleModels.filter((m) => allowedSet.has(m.slug)).length;
+    const hidSelected = hiddenModels.filter((m) => allowedSet.has(m.slug)).length;
+    const countLabel =
+      hidSelected > 0
+        ? t(loc, 'agentPoolCountWithHidden', {
+            selected: allowedSlugs.length,
+            visibleSelected: visSelected,
+            total: visibleCount,
+            hidden: hidSelected,
+          })
+        : t(loc, 'agentPoolCount', {
+            selected: visSelected,
+            total: visibleCount,
+          });
+    if (dom.agentPoolCount.textContent !== countLabel) {
+      dom.agentPoolCount.textContent = countLabel;
+    }
+    const selectAllText = t(loc, 'agentSelectAllVisible');
+    if (dom.btnSelectAllVisible.textContent !== selectAllText) {
+      dom.btnSelectAllVisible.textContent = selectAllText;
+    }
+    const hintText = t(loc, 'agentPoolHint');
+    if (dom.agentPoolHint.textContent !== hintText) {
+      dom.agentPoolHint.textContent = hintText;
+    }
+  }
 
   const existingGroups = new Map();
   for (const el of dom.modelsGroupsList.children) {
@@ -588,10 +754,18 @@ function patchModelsIncremental() {
     if (titleEl.textContent !== titleText) titleEl.textContent = titleText;
 
     const countEl = details.querySelector('.group-count-chip');
-    const countText = String(g.models.length);
+    const selectedInGroup = isAgentMode
+      ? g.models.filter((m) => allowedSet.has(m.slug)).length
+      : 0;
+    const countText =
+      isAgentMode && (!g.hidden || selectedInGroup > 0)
+        ? `${selectedInGroup}/${g.models.length}`
+        : String(g.models.length);
     if (countEl.textContent !== countText) countEl.textContent = countText;
+    countEl.classList.toggle('ok', isAgentMode && selectedInGroup > 0);
 
     const rowsHost = details.querySelector('.group-rows');
+    rowsHost.setAttribute('role', isAgentMode ? 'group' : 'radiogroup');
     const existingRows = new Map();
     for (const row of rowsHost.children) {
       if (row.dataset?.modelSlug) existingRows.set(row.dataset.modelSlug, row);
@@ -602,84 +776,102 @@ function patchModelsIncremental() {
     for (const m of g.models) {
       keepSlugs.add(m.slug);
       const isDef = m.slug === s.defaultCodexModel;
+      const isAllowed = allowedSet.has(m.slug);
+      const isChecked = isAgentMode ? isAllowed : isDef;
       const currentEff = s.defaultCodexEffort || 'high';
-      const pickEff =
-        currentEff === 'auto'
-          ? 'auto'
-          : m.supportedEfforts.includes(currentEff)
-            ? currentEff
-            : m.supportedEfforts.includes('high')
-              ? 'high'
-              : m.defaultReasoningLevel;
 
       let row = existingRows.get(m.slug);
       if (!row) {
         row = document.createElement('div');
         row.className = 'model-row';
         row.dataset.modelSlug = m.slug;
+        row.tabIndex = 0;
         row.innerHTML = `
           <div class="model-row-info">
             <div class="row-left">
-              <button type="button" class="model-name-btn" data-action="use-default"></button>
+              <span class="model-name-text"></span>
               <span class="tiny mono model-slug-text"></span>
-              <span class="chip accent default-chip" hidden></span>
             </div>
             <div class="effort-strip"></div>
           </div>
-          <div class="topbar-right row-actions">
-            <button type="button" class="btn btn-xs btn-set-def" data-action="use-default"></button>
-          </div>
+          <span class="check-badge" aria-hidden="true"><span class="check-mark">✓</span></span>
         `;
         rowsHost.appendChild(row);
       }
 
-      row.classList.toggle('is-default', isDef);
+      row.classList.toggle('is-selected', isChecked);
+      row.setAttribute('role', isAgentMode ? 'checkbox' : 'radio');
+      row.setAttribute('aria-checked', isChecked ? 'true' : 'false');
+      row.title = isAgentMode
+        ? t(loc, 'rowToggleAgentTitle', { model: m.displayName })
+        : t(loc, 'rowSelectGlobalTitle', { model: m.displayName });
 
-      const nameBtn = row.querySelector('.model-name-btn');
-      if (nameBtn.textContent !== m.displayName) nameBtn.textContent = m.displayName;
-      nameBtn.title = t(loc, 'setDefaultModelTitle');
-      nameBtn.dataset.slug = m.slug;
-      nameBtn.dataset.effort = pickEff;
+      const nameSpan = row.querySelector('.model-name-text');
+      if (nameSpan.textContent !== m.displayName) nameSpan.textContent = m.displayName;
 
       const slugSpan = row.querySelector('.model-slug-text');
       if (slugSpan.textContent !== m.slug) slugSpan.textContent = m.slug;
 
-      const defChip = row.querySelector('.default-chip');
-      defChip.hidden = !isDef;
-      const defChipText = t(loc, 'currentDefault');
-      if (defChip.textContent !== defChipText) defChip.textContent = defChipText;
+      const checkBadge = row.querySelector('.check-badge');
+      checkBadge.classList.toggle('is-radio', !isAgentMode);
+      checkBadge.classList.toggle('is-checkbox', isAgentMode);
+      checkBadge.classList.toggle('checked', isChecked);
 
-      const defBtn = row.querySelector('.btn-set-def');
-      defBtn.hidden = isDef;
-      const defBtnText = t(loc, 'setDefaultBtn');
-      if (defBtn.textContent !== defBtnText) defBtn.textContent = defBtnText;
-      defBtn.dataset.slug = m.slug;
-      defBtn.dataset.effort = pickEff;
-
-      // Effort buttons: [auto] + model's concrete supported efforts
-      const allEffortKeys = ['auto', ...m.supportedEfforts];
+      // Effort strip:
+      // - global_fixed: clickable radio pills [auto] + supported efforts (unified green check)
+      // - agent_auto: muted readonly capability tags (supported efforts only, no auto pill)
+      const allEffortKeys = isAgentMode
+        ? m.supportedEfforts
+        : ['auto', ...m.supportedEfforts];
       const strip = row.querySelector('.effort-strip');
+      strip.setAttribute('role', isAgentMode ? 'presentation' : 'radiogroup');
       const existingEffBtns = new Map();
       for (const eb of strip.children) {
         if (eb.dataset?.effort) existingEffBtns.set(eb.dataset.effort, eb);
       }
       const keepEffs = new Set();
+      let prevNode = null;
       for (const eff of allEffortKeys) {
         keepEffs.add(eff);
         let eb = existingEffBtns.get(eff);
         if (!eb) {
           eb = document.createElement('button');
           eb.type = 'button';
-          eb.className = eff === 'auto' ? 'effort-tag auto-pill' : 'effort-tag';
           eb.dataset.action = 'pick-effort';
+          eb.dataset.busyLock = '1';
           eb.dataset.slug = m.slug;
           eb.dataset.effort = eff;
-          strip.appendChild(eb);
+          if (prevNode && prevNode.nextSibling) {
+            strip.insertBefore(eb, prevNode.nextSibling);
+          } else if (!prevNode && strip.firstChild) {
+            strip.insertBefore(eb, strip.firstChild);
+          } else {
+            strip.appendChild(eb);
+          }
         }
+        prevNode = eb;
+
         const label = formatEffortLabel(loc, eff);
         if (eb.textContent !== label) eb.textContent = label;
-        eb.title = t(loc, 'pickEffortTitle', { model: m.displayName, effort: label });
-        eb.classList.toggle('active', isDef && eff === currentEff);
+        const isActiveEff = !isAgentMode && isDef && eff === currentEff;
+        eb.className = isAgentMode
+          ? 'effort-tag is-readonly'
+          : `effort-tag${eff === 'auto' ? ' auto-pill' : ''}${isActiveEff ? ' active' : ''}`;
+        eb.dataset.lockedDisabled = isAgentMode ? '1' : '0';
+        eb.disabled = isAgentMode || state.busy;
+        eb.tabIndex = isAgentMode ? -1 : 0;
+        if (isAgentMode) {
+          eb.removeAttribute('role');
+          eb.removeAttribute('aria-checked');
+          eb.removeAttribute('title');
+        } else {
+          eb.setAttribute('role', 'radio');
+          eb.setAttribute('aria-checked', isActiveEff ? 'true' : 'false');
+          eb.title = t(loc, 'pickEffortTitle', {
+            model: m.displayName,
+            effort: label,
+          });
+        }
       }
       for (const [eff, eb] of existingEffBtns) {
         if (!keepEffs.has(eff)) eb.remove();
@@ -906,6 +1098,10 @@ async function saveSettingsPatch(patch, okMsgBuilder) {
       state.dashboard.settings = res.structuredContent.settings;
       if (res.structuredContent.nativeCatalog) {
         state.dashboard.nativeCatalog = res.structuredContent.nativeCatalog;
+      }
+      if (res.structuredContent.effectiveAgentAllowedModels) {
+        state.dashboard.effectiveAgentAllowedModels =
+          res.structuredContent.effectiveAgentAllowedModels;
       }
       // Incremental in-place update — ZERO full redraw!
       patchStaticI18n();

@@ -1,4 +1,4 @@
-/* Smoked Obsidian & Daylight Crystal optical tokens (v1.4.0) */
+/* Smoked Obsidian & Daylight Crystal optical tokens (v1.5.0) */
 :root {
   color-scheme: dark;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -35,7 +35,8 @@
   --accent-fg: #ffffff;
 
   --ok: #50a37b;
-  --ok-soft: rgba(80, 163, 123, 0.15);
+  --ok-soft: rgba(80, 163, 123, 0.16);
+  --ok-border: rgba(80, 163, 123, 0.46);
   --warn: #f2b84b;
   --warn-soft: rgba(242, 184, 75, 0.14);
   --danger: #e5534b;
@@ -79,7 +80,8 @@ body[data-theme="light"] {
   --accent-fg: #ffffff;
 
   --ok: #059669;
-  --ok-soft: rgba(5, 150, 105, 0.11);
+  --ok-soft: rgba(5, 150, 105, 0.12);
+  --ok-border: rgba(5, 150, 105, 0.42);
   --warn: #d97706;
   --warn-soft: rgba(217, 119, 6, 0.12);
   --danger: #dc2626;
@@ -222,8 +224,8 @@ body {
 
 .seg-btn {
   height: 24px;
-  padding: 0 11px;
-  border: 0;
+  padding: 0 10px;
+  border: 1px solid transparent;
   border-radius: 5px;
   background: transparent;
   color: var(--fg-3);
@@ -232,15 +234,26 @@ body {
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 130ms ease, color 130ms ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  transition: background-color 130ms ease, color 130ms ease, border-color 130ms ease;
 }
 
 .seg-btn:hover:not(:disabled) { color: var(--fg); }
 .seg-btn.active {
-  background: var(--control);
-  color: var(--fg);
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
   font-weight: 600;
-  box-shadow: var(--specular), 0 1px 3px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--specular), 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+.seg-btn.active::before {
+  content: '✓';
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .icon-btn {
@@ -724,39 +737,114 @@ details.group-acc > summary {
 details.group-acc > summary::-webkit-details-marker { display: none; }
 details.group-acc > summary:hover { background: var(--card-hover); }
 
+/* Agent Auto Candidate Pool Bar */
+.agent-pool-bar {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-1);
+  background: linear-gradient(90deg, var(--ok-soft), transparent 80%), var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agent-pool-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agent-pool-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ok);
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-pool-hint {
+  line-height: 1.4;
+}
+
 .model-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   padding: 9px 12px 9px 14px;
   border-top: 1px solid var(--border-1);
   background: var(--well);
-  transition: background-color 120ms ease;
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+  transition: background-color 130ms ease, border-color 130ms ease;
 }
 .model-row:hover { background: var(--card-hover); }
-.model-row.is-default {
-  background: linear-gradient(90deg, var(--accent-soft), transparent 72%), var(--well);
+.model-row:focus-visible {
+  box-shadow: inset 0 0 0 1.5px var(--ok-border);
+}
+.model-row.is-selected {
+  background: linear-gradient(90deg, var(--ok-soft), transparent 76%), var(--well);
+}
+.model-row.is-selected:hover {
+  background: linear-gradient(90deg, var(--ok-soft), transparent 68%), var(--card-hover);
 }
 .model-row-info {
   min-width: 0;
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-.model-name-btn {
-  border: 0;
-  background: transparent;
-  padding: 0;
-  margin: 0;
+.model-name-text {
   color: var(--fg);
-  font-family: inherit;
   font-size: 13px;
   font-weight: 600;
-  cursor: pointer;
-  text-align: left;
+  line-height: 1.3;
 }
-.model-name-btn:hover { color: var(--accent); }
+.model-row.is-selected .model-name-text {
+  color: var(--fg);
+}
+
+/* Unified Green Check Indicator (Circle for Radio / Rounded Square for Checkbox) */
+.check-badge {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid var(--border-2);
+  background: rgba(255, 255, 255, 0.02);
+  color: transparent;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+}
+.check-badge.is-radio {
+  border-radius: var(--r-pill);
+}
+.check-badge.is-checkbox {
+  border-radius: 6px;
+}
+.model-row:hover .check-badge:not(.checked) {
+  border-color: var(--ok-border);
+}
+.check-badge.checked {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
+  box-shadow: 0 0 0 1px var(--ok-soft), var(--specular);
+}
+.check-mark {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  opacity: 0;
+  transform: scale(0.7);
+  transition: opacity 120ms ease, transform 140ms var(--ease-out);
+}
+.check-badge.checked .check-mark {
+  opacity: 1;
+  transform: scale(1);
+}
 
 .effort-strip {
   display: flex;
@@ -776,9 +864,12 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   background: var(--control);
   color: var(--fg-2);
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
 }
-.effort-tag:hover {
+.effort-tag:hover:not(:disabled):not(.is-readonly) {
   color: var(--fg);
   border-color: var(--border-2);
   background: var(--card-hover);
@@ -791,10 +882,24 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   color: var(--fg);
 }
 .effort-tag.active {
-  color: var(--accent);
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
   font-weight: 600;
+}
+.effort-tag.active::before {
+  content: '✓';
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+.effort-tag.is-readonly {
+  pointer-events: none;
+  cursor: pointer;
+  opacity: 0.62;
+  background: transparent;
+  border-color: var(--border-1);
+  color: var(--fg-3);
 }
 
 /* Inline Conversation Approval Card */

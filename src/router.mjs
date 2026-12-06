@@ -68,6 +68,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   defaultCodexModel: 'gpt-6.2-sol',
   defaultCodexEffort: 'high', // concrete effort or 'auto' (Agent Auto effort)
   defaultCodexServiceTier: 'default',
+  agentAllowedModels: [], // empty = all visible models; non-empty = explicit slug[] whitelist for agent_auto
   defaultShellModel: 'Gemini 4 Hydrogen',
   defaultShellEffort: 'low', // 'low' | 'medium' | 'high' | 'extra' | 'default'
   locale: 'zh-CN', // 'zh-CN' | 'en'
@@ -76,6 +77,60 @@ export const DEFAULT_SETTINGS = Object.freeze({
   roleOverrides: {},
   nativeModelsSnapshot: [],
 });
+
+export function normalizeSlugList(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of list) {
+    const clean = String(raw || '').trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+/**
+ * Compute the active Codex candidate pool for agent_auto mode.
+ * - If settings.agentAllowedModels is non-empty, keep valid models matching those slugs
+ *   (ordered by catalog newest-first order).
+ * - If settings.agentAllowedModels is empty (or none exist in cache), fall back to all visible models.
+ */
+export function resolveAgentAllowedPool(catalog, settings = DEFAULT_SETTINGS) {
+  const allModels =
+    Array.isArray(catalog?.allModels) && catalog.allModels.length > 0
+      ? catalog.allModels
+      : Array.isArray(catalog?.models)
+        ? catalog.models
+        : [];
+  const visible = allModels.filter((m) => m.visibility === 'list');
+  const defaultPool = visible.length ? visible : allModels;
+  const configured = normalizeSlugList(settings?.agentAllowedModels);
+
+  if (configured.length > 0 && allModels.length > 0) {
+    const matchedSlugs = new Set();
+    for (const raw of configured) {
+      const entry = findCodexModel(catalog, raw);
+      if (entry) matchedSlugs.add(entry.slug);
+    }
+    const orderedAllowed = allModels.filter((m) => matchedSlugs.has(m.slug));
+    if (orderedAllowed.length > 0) {
+      return {
+        isCustom: true,
+        models: orderedAllowed,
+        slugs: orderedAllowed.map((m) => m.slug),
+      };
+    }
+  }
+
+  return {
+    isCustom: false,
+    models: defaultPool,
+    slugs: defaultPool.map((m) => m.slug),
+  };
+}
 
 export function normalizeShellEffort(raw, fallback = DEFAULT_SETTINGS.defaultShellEffort) {
   const s = String(raw || '').trim().toLowerCase();
@@ -381,17 +436,27 @@ export function pickEffortForRole(
 
 export function pickAutoCodexModel(
   catalog,
-  { role = 'coder', complexity = 'medium', settings = DEFAULT_SETTINGS } = {},
+  { role = 'coder', complexity = 'medium', settings = DEFAULT_SETTINGS, allowedModels = null } = {},
 ) {
   const mergedSettings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
   const roleKey = String(role || 'coder').trim().toLowerCase();
   const compKey = String(complexity || 'medium').trim().toLowerCase();
 
-  // 1. Honor explicit user role override if configured and valid
+  const allowedInfo = Array.isArray(allowedModels) && allowedModels.length > 0
+    ? {
+        isCustom: true,
+        models: allowedModels,
+        slugs: allowedModels.map((m) => m.slug),
+      }
+    : resolveAgentAllowedPool(catalog, mergedSettings);
+  const pool = allowedInfo.models;
+  const allowedSlugSet = new Set(allowedInfo.slugs);
+
+  // 1. Honor explicit user role override ONLY if valid and within active allowed pool
   const override = mergedSettings.roleOverrides?.[roleKey];
   if (override && override.provider !== 'native' && override.model) {
     const ovEntry = findCodexModel(catalog, override.model);
-    if (ovEntry) {
+    if (ovEntry && (!allowedSlugSet.size || allowedSlugSet.has(ovEntry.slug))) {
       const ovEffort =
         override.reasoningEffort && override.reasoningEffort !== AUTO_EFFORT
           ? pickNearestEffort(ovEntry, override.reasoningEffort)
@@ -410,8 +475,6 @@ export function pickAutoCodexModel(
     }
   }
 
-  const visible = (catalog?.models || []).filter((m) => m.visibility === 'list');
-  const pool = visible.length ? visible : catalog?.allModels || [];
   if (!pool.length) {
     const fallbackEff =
       mergedSettings.defaultCodexEffort && mergedSettings.defaultCodexEffort !== AUTO_EFFORT
@@ -427,8 +490,11 @@ export function pickAutoCodexModel(
     };
   }
 
+  const configuredDefault = findCodexModel(catalog, mergedSettings.defaultCodexModel);
   const defaultEntry =
-    findCodexModel(catalog, mergedSettings.defaultCodexModel) || pool[0];
+    configuredDefault && allowedSlugSet.has(configuredDefault.slug)
+      ? configuredDefault
+      : pool[0];
   const astraEntry = findModelByFamilyKeyword(pool, 'astra');
   const terraEntry = findModelByFamilyKeyword(pool, 'terra');
   const lunaEntry = findModelByFamilyKeyword(pool, 'luna');
@@ -618,65 +684,160 @@ export function resolveWorkerDraft(
   }
 
   // agent_auto mode OR explicit manual override from user editing approval card
+  const allowedPoolInfo = !respectManualOverride
+    ? resolveAgentAllowedPool(catalog, mergedSettings)
+    : null;
+  const allowedSlugSet = allowedPoolInfo
+    ? new Set(allowedPoolInfo.slugs)
+    : null;
+
   if (draft.model) {
     const modelEntry = findCodexModel(catalog, draft.model);
-    if (!modelEntry) {
-      const available = (catalog?.models || []).map((m) => m.slug).join(', ');
+
+    // Manual user edits from approval card validate strictly against full catalog (bypass whitelist)
+    if (respectManualOverride) {
+      if (!modelEntry) {
+        const available = (catalog?.models || []).map((m) => m.slug).join(', ');
+        return {
+          ok: false,
+          errors: [
+            `Unknown Codex model "${draft.model}". Available local Codex models: ${available || '(none)'}`,
+          ],
+        };
+      }
+
+      const rawEff = String(
+        draft.reasoningEffort || mergedSettings.defaultCodexEffort || '',
+      )
+        .trim()
+        .toLowerCase();
+      const concreteEffort =
+        !rawEff || rawEff === AUTO_EFFORT
+          ? pickEffortForRole(modelEntry, { role, complexity })
+          : rawEff;
+
+      const validated = validateCodexSelection(catalog, {
+        model: modelEntry.slug,
+        reasoningEffort: concreteEffort,
+        serviceTier: draft.serviceTier || mergedSettings.defaultCodexServiceTier,
+        allowAutoEffort: false,
+      });
+      if (!validated.ok) {
+        return { ok: false, errors: validated.errors };
+      }
       return {
-        ok: false,
-        errors: [
-          `Unknown Codex model "${draft.model}". Available local Codex models: ${available || '(none)'}`,
-        ],
+        ok: true,
+        worker: {
+          name,
+          role,
+          complexity,
+          provider: 'codex',
+          ...validated.normalized,
+          shellModel: draft.shellModel ? String(draft.shellModel).trim() : '',
+          shellEffort: draft.shellEffort
+            ? normalizeShellEffort(draft.shellEffort, '')
+            : '',
+          workspace,
+          sandbox,
+          ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
+          task: String(draft.task || draft.brief || '').trim(),
+          rationale:
+            draft.rationale ||
+            `User-selected Codex model (${validated.normalized.modelDisplayName})`,
+        },
       };
     }
 
-    const rawEff = String(
-      draft.reasoningEffort || mergedSettings.defaultCodexEffort || '',
-    )
-      .trim()
-      .toLowerCase();
+    // agent_auto mode: enforce allowedPool whitelist hard constraint!
+    if (modelEntry && (!allowedSlugSet?.size || allowedSlugSet.has(modelEntry.slug))) {
+      const rawEff = String(draft.reasoningEffort || '').trim().toLowerCase();
+      const concreteEffort =
+        !rawEff || rawEff === AUTO_EFFORT
+          ? pickEffortForRole(modelEntry, { role, complexity })
+          : pickNearestEffort(modelEntry, rawEff);
 
-    let concreteEffort;
-    if (!rawEff || rawEff === AUTO_EFFORT) {
-      concreteEffort = pickEffortForRole(modelEntry, { role, complexity });
-    } else if (respectManualOverride) {
-      // Validate strict user selection when manually picking an effort
-      concreteEffort = rawEff;
-    } else {
-      concreteEffort = pickNearestEffort(modelEntry, rawEff);
+      const validated = validateCodexSelection(catalog, {
+        model: modelEntry.slug,
+        reasoningEffort: concreteEffort,
+        serviceTier: draft.serviceTier || mergedSettings.defaultCodexServiceTier,
+        allowAutoEffort: false,
+      });
+      if (!validated.ok) {
+        return { ok: false, errors: validated.errors };
+      }
+      return {
+        ok: true,
+        worker: {
+          name,
+          role,
+          complexity,
+          provider: 'codex',
+          ...validated.normalized,
+          shellModel: draft.shellModel ? String(draft.shellModel).trim() : '',
+          shellEffort: draft.shellEffort
+            ? normalizeShellEffort(draft.shellEffort, '')
+            : '',
+          workspace,
+          sandbox,
+          ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
+          task: String(draft.task || draft.brief || '').trim(),
+          rationale:
+            draft.rationale ||
+            `Agent-selected Codex model (${validated.normalized.modelDisplayName})`,
+        },
+      };
     }
 
-    const validated = validateCodexSelection(catalog, {
-      model: modelEntry.slug,
-      reasoningEffort: concreteEffort,
-      serviceTier: draft.serviceTier || mergedSettings.defaultCodexServiceTier,
-      allowAutoEffort: false,
-    });
-    if (!validated.ok) {
-      return { ok: false, errors: validated.errors };
-    }
-    return {
-      ok: true,
-      worker: {
-        name,
+    // Requested model is outside user's agentAllowedModels whitelist (or unknown):
+    // constrain automatically to best allowed model in allowedPoolInfo.models!
+    if (allowedPoolInfo && allowedPoolInfo.models.length > 0) {
+      const constrained = pickAutoCodexModel(catalog, {
         role,
         complexity,
-        provider: 'codex',
-        ...validated.normalized,
-        shellModel: draft.shellModel ? String(draft.shellModel).trim() : '',
-        shellEffort: draft.shellEffort
-          ? normalizeShellEffort(draft.shellEffort, '')
-          : '',
-        workspace,
-        sandbox,
-        ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
-        task: String(draft.task || draft.brief || '').trim(),
-        rationale:
-          draft.rationale ||
-          (respectManualOverride
-            ? `User-selected Codex model (${validated.normalized.modelDisplayName})`
-            : `Agent-selected Codex model (${validated.normalized.modelDisplayName})`),
-      },
+        settings: mergedSettings,
+        allowedModels: allowedPoolInfo.models,
+      });
+      const pickedEntry = findCodexModel(catalog, constrained.model);
+      const reqEff = String(draft.reasoningEffort || '').trim().toLowerCase();
+      const finalEffort =
+        reqEff && reqEff !== AUTO_EFFORT
+          ? pickNearestEffort(pickedEntry, reqEff)
+          : constrained.reasoningEffort;
+
+      return {
+        ok: true,
+        worker: {
+          name,
+          role,
+          complexity,
+          provider: 'codex',
+          model: constrained.model,
+          modelDisplayName: constrained.modelDisplayName,
+          modelGroup: constrained.modelGroup,
+          reasoningEffort: finalEffort,
+          serviceTier: resolveServiceTierSafe(
+            pickedEntry,
+            draft.serviceTier || constrained.serviceTier || 'default',
+          ),
+          shellModel: draft.shellModel ? String(draft.shellModel).trim() : '',
+          shellEffort: draft.shellEffort
+            ? normalizeShellEffort(draft.shellEffort, '')
+            : '',
+          workspace,
+          sandbox,
+          ownedPaths: Array.isArray(draft.ownedPaths) ? draft.ownedPaths : [],
+          task: String(draft.task || draft.brief || '').trim(),
+          rationale: `Constrained to user whitelist (requested "${draft.model}" outside allowed pool -> ${constrained.modelDisplayName})`,
+        },
+      };
+    }
+
+    const available = (catalog?.models || []).map((m) => m.slug).join(', ');
+    return {
+      ok: false,
+      errors: [
+        `Unknown Codex model "${draft.model}". Available local Codex models: ${available || '(none)'}`,
+      ],
     };
   }
 
@@ -684,6 +845,7 @@ export function resolveWorkerDraft(
     role,
     complexity,
     settings: mergedSettings,
+    allowedModels: allowedPoolInfo?.models || null,
   });
   const pickedEntry = findCodexModel(catalog, autoPicked.model);
   const requestedEffort = String(draft.reasoningEffort || '').trim().toLowerCase();
