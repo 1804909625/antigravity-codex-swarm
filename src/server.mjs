@@ -5,6 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { CodexSwarmRunner, formatWorkerSummary } from './codex-runner.mjs';
+import { CodexDeviceStatusService } from './codex-status.mjs';
 import {
   AUTO_EFFORT,
   findCodexModel,
@@ -173,7 +174,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '2.2.0',
+    version: '2.5.0',
   });
 
   function getCatalog(includeHidden) {
@@ -200,6 +201,15 @@ export function createCodexSwarmServer({
   });
   if (!disableScheduler) {
     reclaimer.startScheduler();
+  }
+
+  const statusService = new CodexDeviceStatusService({
+    modelsCachePath,
+  });
+  if (!disableScheduler) {
+    runner.events.on('worker:settled', () => {
+      statusService.invalidateAndRefreshBackground();
+    });
   }
 
   /**
@@ -278,6 +288,9 @@ export function createCodexSwarmServer({
     const reclaimStats = reclaimer.getReclaimStats({
       protectedPlanIds: activePlan ? [activePlan.id] : [],
     });
+    const codexStatus = statusService.getCachedOrSnapshot({
+      triggerBackgroundRefresh: !disableScheduler,
+    });
 
     return {
       settings,
@@ -287,6 +300,7 @@ export function createCodexSwarmServer({
       workerStates,
       recentPlans,
       reclaimStats,
+      codexStatus,
       boundConversationId,
       pluginRoot,
       dataDir: store.dataDir,
@@ -1373,7 +1387,28 @@ export function createCodexSwarmServer({
     },
   );
 
-  return { server, store, runner, reclaimer };
+  // 14. App-only live Codex device & quota refresh (queries codex app-server with offline fallback)
+  server.registerTool(
+    'app_refresh_codex_status',
+    {
+      title: 'Refresh Codex Device & Quota Status',
+      description:
+        'App-only tool querying local codex app-server for live account plan, 5h/7d rate limits, reset times, credits, and device environment status.',
+      inputSchema: {},
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async () => {
+      const codexStatus = await statusService.refreshNow();
+      return {
+        content: [{ type: 'text', text: `Codex status refreshed (${codexStatus.source}).` }],
+        structuredContent: { codexStatus },
+      };
+    },
+  );
+
+  return { server, store, runner, reclaimer, statusService };
 }
 
 async function main() {

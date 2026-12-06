@@ -1,0 +1,673 @@
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { resolveNativeCodexBinary } from './codex-runner.mjs';
+
+const DEFAULT_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+const LIVE_RPC_TIMEOUT_MS = 5000;
+
+function readJsonSafe(filePath, fallback = null) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function decodeJwtPayloadSafe(rawJwt) {
+  if (typeof rawJwt !== 'string') return null;
+  const parts = rawJwt.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function clampPct(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function normalizeResetIso(rawReset) {
+  if (rawReset === null || rawReset === undefined) return null;
+  if (typeof rawReset === 'number' && Number.isFinite(rawReset)) {
+    const ms = rawReset > 1e12 ? rawReset : rawReset * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  const parsed = Date.parse(String(rawReset));
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
+export function normalizeRateLimitWindow(rawWin) {
+  if (!rawWin || typeof rawWin !== 'object') return null;
+  const usedPercent = clampPct(rawWin.usedPercent ?? rawWin.used_percent);
+  if (usedPercent === null) return null;
+  const windowMinutes = Number(rawWin.windowDurationMins ?? rawWin.window_minutes ?? 0) || 0;
+  let kind = 'custom';
+  if (windowMinutes > 0 && windowMinutes <= 360) kind = '5h';
+  else if (windowMinutes >= 1440) kind = '7d';
+  return {
+    kind,
+    windowMinutes,
+    usedPercent,
+    remainingPercent: Math.max(0, 100 - usedPercent),
+    resetsAt: normalizeResetIso(rawWin.resetsAt ?? rawWin.resets_at),
+  };
+}
+
+export function normalizeRateLimitsPayload(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      windows: [],
+      primary: null,
+      secondary: null,
+      credits: null,
+      planType: null,
+      ordinaryUsageAllowed: null,
+      spendControlReached: false,
+      rateLimitReachedType: null,
+      resetCreditsCount: 0,
+    };
+  }
+
+  const rl = raw.rateLimits || raw;
+  const primary = normalizeRateLimitWindow(rl.primary);
+  const secondary = normalizeRateLimitWindow(rl.secondary);
+  const windows = [primary, secondary].filter(Boolean);
+  // Sort shorter window (5h) before longer window (7d) for predictable UI display
+  windows.sort((a, b) => (a.windowMinutes || 999999) - (b.windowMinutes || 999999));
+
+  const rawCredits = rl.credits;
+  const credits =
+    rawCredits && typeof rawCredits === 'object'
+      ? {
+          hasCredits: Boolean(rawCredits.hasCredits ?? rawCredits.has_credits),
+          unlimited: Boolean(rawCredits.unlimited),
+          balance: String(rawCredits.balance ?? '0'),
+        }
+      : null;
+
+  const extraLimits = [];
+  if (raw.rateLimitsByLimitId && typeof raw.rateLimitsByLimitId === 'object') {
+    const mainId = rl.limitId || rl.limit_id || 'codex';
+    for (const [lid, bucket] of Object.entries(raw.rateLimitsByLimitId)) {
+      if (!bucket || lid === mainId) continue;
+      const bp = normalizeRateLimitWindow(bucket.primary);
+      const bs = normalizeRateLimitWindow(bucket.secondary);
+      const bWins = [bp, bs].filter(Boolean);
+      if (bWins.length > 0) {
+        bWins.sort((a, b) => (a.windowMinutes || 999999) - (b.windowMinutes || 999999));
+        extraLimits.push({
+          limitId: lid,
+          limitName: bucket.limitName || bucket.normalModelSlug || lid,
+          windows: bWins,
+        });
+      }
+    }
+  }
+
+  return {
+    windows,
+    extraLimits,
+    primary,
+    secondary,
+    credits,
+    planType: rl.planType ?? rl.plan_type ?? null,
+    ordinaryUsageAllowed:
+      raw.ordinaryUsageAllowed !== undefined ? Boolean(raw.ordinaryUsageAllowed) : null,
+    spendControlReached: Boolean(rl.spendControlReached ?? rl.spend_control_reached),
+    rateLimitReachedType: rl.rateLimitReachedType ?? rl.rate_limit_reached_type ?? null,
+    resetCreditsCount: Number(raw.rateLimitResetCredits?.availableCount || 0),
+  };
+}
+
+function readLocalAuthSummary(codexHome) {
+  const authPath = path.join(codexHome, 'auth.json');
+  const raw = readJsonSafe(authPath, null);
+  if (!raw || typeof raw !== 'object') {
+    return {
+      loggedIn: false,
+      authMode: 'none',
+      email: null,
+      planType: null,
+      subscriptionActiveUntil: null,
+      lastRefresh: null,
+      hasApiKey: Boolean(process.env.OPENAI_API_KEY),
+    };
+  }
+
+  const idClaims = decodeJwtPayloadSafe(raw.tokens?.id_token);
+  const accessClaims = decodeJwtPayloadSafe(raw.tokens?.access_token);
+  const idAuth = idClaims?.['https://api.openai.com/auth'] || {};
+  const accAuth = accessClaims?.['https://api.openai.com/auth'] || {};
+
+  const email =
+    typeof idClaims?.email === 'string' && idClaims.email.trim()
+      ? idClaims.email.trim()
+      : null;
+  const planType =
+    idAuth.chatgpt_plan_type || accAuth.chatgpt_plan_type || null;
+  const subscriptionActiveUntil =
+    idAuth.chatgpt_subscription_active_until || null;
+  const computeResidency = accAuth.chatgpt_compute_residency || null;
+  const tokenExpiresAt = normalizeResetIso(accessClaims?.exp);
+  const hasTokens = Boolean(raw.tokens?.access_token || raw.tokens?.refresh_token);
+  const hasApiKey = Boolean(raw.OPENAI_API_KEY || process.env.OPENAI_API_KEY);
+  const authMode =
+    raw.auth_mode || (hasTokens ? 'chatgpt' : hasApiKey ? 'api_key' : 'none');
+
+  return {
+    loggedIn: hasTokens || hasApiKey,
+    authMode,
+    email,
+    planType,
+    subscriptionActiveUntil,
+    computeResidency,
+    tokenExpiresAt,
+    lastRefresh: raw.last_refresh || null,
+    hasApiKey,
+  };
+}
+
+function readLocalConfigSummary(codexHome) {
+  const cfgPath = path.join(codexHome, 'config.toml');
+  try {
+    if (!fs.existsSync(cfgPath)) {
+      return { model: null, effort: null, sandbox: null, modelProvider: null };
+    }
+    const text = fs.readFileSync(cfgPath, 'utf8');
+    const modelM = text.match(/^\s*model\s*=\s*["']([^"']+)["']/m);
+    const effortM = text.match(/^\s*model_reasoning_effort\s*=\s*["']([^"']+)["']/m);
+    const sandboxM = text.match(/^\s*sandbox\s*=\s*["']([^"']+)["']/m);
+    const provM = text.match(/^\s*model_provider\s*=\s*["']([^"']+)["']/m);
+    return {
+      model: modelM ? modelM[1] : null,
+      effort: effortM ? effortM[1] : null,
+      sandbox: sandboxM ? sandboxM[1] : null,
+      modelProvider: provM ? provM[1] : null,
+    };
+  } catch {
+    return { model: null, effort: null, sandbox: null, modelProvider: null };
+  }
+}
+
+function readDiskFreeBytes(targetPath) {
+  try {
+    if (typeof fs.statfsSync === 'function' && fs.existsSync(targetPath)) {
+      const st = fs.statfsSync(targetPath);
+      if (st && Number.isFinite(st.bavail) && Number.isFinite(st.bsize)) {
+        return Number(st.bavail) * Number(st.bsize);
+      }
+    }
+  } catch {
+    // ignore unsupported platform
+  }
+  return null;
+}
+
+function readLatestSessionRateLimits(codexHome) {
+  const sessDir = path.join(codexHome, 'sessions');
+  if (!fs.existsSync(sessDir)) return null;
+
+  const files = [];
+  const walk = (dir, depth = 0) => {
+    if (depth > 4) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        walk(p, depth + 1);
+      } else if (e.name.endsWith('.jsonl')) {
+        try {
+          files.push({ p, m: fs.statSync(p).mtimeMs });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+  walk(sessDir);
+  files.sort((a, b) => b.m - a.m);
+
+  for (const f of files.slice(0, 12)) {
+    let lines;
+    try {
+      lines = fs.readFileSync(f.p, 'utf8').trim().split(/\r?\n/);
+    } catch {
+      continue;
+    }
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (!line.includes('rate_limits')) continue;
+      try {
+        const obj = JSON.parse(line);
+        const rl = obj?.payload?.rate_limits;
+        if (rl && typeof rl === 'object') {
+          return {
+            ts: obj.timestamp || new Date(f.m).toISOString(),
+            rateLimits: normalizeRateLimitsPayload(rl),
+          };
+        }
+      } catch {
+        // ignore malformed line
+      }
+    }
+  }
+  return null;
+}
+
+export function computeCodexAlerts(statusObj) {
+  const alerts = [];
+  if (!statusObj?.account?.loggedIn) {
+    alerts.push({
+      code: 'auth_missing',
+      severity: 'danger',
+    });
+  }
+
+  const ql = statusObj?.quota || {};
+  const windows = Array.isArray(ql.windows) ? ql.windows : [];
+  const limitReached =
+    Boolean(ql.rateLimitReachedType) ||
+    Boolean(ql.spendControlReached) ||
+    ql.ordinaryUsageAllowed === false;
+
+  let worstWindow = null;
+  for (const w of windows) {
+    if (!worstWindow || w.remainingPercent < worstWindow.remainingPercent) {
+      worstWindow = w;
+    }
+  }
+
+  if (limitReached || (worstWindow && worstWindow.remainingPercent <= 5)) {
+    alerts.push({
+      code: 'quota_critical',
+      severity: 'danger',
+      windowKind: worstWindow?.kind || '7d',
+      remainingPercent: worstWindow ? worstWindow.remainingPercent : 0,
+      resetsAt: worstWindow?.resetsAt || null,
+    });
+  } else if (worstWindow && worstWindow.remainingPercent <= 20) {
+    alerts.push({
+      code: 'quota_low',
+      severity: 'warn',
+      windowKind: worstWindow.kind,
+      remainingPercent: worstWindow.remainingPercent,
+      resetsAt: worstWindow.resetsAt || null,
+    });
+  }
+
+  if (!statusObj?.device?.modelsCacheExists) {
+    alerts.push({
+      code: 'models_cache_missing',
+      severity: 'warn',
+    });
+  }
+
+  const diskFree = statusObj?.device?.diskFreeBytes;
+  if (typeof diskFree === 'number' && diskFree > 0 && diskFree < 5 * 1024 * 1024 * 1024) {
+    alerts.push({
+      code: 'disk_low',
+      severity: 'warn',
+      freeGb: Number((diskFree / (1024 * 1024 * 1024)).toFixed(1)),
+    });
+  }
+
+  if (statusObj?.source === 'local_cache' && statusObj?.liveError) {
+    alerts.push({
+      code: 'offline_fallback',
+      severity: 'info',
+      detail: statusObj.liveError,
+    });
+  }
+
+  return alerts;
+}
+
+export function readLocalCodexSnapshot({
+  codexHome = path.join(os.homedir(), '.codex'),
+  modelsCachePath = null,
+  cliVersion = null,
+} = {}) {
+  const cachePath = modelsCachePath || path.join(codexHome, 'models_cache.json');
+  const cacheJson = readJsonSafe(cachePath, null);
+  const auth = readLocalAuthSummary(codexHome);
+  const config = readLocalConfigSummary(codexHome);
+  const sessionSnap = readLatestSessionRateLimits(codexHome);
+
+  const planType = sessionSnap?.rateLimits?.planType || auth.planType || null;
+  const quota = sessionSnap?.rateLimits || normalizeRateLimitsPayload(null);
+
+  const diskFreeBytes = readDiskFreeBytes(codexHome);
+  const proxyConfigured = Boolean(
+    process.env.HTTPS_PROXY ||
+      process.env.https_proxy ||
+      process.env.HTTP_PROXY ||
+      process.env.http_proxy ||
+      process.env.ALL_PROXY ||
+      process.env.all_proxy,
+  );
+
+  const out = {
+    source: 'local_cache',
+    fetchedAt: sessionSnap?.ts || null,
+    checkedAt: new Date().toISOString(),
+    refreshing: false,
+    liveError: null,
+    account: {
+      loggedIn: auth.loggedIn,
+      authMode: auth.authMode,
+      email: auth.email,
+      planType,
+      workspaceName: null,
+      backendOrigin: null,
+      subscriptionActiveUntil: auth.subscriptionActiveUntil,
+      computeResidency: auth.computeResidency,
+      tokenExpiresAt: auth.tokenExpiresAt,
+      lastRefresh: auth.lastRefresh,
+    },
+    quota,
+    device: {
+      cliVersion: cliVersion || cacheJson?.client_version || null,
+      modelsCacheExists: Boolean(cacheJson),
+      modelsCacheFetchedAt: cacheJson?.fetched_at || null,
+      modelsCount: Array.isArray(cacheJson?.models) ? cacheJson.models.length : 0,
+      localModel: config.model,
+      localEffort: config.effort,
+      localSandbox: config.sandbox,
+      modelProvider: config.modelProvider,
+      diskFreeBytes,
+      proxyConfigured,
+    },
+    alerts: [],
+  };
+  out.alerts = computeCodexAlerts(out);
+  return out;
+}
+
+export function queryLiveCodexAppServer({
+  codexBinary = null,
+  timeoutMs = LIVE_RPC_TIMEOUT_MS,
+} = {}) {
+  return new Promise((resolve) => {
+    const bin = codexBinary || resolveNativeCodexBinary(process.env);
+    let child;
+    try {
+      child = spawn(bin, ['app-server'], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        shell: false,
+      });
+    } catch (err) {
+      resolve({ ok: false, error: err?.message || 'Failed to spawn codex app-server' });
+      return;
+    }
+
+    let settled = false;
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let rateLimitsRes = null;
+    let accountRes = null;
+    let gotRateLimits = false;
+    let gotAccount = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: 'codex app-server timed out' });
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    child.on('error', (err) => {
+      finish({ ok: false, error: err?.message || String(err) });
+    });
+
+    child.on('exit', (code) => {
+      if (!settled) {
+        finish({
+          ok: false,
+          error: stderrBuf.trim() || `codex app-server exited with code ${code}`,
+        });
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      if (stderrBuf.length < 1024) stderrBuf += chunk.toString('utf8');
+    });
+
+    child.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk.toString('utf8');
+      let idx;
+      while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+        const line = stdoutBuf.slice(0, idx).trim();
+        stdoutBuf = stdoutBuf.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.id === 1) {
+          if (msg.error) {
+            finish({ ok: false, error: msg.error.message || 'initialize failed' });
+            return;
+          }
+          try {
+            child.stdin.write(
+              JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} }) + '\n',
+            );
+            child.stdin.write(
+              JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'account/rateLimits/read', params: {} }) + '\n',
+            );
+            child.stdin.write(
+              JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'account/read', params: {} }) + '\n',
+            );
+          } catch (err) {
+            finish({ ok: false, error: err?.message || 'write failed' });
+            return;
+          }
+        } else if (msg.id === 2) {
+          gotRateLimits = true;
+          rateLimitsRes = msg.error ? null : msg.result;
+        } else if (msg.id === 3) {
+          gotAccount = true;
+          accountRes = msg.error ? null : msg.result;
+        }
+        if (gotRateLimits && gotAccount) {
+          finish({
+            ok: Boolean(rateLimitsRes || accountRes),
+            rateLimits: rateLimitsRes,
+            account: accountRes,
+            error: !rateLimitsRes && !accountRes ? 'Empty RPC result' : null,
+          });
+          return;
+        }
+      }
+    });
+
+    try {
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { clientInfo: { name: 'codex-swarm', version: '2.5.0' } },
+        }) + '\n',
+      );
+    } catch (err) {
+      finish({ ok: false, error: err?.message || 'init write failed' });
+    }
+  });
+}
+
+export class CodexDeviceStatusService {
+  constructor({
+    codexHome = path.join(os.homedir(), '.codex'),
+    modelsCachePath = null,
+    codexBinary = null,
+    cacheTtlMs = DEFAULT_CACHE_TTL_MS,
+    liveFetcher = null,
+  } = {}) {
+    this.codexHome = codexHome;
+    this.modelsCachePath = modelsCachePath || path.join(codexHome, 'models_cache.json');
+    this.codexBinary = codexBinary;
+    this.cacheTtlMs = cacheTtlMs;
+    this.liveFetcher = liveFetcher || ((opts) => queryLiveCodexAppServer(opts));
+    this.cachedCliVersion = null;
+    this.cachedLive = null;
+    this.lastLiveAt = 0;
+    this.lastAttemptAt = 0;
+    this.lastError = null;
+    this.inFlight = null;
+  }
+
+  resolveCliVersionOnce() {
+    if (this.cachedCliVersion !== null) return this.cachedCliVersion;
+    try {
+      const bin = this.codexBinary || resolveNativeCodexBinary(process.env);
+      const res = spawnSync(bin, ['--version'], {
+        encoding: 'utf8',
+        timeout: 3000,
+        windowsHide: true,
+        shell: false,
+      });
+      const out = String(res.stdout || res.stderr || '').trim();
+      const m = out.match(/(\d+\.\d+\.\d+[^\s]*)/);
+      this.cachedCliVersion = m ? m[1] : '';
+    } catch {
+      this.cachedCliVersion = '';
+    }
+    return this.cachedCliVersion;
+  }
+
+  getCachedOrSnapshot({ triggerBackgroundRefresh = true } = {}) {
+    const now = Date.now();
+    const isFresh = Boolean(this.cachedLive) && now - this.lastLiveAt < this.cacheTtlMs;
+
+    if (
+      triggerBackgroundRefresh &&
+      !isFresh &&
+      !this.inFlight &&
+      now - this.lastAttemptAt > 15_000
+    ) {
+      this.refreshNow().catch(() => {});
+    }
+
+    if (this.cachedLive) {
+      const merged = {
+        ...this.cachedLive,
+        refreshing: Boolean(this.inFlight),
+      };
+      return merged;
+    }
+
+    const snap = readLocalCodexSnapshot({
+      codexHome: this.codexHome,
+      modelsCachePath: this.modelsCachePath,
+      cliVersion: this.cachedCliVersion || null,
+    });
+    snap.refreshing = Boolean(this.inFlight);
+    if (this.lastError) {
+      snap.liveError = this.lastError;
+      snap.alerts = computeCodexAlerts(snap);
+    }
+    return snap;
+  }
+
+  invalidateAndRefreshBackground() {
+    this.lastLiveAt = 0;
+    this.lastAttemptAt = 0;
+    if (!this.inFlight) {
+      this.refreshNow().catch(() => {});
+    }
+  }
+
+  async refreshNow() {
+    if (this.inFlight) return this.inFlight;
+    this.lastAttemptAt = Date.now();
+
+    const task = (async () => {
+      const cliVer = this.resolveCliVersionOnce() || null;
+      const localSnap = readLocalCodexSnapshot({
+        codexHome: this.codexHome,
+        modelsCachePath: this.modelsCachePath,
+        cliVersion: cliVer,
+      });
+
+      const live = await this.liveFetcher({
+        codexBinary: this.codexBinary,
+        timeoutMs: LIVE_RPC_TIMEOUT_MS,
+      });
+
+      if (live?.ok) {
+        const liveQuota = live.rateLimits
+          ? normalizeRateLimitsPayload(live.rateLimits)
+          : localSnap.quota;
+        const acc = live.account?.account || {};
+        const routing = live.account?.workspaceRouting || {};
+        const merged = {
+          source: 'live',
+          fetchedAt: new Date().toISOString(),
+          checkedAt: new Date().toISOString(),
+          refreshing: false,
+          liveError: null,
+          account: {
+            loggedIn: Boolean(acc.type || localSnap.account.loggedIn),
+            authMode: acc.type || localSnap.account.authMode,
+            email: acc.email || localSnap.account.email,
+            planType: acc.planType || liveQuota.planType || localSnap.account.planType,
+            workspaceName: acc.workspaceName || null,
+            backendOrigin: routing.backendOrigin || null,
+            subscriptionActiveUntil: localSnap.account.subscriptionActiveUntil,
+            computeResidency: localSnap.account.computeResidency,
+            tokenExpiresAt: localSnap.account.tokenExpiresAt,
+            lastRefresh: localSnap.account.lastRefresh,
+          },
+          quota: liveQuota,
+          device: localSnap.device,
+          alerts: [],
+        };
+        merged.alerts = computeCodexAlerts(merged);
+        this.cachedLive = merged;
+        this.lastLiveAt = Date.now();
+        this.lastError = null;
+        return merged;
+      }
+
+      this.lastError = live?.error || 'Live quota check unavailable';
+      localSnap.liveError = this.lastError;
+      localSnap.refreshing = false;
+      localSnap.alerts = computeCodexAlerts(localSnap);
+      return localSnap;
+    })();
+
+    this.inFlight = task;
+    try {
+      return await task;
+    } finally {
+      this.inFlight = null;
+    }
+  }
+}

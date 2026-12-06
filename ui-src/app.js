@@ -25,7 +25,7 @@ import {
 } from './i18n.js';
 import { applyThemeToDocument, escapeHtml } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '2.4.0' }, {});
+const app = new App({ name: 'Codex Swarm', version: '2.5.0' }, {});
 
 const TOGGLE_AUX_PANE_RESULT_SCHEMA = {
   safeParse: (data) => ({
@@ -60,6 +60,8 @@ const state = {
   sendingFollowups: new Set(),
   busy: false,
   reclaiming: false,
+  codexRefreshing: false,
+  autoSyncedLiveStatus: false,
   stoppingKeys: new Set(),
   pollTimer: null,
   toasts: [],
@@ -572,6 +574,10 @@ function mountShellOnce() {
               </span>
               <span class="v-divider"></span>
               <button id="btn-refresh" type="button" class="dala-ghost-pill dala-trans refresh-pill-btn" aria-label="Refresh">↻</button>
+              <button id="home-quota-pill" type="button" class="home-quota-pill dala-trans" hidden>
+                <span class="quota-pill-dot"></span>
+                <span id="home-quota-text"></span>
+              </button>
               <button id="btn-open-settings" type="button" class="dala-ghost-pill dala-trans settings-entry-btn">
                 <span aria-hidden="true">⚙</span>
                 <span id="lbl-settings-btn"></span>
@@ -710,7 +716,22 @@ function mountShellOnce() {
           <button type="button" id="btn-locale" class="dala-ghost-pill dala-trans" style="padding:5px 12px;" data-busy-lock="1"></button>
         </header>
 
-        <!-- Card 1: Launch Approval -->
+        <!-- Card 1 (Top): Codex Device & Quota Status -->
+        <section id="card-codex-status" class="dala-surface settings-card codex-status-card">
+          <div class="codex-card-head">
+            <div class="codex-head-left">
+              <div class="eyebrow" id="lbl-codex-card-title"></div>
+              <span class="codex-source-badge" id="codex-source-badge"></span>
+            </div>
+            <button type="button" id="btn-refresh-codex" class="dala-ghost-pill dala-trans" style="padding:4px 12px;font-size:11.5px;"></button>
+          </div>
+          <div id="codex-account-bar" class="codex-account-bar"></div>
+          <div id="codex-quota-grid" class="quota-windows-grid"></div>
+          <div id="codex-alerts-stack" class="codex-alerts-stack" hidden></div>
+          <div id="codex-device-pills" class="codex-device-pills"></div>
+        </section>
+
+        <!-- Card 2: Launch Approval -->
         <section class="dala-surface settings-card">
           <div class="settings-card-row">
             <div>
@@ -823,6 +844,8 @@ function mountShellOnce() {
   dom.homeRunBadge = document.getElementById('home-run-badge');
   dom.homeRunBadgeText = document.getElementById('home-run-badge-text');
   dom.btnRefresh = document.getElementById('btn-refresh');
+  dom.homeQuotaPill = document.getElementById('home-quota-pill');
+  dom.homeQuotaText = document.getElementById('home-quota-text');
   dom.btnOpenSettings = document.getElementById('btn-open-settings');
   dom.lblSettingsBtn = document.getElementById('lbl-settings-btn');
   dom.settingsDirtyDot = document.getElementById('settings-dirty-dot');
@@ -888,6 +911,14 @@ function mountShellOnce() {
   dom.lblSettingsTitle = document.getElementById('lbl-settings-title');
   dom.lblSettingsSub = document.getElementById('lbl-settings-sub');
   dom.btnLocale = document.getElementById('btn-locale');
+  dom.cardCodexStatus = document.getElementById('card-codex-status');
+  dom.lblCodexCardTitle = document.getElementById('lbl-codex-card-title');
+  dom.codexSourceBadge = document.getElementById('codex-source-badge');
+  dom.btnRefreshCodex = document.getElementById('btn-refresh-codex');
+  dom.codexAccountBar = document.getElementById('codex-account-bar');
+  dom.codexQuotaGrid = document.getElementById('codex-quota-grid');
+  dom.codexAlertsStack = document.getElementById('codex-alerts-stack');
+  dom.codexDevicePills = document.getElementById('codex-device-pills');
   dom.lblApprovalMode = document.getElementById('lbl-approval-mode');
   dom.lblApprovalDesc = document.getElementById('lbl-approval-desc');
   dom.btnApprovalConfirm = document.getElementById('btn-approval-confirm');
@@ -939,6 +970,18 @@ function bindEventsOnce() {
     state.userPickedScreen = true;
     setScreen('settings');
   });
+  dom.homeQuotaPill.addEventListener('click', () => {
+    state.userPickedScreen = true;
+    setScreen('settings');
+    if (dom.cardCodexStatus) {
+      dom.cardCodexStatus.classList.add('is-highlighted');
+      dom.cardCodexStatus.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      setTimeout(() => dom.cardCodexStatus?.classList.remove('is-highlighted'), 1200);
+    }
+  });
+  dom.btnRefreshCodex.addEventListener('click', () => {
+    refreshCodexStatusAction(true);
+  });
   dom.btnEmptySettings.addEventListener('click', () => {
     state.userPickedScreen = true;
     setScreen('settings');
@@ -953,6 +996,7 @@ function bindEventsOnce() {
     void dom.btnRefresh.offsetWidth;
     dom.btnRefresh.classList.add('is-spinning');
     loadState(false);
+    refreshCodexStatusAction(false);
   });
 
   dom.btnLocale.addEventListener('click', () => {
@@ -1329,6 +1373,7 @@ function patchStaticI18n() {
   dom.lblSettingsSub.textContent = t(loc, 'settingsSub');
   dom.btnLocale.textContent = t(loc, 'langSwitchText');
   dom.btnLocale.title = t(loc, 'langSwitchTitle');
+  dom.lblCodexCardTitle.textContent = t(loc, 'codexCardTitle');
 
   dom.lblApprovalMode.textContent = t(loc, 'approvalModeLabel');
   dom.lblApprovalDesc.textContent = t(loc, 'settingsApprovalDesc');
@@ -1401,10 +1446,17 @@ function patchHomeHeader() {
   const loc = getLocale();
   const s = state.dashboard.settings || {};
   const stats = state.dashboard.reclaimStats || {};
+  const codexStatus = state.dashboard.codexStatus || null;
   const plan = state.dashboard.activePlan;
   const workerStates = state.dashboard.workerStates || [];
 
-  dom.settingsDirtyDot.hidden = !(stats.dirtyWorktrees > 0);
+  const alerts = Array.isArray(codexStatus?.alerts) ? codexStatus.alerts : [];
+  const hasDangerAlert = alerts.some((a) => a.severity === 'danger');
+  const hasWarnAlert = alerts.some((a) => a.severity === 'warn');
+  dom.settingsDirtyDot.hidden = !(stats.dirtyWorktrees > 0 || hasDangerAlert || hasWarnAlert);
+  dom.settingsDirtyDot.classList.toggle('is-danger', hasDangerAlert);
+
+  patchHomeQuotaPill();
 
   // Policy summary hint in tab rail
   if (s.modelSelectionMode === 'agent_auto') {
@@ -2610,7 +2662,352 @@ function patchGraphSubView(forceRelayout = false) {
 }
 
 // =========================================================================
-// SCREEN B: SETTINGS VIEW (Policy + Coupled Models + Safe Two-Step Reclaim)
+// CODEX DEVICE & QUOTA STATUS (Topbar Pill + Settings Card #1)
+// =========================================================================
+function formatDateShortYmd(isoStr) {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function formatResetRelative(isoStr, loc) {
+  if (!isoStr) return '';
+  const targetMs = Date.parse(isoStr);
+  if (!Number.isFinite(targetMs)) return '';
+  const diffMin = Math.round((targetMs - Date.now()) / 60000);
+  if (diffMin <= 1) return t(loc, 'codexResetSoon');
+  const days = Math.floor(diffMin / 1440);
+  const hours = Math.floor((diffMin % 1440) / 60);
+  const mins = diffMin % 60;
+  if (loc === 'en') {
+    if (days > 0) return `${days}d ${hours}h`;
+    if (hours > 0) return `${hours}h ${mins}m`;
+    return `${mins}m`;
+  }
+  if (days > 0) return `${days}天${hours > 0 ? ` ${hours}小时` : ''}后`;
+  if (hours > 0) return `${hours}小时${mins > 0 ? ` ${mins}分` : ''}后`;
+  return `${mins}分钟后`;
+}
+
+function formatQuotaWindowName(win, loc) {
+  if (!win) return '';
+  if (win.kind === '5h') return t(loc, 'codexWin5h');
+  if (win.kind === '7d') return t(loc, 'codexWin7d');
+  const hrs = Math.max(1, Math.round((win.windowMinutes || 60) / 60));
+  return t(loc, 'codexWinCustom', { hours: hrs });
+}
+
+function quotaToneClass(win, quotaObj) {
+  const limitReached =
+    Boolean(quotaObj?.rateLimitReachedType) ||
+    Boolean(quotaObj?.spendControlReached) ||
+    quotaObj?.ordinaryUsageAllowed === false;
+  if (limitReached || (win && win.remainingPercent <= 5)) return 'is-danger';
+  if (win && win.remainingPercent <= 20) return 'is-warn';
+  return '';
+}
+
+function patchHomeQuotaPill() {
+  if (!state.mounted || !dom.homeQuotaPill) return;
+  const cs = state.dashboard?.codexStatus;
+  if (!cs) {
+    dom.homeQuotaPill.hidden = true;
+    return;
+  }
+  const loc = getLocale();
+  const acc = cs.account || {};
+  const quota = cs.quota || {};
+  const windows = Array.isArray(quota.windows) ? quota.windows : [];
+  const win5h = windows.find((w) => w.kind === '5h') || null;
+  const win7d = windows.find((w) => w.kind === '7d') || null;
+
+  let text = '';
+  let tone = '';
+  const tipLines = [];
+
+  if (!acc.loggedIn) {
+    text = t(loc, 'codexTopbarNoAuth');
+    tone = 'is-danger';
+    tipLines.push(t(loc, 'codexAlertAuthMissing'));
+  } else if (win5h && win7d) {
+    text = t(loc, 'codexTopbarBoth', { p5: win5h.remainingPercent, p7: win7d.remainingPercent });
+    const worst = win5h.remainingPercent <= win7d.remainingPercent ? win5h : win7d;
+    tone = quotaToneClass(worst, quota);
+  } else if (win7d) {
+    text = t(loc, 'codexTopbar7d', { pct: win7d.remainingPercent });
+    tone = quotaToneClass(win7d, quota);
+  } else if (win5h) {
+    text = t(loc, 'codexTopbar5h', { pct: win5h.remainingPercent });
+    tone = quotaToneClass(win5h, quota);
+  } else if (windows.length > 0) {
+    text = t(loc, 'codexTopbarCustom', { pct: windows[0].remainingPercent });
+    tone = quotaToneClass(windows[0], quota);
+  } else if (acc.planType) {
+    text = String(acc.planType).toUpperCase();
+  } else {
+    dom.homeQuotaPill.hidden = true;
+    return;
+  }
+
+  for (const w of windows) {
+    const name = formatQuotaWindowName(w, loc);
+    const resetRel = formatResetRelative(w.resetsAt, loc);
+    const resetAt = formatPlanTimeShort(w.resetsAt);
+    const resetPart = resetRel
+      ? ` · ${t(loc, 'codexResetIn', { rel: resetRel, at: resetAt })}`
+      : '';
+    tipLines.push(
+      `${name}: ${t(loc, 'codexRemainingLabel', { pct: w.remainingPercent })} (${t(loc, 'codexUsedLabel', { pct: w.usedPercent })})${resetPart}`,
+    );
+  }
+  if (acc.email) tipLines.push(`${acc.planType ? `[${String(acc.planType).toUpperCase()}] ` : ''}${acc.email}`);
+  tipLines.push(t(loc, 'codexTopbarTitleHint'));
+
+  dom.homeQuotaPill.hidden = false;
+  dom.homeQuotaPill.className = `home-quota-pill dala-trans${tone ? ` ${tone}` : ''}`;
+  dom.homeQuotaText.textContent = text;
+  dom.homeQuotaPill.title = tipLines.join('\n');
+}
+
+function patchCodexStatusCard() {
+  if (!state.mounted || !dom.cardCodexStatus) return;
+  const loc = getLocale();
+  const cs = state.dashboard?.codexStatus;
+
+  const isBusy = state.codexRefreshing || Boolean(cs?.refreshing);
+  dom.btnRefreshCodex.disabled = isBusy;
+  dom.btnRefreshCodex.textContent = isBusy
+    ? t(loc, 'codexRefreshingBtn')
+    : `↻ ${t(loc, 'codexRefreshBtn')}`;
+
+  if (!cs) {
+    dom.codexSourceBadge.className = 'codex-source-badge';
+    dom.codexSourceBadge.textContent = t(loc, 'codexSourceSyncing');
+    dom.codexAccountBar.innerHTML = `<span class="tiny">${escapeHtml(t(loc, 'codexSourceSyncing'))}</span>`;
+    dom.codexQuotaGrid.innerHTML = '';
+    dom.codexAlertsStack.hidden = true;
+    dom.codexDevicePills.innerHTML = '';
+    return;
+  }
+
+  const acc = cs.account || {};
+  const quota = cs.quota || {};
+  const dev = cs.device || {};
+  const alerts = Array.isArray(cs.alerts) ? cs.alerts : [];
+
+  // Source badge
+  if (isBusy) {
+    dom.codexSourceBadge.className = 'codex-source-badge';
+    dom.codexSourceBadge.innerHTML = `<span class="spin-ring" style="width:10px;height:10px;"></span><span>${escapeHtml(t(loc, 'codexSourceSyncing'))}</span>`;
+  } else if (cs.source === 'live') {
+    const tStr = formatShortTime(cs.fetchedAt);
+    dom.codexSourceBadge.className = 'codex-source-badge is-live';
+    dom.codexSourceBadge.textContent = `● ${t(loc, 'codexSourceLive')}${tStr ? ` · ${tStr}` : ''}`;
+  } else {
+    const tStr = formatPlanTimeShort(cs.fetchedAt);
+    dom.codexSourceBadge.className = 'codex-source-badge';
+    dom.codexSourceBadge.textContent = `◌ ${t(loc, 'codexSourceCache')}${tStr ? ` · ${tStr}` : ''}`;
+  }
+
+  // Account & Plan bar (full unmasked email per user preference)
+  const planLabel = acc.planType
+    ? String(acc.planType).toUpperCase()
+    : acc.authMode === 'api_key'
+      ? 'API KEY'
+      : acc.loggedIn
+        ? 'CODEX'
+        : t(loc, 'codexAuthNone');
+  const authText =
+    acc.authMode === 'chatgpt'
+      ? t(loc, 'codexAuthChatgpt')
+      : acc.authMode === 'api_key'
+        ? t(loc, 'codexAuthApiKey')
+        : t(loc, 'codexAuthNone');
+  const subDate = formatDateShortYmd(acc.subscriptionActiveUntil);
+
+  dom.codexAccountBar.innerHTML = `
+    <div class="codex-account-left">
+      <span class="codex-plan-pill">${escapeHtml(planLabel)}</span>
+      ${acc.email ? `<span class="codex-email-text">${escapeHtml(acc.email)}</span>` : ''}
+      ${acc.workspaceName ? `<span class="meta-pill">${escapeHtml(acc.workspaceName)}</span>` : ''}
+      <span class="tiny">${escapeHtml(authText)}</span>
+    </div>
+    ${subDate ? `<span class="tiny mono">${escapeHtml(t(loc, 'codexSubUntil', { date: subDate }))}</span>` : ''}
+  `;
+
+  // Quota windows + any extra model-specific limit buckets
+  const windows = Array.isArray(quota.windows) ? quota.windows : [];
+  const extraLimits = Array.isArray(quota.extraLimits) ? quota.extraLimits : [];
+  const allTiles = [];
+
+  const renderTileHtml = (title, win) => {
+    const tone = quotaToneClass(win, quota);
+    const resetRel = formatResetRelative(win.resetsAt, loc);
+    const resetAt = formatPlanTimeShort(win.resetsAt);
+    const resetText = resetRel
+      ? t(loc, 'codexResetIn', { rel: resetRel, at: resetAt })
+      : resetAt
+        ? t(loc, 'codexResetAt', { at: resetAt })
+        : '';
+    return `
+      <div class="quota-tile ${tone}">
+        <div class="quota-tile-top">
+          <span class="quota-tile-name">${escapeHtml(title)}</span>
+          <span class="quota-tile-pct">${escapeHtml(t(loc, 'codexRemainingLabel', { pct: win.remainingPercent }))}</span>
+        </div>
+        <div class="quota-bar-track">
+          <div class="quota-bar-fill" style="width:${win.remainingPercent}%;"></div>
+        </div>
+        <div class="quota-tile-foot">
+          <span>${escapeHtml(t(loc, 'codexUsedLabel', { pct: win.usedPercent }))}</span>
+          <span>${escapeHtml(resetText)}</span>
+        </div>
+      </div>
+    `;
+  };
+
+  for (const w of windows) {
+    allTiles.push(renderTileHtml(formatQuotaWindowName(w, loc), w));
+  }
+  for (const ex of extraLimits) {
+    for (const w of ex.windows || []) {
+      allTiles.push(renderTileHtml(`${ex.limitName} · ${formatQuotaWindowName(w, loc)}`, w));
+    }
+  }
+
+  dom.codexQuotaGrid.innerHTML = allTiles.length
+    ? allTiles.join('')
+    : `<div class="tiny" style="padding:4px 2px;">${escapeHtml(t(loc, 'codexNoQuotaData'))}</div>`;
+
+  // Tiered reminder alerts (shown ONLY when an anomaly or threshold alert exists)
+  if (alerts.length === 0) {
+    dom.codexAlertsStack.hidden = true;
+    dom.codexAlertsStack.innerHTML = '';
+  } else {
+    dom.codexAlertsStack.hidden = false;
+    dom.codexAlertsStack.innerHTML = alerts
+      .map((a) => {
+        const cls =
+          a.severity === 'danger' ? 'is-danger' : a.severity === 'warn' ? 'is-warn' : '';
+        const icon = a.severity === 'danger' ? '✕' : a.severity === 'warn' ? '!' : 'ℹ';
+        let msg = '';
+        if (a.code === 'auth_missing') {
+          msg = t(loc, 'codexAlertAuthMissing');
+        } else if (a.code === 'quota_critical') {
+          const winName = formatQuotaWindowName({ kind: a.windowKind }, loc);
+          const resetStr = formatResetRelative(a.resetsAt, loc) || formatPlanTimeShort(a.resetsAt) || '—';
+          msg = t(loc, 'codexAlertQuotaCritical', {
+            win: winName,
+            pct: a.remainingPercent ?? 0,
+            reset: resetStr,
+          });
+        } else if (a.code === 'quota_low') {
+          const winName = formatQuotaWindowName({ kind: a.windowKind }, loc);
+          const resetStr = formatResetRelative(a.resetsAt, loc) || formatPlanTimeShort(a.resetsAt) || '—';
+          msg = t(loc, 'codexAlertQuotaLow', {
+            win: winName,
+            pct: a.remainingPercent ?? 0,
+            reset: resetStr,
+          });
+        } else if (a.code === 'models_cache_missing') {
+          msg = t(loc, 'codexAlertCacheMissing');
+        } else if (a.code === 'disk_low') {
+          msg = t(loc, 'codexAlertDiskLow', { gb: a.freeGb ?? 0 });
+        } else if (a.code === 'offline_fallback') {
+          msg = t(loc, 'codexAlertOffline', { err: a.detail || 'offline' });
+        }
+        return `<div class="codex-alert-banner ${cls}"><span>${icon}</span><span>${escapeHtml(msg)}</span></div>`;
+      })
+      .join('');
+  }
+
+  // Compact Device & Runtime Pills
+  const pills = [];
+  if (dev.cliVersion) pills.push(t(loc, 'codexCliLabel', { ver: dev.cliVersion }));
+  if (dev.modelsCacheExists) {
+    const mcTime = formatPlanTimeShort(dev.modelsCacheFetchedAt);
+    pills.push(
+      `${t(loc, 'codexCacheLabel', { count: dev.modelsCount || 0 })}${mcTime ? ` · ${mcTime}` : ''}`,
+    );
+  }
+  if (typeof dev.diskFreeBytes === 'number' && dev.diskFreeBytes > 0) {
+    const gb = (dev.diskFreeBytes / (1024 * 1024 * 1024)).toFixed(1);
+    pills.push(t(loc, 'codexDiskLabel', { gb }));
+  }
+  if (quota.credits?.unlimited) {
+    pills.push(t(loc, 'codexCreditsUnlimited'));
+  } else if (quota.credits?.hasCredits || Number(quota.credits?.balance || 0) > 0) {
+    pills.push(t(loc, 'codexCreditsBalance', { val: quota.credits.balance }));
+  }
+  if (quota.resetCreditsCount > 0) {
+    pills.push(t(loc, 'codexResetCredits', { count: quota.resetCreditsCount }));
+  }
+  if (dev.localModel) {
+    pills.push(
+      t(loc, 'codexLocalDefaultLabel', {
+        val: dev.localEffort ? `${dev.localModel} · ${dev.localEffort}` : dev.localModel,
+      }),
+    );
+  }
+  if (dev.localSandbox) {
+    pills.push(t(loc, 'codexSandboxLabel', { val: dev.localSandbox }));
+  }
+  if (dev.modelProvider) {
+    pills.push(t(loc, 'codexProviderLabel', { val: dev.modelProvider }));
+  } else if (acc.backendOrigin) {
+    pills.push(
+      t(loc, 'codexOriginLabel', {
+        val: String(acc.backendOrigin).replace(/^https?:\/\//i, ''),
+      }),
+    );
+  }
+  if (dev.proxyConfigured) {
+    pills.push(t(loc, 'codexProxyLabel'));
+  }
+
+  dom.codexDevicePills.innerHTML = pills
+    .map((p) => `<span class="meta-pill">${escapeHtml(p)}</span>`)
+    .join('');
+}
+
+async function refreshCodexStatusAction(isManual = true) {
+  if (state.codexRefreshing) return;
+  state.codexRefreshing = true;
+  patchCodexStatusCard();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_refresh_codex_status',
+      arguments: {},
+    });
+    const cs = res?.structuredContent?.codexStatus;
+    if (cs && state.dashboard) {
+      state.dashboard.codexStatus = cs;
+      patchHomeHeader();
+      patchCodexStatusCard();
+      if (isManual) {
+        const loc = getLocale();
+        showToast(
+          t(loc, cs.source === 'live' ? 'toastCodexRefreshed' : 'toastCodexRefreshFallback'),
+          cs.source === 'live' ? 'success' : 'warn',
+        );
+      }
+    }
+  } catch {
+    if (isManual) {
+      showToast(t(getLocale(), 'toastCodexRefreshFallback'), 'warn');
+    }
+  } finally {
+    state.codexRefreshing = false;
+    patchCodexStatusCard();
+  }
+}
+
+// =========================================================================
+// SCREEN B: SETTINGS VIEW (Codex Status + Policy + Coupled Models + Reclaim)
 // =========================================================================
 function patchSettingsView(animateModels = false) {
   if (!state.mounted || !state.dashboard) return;
@@ -2618,6 +3015,8 @@ function patchSettingsView(animateModels = false) {
   const s = state.dashboard.settings || {};
   const approval = s.defaultApprovalMode || 'confirm';
   const selection = s.modelSelectionMode || 'global_fixed';
+
+  patchCodexStatusCard();
 
   dom.btnApprovalConfirm.className = `pill-seg-btn dala-trans${approval === 'confirm' ? ' active-ok' : ''}`;
   dom.btnApprovalConfirm.textContent = `${approval === 'confirm' ? '✓ ' : ''}${t(loc, 'approvalConfirm')}`;
@@ -3145,6 +3544,17 @@ async function loadState(isSilent = false) {
 
     patchAll();
     scheduleSmartPoll();
+
+    // Instant open with local snapshot -> seamlessly upgrade to live RPC once background check finishes
+    if (
+      sc.codexStatus?.source === 'local_cache' &&
+      sc.codexStatus?.refreshing &&
+      !state.autoSyncedLiveStatus &&
+      !state.codexRefreshing
+    ) {
+      state.autoSyncedLiveStatus = true;
+      refreshCodexStatusAction(false);
+    }
   } catch (err) {
     if (!isSilent) {
       showToast(t(getLocale(), 'toastSyncFailed', { error: err?.message || err }), 'error');
