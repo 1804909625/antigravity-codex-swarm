@@ -157,6 +157,7 @@ export const DICTIONARIES = {
     goalCardEmpty: '未填写总体目标描述',
     overviewProgressDone: '已完成 {completed} / {total} 个子代理',
     progressRunningSuffix: ' · {running} 正在运行',
+    progressStoppingSuffix: ' · {stopping} 正在停止',
     progressFailedSuffix: ' · {failed} 失败',
     progressInterruptedSuffix: ' · {interrupted} 已中断',
     overviewThreadsTitle: 'Threads · 任务线程 ({count})',
@@ -192,8 +193,10 @@ export const DICTIONARIES = {
     // Native Composer
     composerPlaceholder: '向 @{name} 发送追问、修复或恢复指令（Enter 发送，Shift+Enter 换行）…',
     composerPlaceholderRunning: '@{name} 正在运行当前任务，完成后可在此直接追问…',
+    composerPlaceholderStopping: '@{name} 正在停止当前任务，待进程退出后可在此追问恢复…',
     composerSendBtn: '发送 ↑',
     composerRunningBtn: '运行中…',
+    composerStoppingBtn: '停止中…',
     followupSendingBtn: '发送中…',
     followupDisabledReclaimed: '会话已回收，无法追问',
     followupDisabledNoThread: '尚未建立 Codex 会话线程，暂不可追问',
@@ -201,6 +204,7 @@ export const DICTIONARIES = {
     composerHintFailed: '✕ 任务异常 · 可直接追问修复',
     composerHintInterrupted: '■ 已中断 · 发送消息立即恢复',
     composerHintRunning: '● 正在运行',
+    composerHintStopping: '● 正在停止 · 等待进程退出',
     // Members
     memberOpenWindowBtn: '打开独立对话窗口 ›',
     memberModeLabel: '模式',
@@ -476,6 +480,7 @@ export const DICTIONARIES = {
     goalCardEmpty: 'No overall goal specified',
     overviewProgressDone: 'Completed {completed} / {total} subagents',
     progressRunningSuffix: ' · {running} running',
+    progressStoppingSuffix: ' · {stopping} stopping',
     progressFailedSuffix: ' · {failed} failed',
     progressInterruptedSuffix: ' · {interrupted} stopped',
     overviewThreadsTitle: 'Threads ({count})',
@@ -511,8 +516,10 @@ export const DICTIONARIES = {
     // Native Composer
     composerPlaceholder: 'Send a follow-up to @{name} (Enter to send, Shift+Enter for newline)…',
     composerPlaceholderRunning: '@{name} is currently running — wait for this turn to finish…',
+    composerPlaceholderStopping: '@{name} is stopping — wait for exit before sending a follow-up…',
     composerSendBtn: 'Send ↑',
     composerRunningBtn: 'Running…',
+    composerStoppingBtn: 'Stopping…',
     followupSendingBtn: 'Sending…',
     followupDisabledReclaimed: 'Session reclaimed — cannot follow up',
     followupDisabledNoThread: 'No Codex thread established yet',
@@ -520,6 +527,7 @@ export const DICTIONARIES = {
     composerHintFailed: '✕ Failed · send follow-up to fix',
     composerHintInterrupted: '■ Stopped · send message to resume',
     composerHintRunning: '● Running',
+    composerHintStopping: '● Stopping · waiting for process exit',
     // Members
     memberOpenWindowBtn: 'Open Chat Window ›',
     memberModeLabel: 'Mode',

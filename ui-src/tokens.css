@@ -1197,6 +1197,10 @@ html[data-theme="light"] .mode-switch-btn.active {
   background: var(--danger-soft);
   border-color: var(--danger-border);
 }
+.step-card.is-warn {
+  background: var(--saffron-soft);
+  border-color: var(--saffron-border);
+}
 .step-card-top {
   display: flex;
   align-items: center;
@@ -1204,11 +1208,22 @@ html[data-theme="light"] .mode-switch-btn.active {
   gap: 10px;
   font-size: 12px;
 }
+.step-card.is-warn .step-card-top {
+  align-items: flex-start;
+}
 .step-card-left {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+.step-card.is-warn .step-card-left {
+  align-items: flex-start;
+  flex: 1;
+}
+.step-icon-warn {
+  color: var(--saffron);
+  line-height: 1.5;
 }
 .step-label {
   font-family: var(--font-mono);
@@ -1217,6 +1232,20 @@ html[data-theme="light"] .mode-switch-btn.active {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.step-card.is-warn .step-label {
+  font-family: var(--font-sans);
+  color: #ffe099;
+  line-height: 1.5;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  overflow: visible;
+  text-overflow: clip;
+}
+html[data-theme="light"] .step-card.is-warn .step-label,
+body[data-theme="light"] .step-card.is-warn .step-label {
+  color: #92400e;
 }
 .step-detail {
   padding-left: 18px;
@@ -1228,6 +1257,13 @@ html[data-theme="light"] .mode-switch-btn.active {
   white-space: nowrap;
 }
 .step-card.is-fail .step-detail { color: #ff9ca6; }
+.step-card.is-warn .step-detail {
+  color: var(--saffron);
+  white-space: normal;
+  word-break: break-word;
+  overflow: visible;
+  text-overflow: clip;
+}
 
 /* Live Command Card */
 .live-cmd-card {

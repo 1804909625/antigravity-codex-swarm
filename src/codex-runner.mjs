@@ -583,6 +583,360 @@ export function buildInitialWorkerPrompt(plan, worker, workspaceInfo) {
   return lines.filter((l) => l !== null && l !== undefined).join('\n');
 }
 
+const POWERSHELL_VALUE_FLAGS = new Set([
+  '-executionpolicy',
+  '-ep',
+  '-windowstyle',
+  '-w',
+  '-inputformat',
+  '-if',
+  '-outputformat',
+  '-of',
+  '-workingdirectory',
+  '-wd',
+  '-configurationname',
+  '-settingsfile',
+  '-version',
+  '-v',
+  '-custompipename',
+]);
+
+const POWERSHELL_STOP_FLAGS = new Set([
+  '-file',
+  '-f',
+  '-encodedcommand',
+  '-e',
+  '-ec',
+]);
+
+const POSIX_LONG_VALUE_FLAGS = new Set([
+  '--rcfile',
+  '--init-file',
+]);
+
+const ERROR_TEXT_PREFIX_RE = /^(?:Error|Turn failed|Execution error)\s*:\s*/i;
+
+/**
+ * Normalize an error message body by stripping leading `Error:`, `Turn failed:`,
+ * or `Execution error:` prefixes and collapsing whitespace.
+ */
+export function normalizeErrorText(rawText) {
+  let s = String(rawText ?? '').trim();
+  if (!s) return '';
+  let prev;
+  do {
+    prev = s;
+    s = s.replace(ERROR_TEXT_PREFIX_RE, '').trim();
+  } while (s !== prev);
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function isErrorEventEntry(type, text) {
+  return (
+    type === 'error' ||
+    type === 'turn.failed' ||
+    ERROR_TEXT_PREFIX_RE.test(String(text || '').trim())
+  );
+}
+
+function isBackslashEscaped(str, idx) {
+  let count = 0;
+  for (let i = idx - 1; i >= 0 && str[i] === '\\'; i--) {
+    count++;
+  }
+  return count % 2 === 1;
+}
+
+function isBacktickEscaped(str, idx) {
+  let count = 0;
+  for (let i = idx - 1; i >= 0 && str[i] === '`'; i--) {
+    count++;
+  }
+  return count % 2 === 1;
+}
+
+function readNextShellToken(str, startIdx) {
+  let i = startIdx;
+  while (i < str.length && /\s/.test(str[i])) i++;
+  if (i >= str.length) return null;
+
+  const ch = str[i];
+  if (ch === '"' || ch === "'") {
+    const q = ch;
+    let j = i + 1;
+    while (j < str.length) {
+      if (str[j] === q) {
+        if (q === '"' && isBackslashEscaped(str, j)) {
+          j++;
+          continue;
+        }
+        return { token: str.slice(i, j + 1), end: j + 1 };
+      }
+      j++;
+    }
+    return { token: str.slice(i), end: str.length };
+  }
+
+  let j = i;
+  while (j < str.length && !/\s/.test(str[j])) j++;
+  return { token: str.slice(i, j), end: j };
+}
+
+function inspectBalancedOuterQuotes(str, shell) {
+  if (str.length < 2) return null;
+  const q = str[0];
+  if (q !== '"' && q !== "'") return null;
+  if (str[str.length - 1] !== q) return null;
+
+  if (q === '"') {
+    if (isBackslashEscaped(str, str.length - 1)) return null;
+    if (shell === 'powershell' && isBacktickEscaped(str, str.length - 1)) return null;
+    let usedDoubledDoubleQuote = false;
+    for (let i = 1; i < str.length - 1; i++) {
+      if (str[i] !== '"') continue;
+      if (isBackslashEscaped(str, i)) continue;
+      if (shell === 'powershell' && isBacktickEscaped(str, i)) continue;
+      if (shell === 'powershell' && str[i + 1] === '"' && i + 1 < str.length - 1) {
+        usedDoubledDoubleQuote = true;
+        i++;
+        continue;
+      }
+      return null;
+    }
+    return { quote: q, usedDoubledDoubleQuote };
+  }
+
+  // q === "'"
+  for (let i = 1; i < str.length - 1; i++) {
+    if (str[i] !== "'") continue;
+    if (shell === 'powershell' && str[i + 1] === "'" && i + 1 < str.length - 1) {
+      i++;
+      continue;
+    }
+    if (shell === 'posix' && str.slice(i, i + 4) === "'\\''" && i + 3 < str.length - 1) {
+      i += 3;
+      continue;
+    }
+    if (isBackslashEscaped(str, i)) continue;
+    return null;
+  }
+  return { quote: q, usedDoubledDoubleQuote: false };
+}
+
+function hasUnescapedQuoteAfterStart(str, q, shell) {
+  for (let i = 1; i < str.length; i++) {
+    if (str[i] !== q) continue;
+    if (q === '"') {
+      if (isBackslashEscaped(str, i)) continue;
+      if (shell === 'powershell' && isBacktickEscaped(str, i)) continue;
+      return true;
+    }
+    if (shell === 'powershell' && str[i + 1] === "'") {
+      i++;
+      continue;
+    }
+    if (shell === 'posix' && str.slice(i, i + 4) === "'\\''") {
+      i += 3;
+      continue;
+    }
+    if (isBackslashEscaped(str, i)) continue;
+    return true;
+  }
+  return false;
+}
+
+function countUnescapedDoubleQuotes(str) {
+  let count = 0;
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === '"' && !isBackslashEscaped(str, i)) count++;
+  }
+  return count;
+}
+
+function unescapePayloadQuotes(inner, q, shell, usedDoubledDoubleQuote = false) {
+  if (q === '"') {
+    let out = inner.replace(/\\"/g, '"');
+    if (shell === 'powershell') {
+      out = out.replace(/`"/g, '"');
+      if (usedDoubledDoubleQuote && !inner.includes('\\"')) {
+        out = out.replace(/""/g, '"');
+      }
+    }
+    return out;
+  }
+  if (q === "'") {
+    let out = inner;
+    if (shell === 'powershell') {
+      out = out.replace(/''/g, "'");
+    } else if (shell === 'posix') {
+      out = out.replace(/'\\''/g, "'");
+    }
+    return out.replace(/\\'/g, "'");
+  }
+  return inner;
+}
+
+function matchShellWrapperPrefix(str) {
+  // 1. Windows PowerShell / pwsh
+  const psExeRe =
+    /^(?:"(?:[^"]*?[\\/])?(?:powershell|pwsh)(?:\.exe)?"|'(?:[^']*?[\\/])?(?:powershell|pwsh)(?:\.exe)?'|(?:[^\s"']*[\\/])?(?:powershell|pwsh)(?:\.exe)?)(?=\s)/i;
+  const psMatch = str.match(psExeRe);
+  if (psMatch) {
+    let pos = psMatch[0].length;
+    while (pos < str.length) {
+      const next = readNextShellToken(str, pos);
+      if (!next) return null;
+      const tok = next.token;
+      pos = next.end;
+      if (!tok.startsWith('-')) return null;
+      const lower = tok.toLowerCase();
+      if (lower === '-command' || lower === '-c' || lower === '-commandwithargs' || lower === '-cwa') {
+        const payload = str.slice(pos).trim();
+        return payload ? { shell: 'powershell', payload } : null;
+      }
+      if (POWERSHELL_STOP_FLAGS.has(lower)) return null;
+      if (lower.includes(':')) {
+        const colonIdx = lower.indexOf(':');
+        const flagName = lower.slice(0, colonIdx);
+        if (flagName === '-command' || flagName === '-c') {
+          const payload = (tok.slice(colonIdx + 1) + str.slice(pos)).trim();
+          return payload ? { shell: 'powershell', payload } : null;
+        }
+        if (POWERSHELL_STOP_FLAGS.has(flagName)) return null;
+        continue;
+      }
+      if (POWERSHELL_VALUE_FLAGS.has(lower)) {
+        const val = readNextShellToken(str, pos);
+        if (!val) return null;
+        pos = val.end;
+        continue;
+      }
+      if (!/^-[a-z][a-z0-9-]*$/i.test(lower)) return null;
+    }
+    return null;
+  }
+
+  // 2. Windows cmd / cmd.exe
+  const cmdExeRe =
+    /^(?:"(?:[^"]*?[\\/])?cmd(?:\.exe)?"|'(?:[^']*?[\\/])?cmd(?:\.exe)?'|(?:[^\s"']*[\\/])?cmd(?:\.exe)?)(?=\s)/i;
+  const cmdMatch = str.match(cmdExeRe);
+  if (cmdMatch) {
+    let pos = cmdMatch[0].length;
+    while (pos < str.length) {
+      const next = readNextShellToken(str, pos);
+      if (!next) return null;
+      const tok = next.token;
+      pos = next.end;
+      if (!tok.startsWith('/')) return null;
+      const lower = tok.toLowerCase();
+      if (lower === '/c' || lower === '/k') {
+        const payload = str.slice(pos).trim();
+        return payload ? { shell: 'cmd', payload } : null;
+      }
+      if (!/^\/(?:[a-z]|e:(?:on|off)|f:(?:on|off)|v:(?:on|off)|t:[0-9a-f]{1,2})$/i.test(lower)) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  // 3. POSIX shells (bash, sh, zsh, fish, dash, ksh) with optional leading env
+  const posixExeRe =
+    /^(?:(?:(?:"(?:[^"]*?[\\/])?env"|'(?:[^']*?[\\/])?env'|(?:[^\s"']*[\\/])?env)\s+(?:-[a-zA-Z]+\s+)*))?(?:"(?:[^"]*?[\\/])?(?:bash|zsh|sh|fish|dash|ksh)(?:\.exe)?"|'(?:[^']*?[\\/])?(?:bash|zsh|sh|fish|dash|ksh)(?:\.exe)?'|(?:[^\s"']*[\\/])?(?:bash|zsh|sh|fish|dash|ksh)(?:\.exe)?)(?=\s)/i;
+  const posixMatch = str.match(posixExeRe);
+  if (posixMatch) {
+    let pos = posixMatch[0].length;
+    while (pos < str.length) {
+      const next = readNextShellToken(str, pos);
+      if (!next) return null;
+      const tok = next.token;
+      pos = next.end;
+      if (tok === '--') return null;
+      if (tok.startsWith('--')) {
+        if (tok === '--command') {
+          const payload = str.slice(pos).trim();
+          return payload ? { shell: 'posix', payload } : null;
+        }
+        if (POSIX_LONG_VALUE_FLAGS.has(tok)) {
+          const val = readNextShellToken(str, pos);
+          if (!val) return null;
+          pos = val.end;
+        }
+        continue;
+      }
+      if (!/^-[a-zA-Z]+$/.test(tok)) return null;
+      const letters = tok.slice(1);
+      if (letters.endsWith('o')) {
+        const val = readNextShellToken(str, pos);
+        if (!val) return null;
+        pos = val.end;
+        if (letters.includes('c')) {
+          const payload = str.slice(pos).trim();
+          return payload ? { shell: 'posix', payload } : null;
+        }
+        continue;
+      }
+      if (letters.includes('c')) {
+        const payload = str.slice(pos).trim();
+        return payload ? { shell: 'posix', payload } : null;
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Strip noisy OS shell wrappers (Windows PowerShell/pwsh, cmd, POSIX shells)
+ * and unwrap a single balanced outer quote pair (unescaping inner quotes cleanly)
+ * BEFORE any truncation is applied.
+ */
+export function stripShellWrapper(raw) {
+  let cmd = String(raw || '').trim();
+  if (!cmd) return '';
+
+  for (let pass = 0; pass < 3; pass++) {
+    const matched = matchShellWrapperPrefix(cmd);
+    if (!matched) break;
+    let payload = matched.payload;
+    const { shell } = matched;
+
+    const outer = inspectBalancedOuterQuotes(payload, shell);
+    if (outer) {
+      const inner = unescapePayloadQuotes(
+        payload.slice(1, -1),
+        outer.quote,
+        shell,
+        outer.usedDoubledDoubleQuote,
+      ).trim();
+      if (inner) payload = inner;
+    } else if (
+      shell === 'cmd' &&
+      payload.length >= 4 &&
+      payload.startsWith('""') &&
+      payload.endsWith('"')
+    ) {
+      const inner = payload.slice(1, -1).trim();
+      if (inner && countUnescapedDoubleQuotes(inner) % 2 === 0) {
+        payload = inner;
+      }
+    } else if (
+      (payload.startsWith('"') || payload.startsWith("'")) &&
+      !hasUnescapedQuoteAfterStart(payload, payload[0], shell)
+    ) {
+      const q = payload[0];
+      const inner = unescapePayloadQuotes(payload.slice(1), q, shell).trim();
+      if (inner) payload = inner;
+    }
+
+    if (!payload || payload === cmd) break;
+    cmd = payload;
+  }
+
+  return cmd.trim();
+}
+
 export function summarizeSdkEvent(ev) {
   if (!ev || typeof ev !== 'object') return null;
   const type = String(ev.type || '');
@@ -616,7 +970,7 @@ export function summarizeSdkEvent(ev) {
     };
   }
   if (type === 'turn.failed') {
-    const msg = ev.error?.message || 'Turn failed';
+    const msg = ev.error?.message || ev.message || 'Turn failed';
     return {
       type,
       error: msg,
@@ -626,7 +980,7 @@ export function summarizeSdkEvent(ev) {
     };
   }
   if (type === 'error') {
-    const msg = ev.message || 'Stream error';
+    const msg = ev.message || ev.error?.message || 'Stream error';
     return {
       type,
       error: msg,
@@ -667,14 +1021,26 @@ export function summarizeSdkEvent(ev) {
       };
     }
     if (itemType === 'command_execution') {
-      const cmd = compactText(item.command || '', 100);
+      const unwrapped = stripShellWrapper(item.command || '');
       const exitSuffix =
         isCompleted && item.exit_code !== undefined ? ` (exit ${item.exit_code})` : '';
+      const activityPrefix = `${isCompleted ? 'Ran' : 'Running'}: `;
+      const textPrefix = `Command ${isCompleted ? 'done' : 'started'}: `;
+      const activityBudget = Math.min(
+        144,
+        Math.max(24, 160 - activityPrefix.length - exitSuffix.length),
+      );
+      const eventBudget = Math.min(
+        235,
+        Math.max(24, 260 - textPrefix.length - exitSuffix.length),
+      );
+      const activityCmd = compactText(unwrapped, activityBudget);
+      const eventCmd = compactText(unwrapped, eventBudget);
       return {
         type,
         itemType,
-        activity: `${isCompleted ? 'Ran' : 'Running'}: ${cmd}${exitSuffix}`,
-        text: isUpdated ? null : `Command ${isCompleted ? 'done' : 'started'}: ${cmd}${exitSuffix}`,
+        activity: `${activityPrefix}${activityCmd}${exitSuffix}`,
+        text: isUpdated ? null : `${textPrefix}${eventCmd}${exitSuffix}`,
         milestone: isCompleted || type === 'item.started',
         throttled: isUpdated,
       };
@@ -1171,10 +1537,18 @@ export class CodexSwarmRunner {
         const recentEvents = Array.isArray(existing.recentEvents)
           ? [...existing.recentEvents]
           : [];
+        const turnErrorKeys = new Set();
         let lastFlushAt = 0;
 
         const pushEvent = (type, text) => {
           if (!text) return;
+          if (isErrorEventEntry(type, text)) {
+            const norm = normalizeErrorText(text);
+            if (norm) {
+              if (turnErrorKeys.has(norm)) return;
+              turnErrorKeys.add(norm);
+            }
+          }
           recentEvents.push({ ts: new Date().toISOString(), type, text });
           if (recentEvents.length > MAX_RECENT_EVENTS) {
             recentEvents.splice(0, recentEvents.length - MAX_RECENT_EVENTS);
@@ -1285,10 +1659,16 @@ export class CodexSwarmRunner {
           if (!controller.signal.aborted) {
             const errMsg = err?.message || String(err);
             const isGenericCliExit = /^Codex Exec exited with code \d+/i.test(errMsg);
+            const normErrMsg = normalizeErrorText(errMsg);
+            const normTurnErr = normalizeErrorText(turnError);
             if (!turnError) {
               turnError = errMsg;
               pushEvent('error', `Execution error: ${errMsg}`);
-            } else if (!isGenericCliExit && !turnError.includes(errMsg.trim())) {
+            } else if (
+              !isGenericCliExit &&
+              !turnError.includes(errMsg.trim()) &&
+              (!normErrMsg || normErrMsg !== normTurnErr)
+            ) {
               turnError = `${turnError} (${errMsg.trim()})`;
               pushEvent('error', `Execution error: ${errMsg}`);
             }

@@ -217,3 +217,296 @@ test('P2-2: dotfile changedFiles paths preserve leading dots instead of strippin
     assert.ok(!text.includes('C:\\repo\\app\\github/'), 'must never strip leading dot from .github');
   }
 });
+
+test('F1 UI: failed turn deduplicates Error + Turn failed into 1 complete banner-error, 0 is-fail cards, and keeps raw log record', async t => {
+  const fullErr =
+    'Upstream API quota limit reached for organization tier-pro while streaming turn output; please wait for window reset or switch model [COMPLETE-ERR-TAIL-F1-774]';
+  const ts1 = '2026-12-06T20:10:01.000Z';
+  const ts2 = '2026-12-06T20:10:02.000Z';
+  const ts3 = '2026-12-06T20:10:03.000Z';
+
+  const sc = dashboard('A');
+  sc.workerStates = [{
+    workerName: worker.name,
+    status: 'failed',
+    threadId: 'local-thread-f1',
+    error: fullErr,
+    lastError: fullErr,
+    lastDurationMs: 2000,
+    turns: [{ turnIndex: 1, ts: ts1, completedAt: ts3, durationMs: 2000, status: 'failed', error: fullErr }],
+    recentEvents: [
+      { type: 'turn.started', text: 'Turn started', ts: ts1 },
+      { type: 'item.started', text: 'Command started: git status --short', ts: ts1 },
+      { type: 'item.completed', text: 'Command done: git status --short (exit 0)', ts: ts2 },
+      { type: 'error', text: `Error: ${fullErr}`, ts: ts2 },
+      { type: 'turn.failed', text: `Turn failed: ${fullErr}`, ts: ts3 },
+    ],
+  }];
+
+  const { frame } = await mount(t, async name => {
+    assert.equal(name, 'app_get_dashboard_state');
+    return snapshot(sc);
+  });
+
+  await frame.locator('[data-subview="feed"]').click();
+  await frame.locator('[data-bf="tester"]').click();
+  await frame.locator('[data-toggle-worked]').click();
+
+  const banners = frame.locator('#board-stream .banner-error');
+  assert.equal(await banners.count(), 1, 'must render exactly 1 .banner-error in session view');
+  const bannerText = await banners.first().textContent();
+  assert.ok(bannerText.includes(fullErr), 'single .banner-error must show complete untruncated error message');
+  assert.equal(await frame.locator('#board-stream .step-card.is-fail').count(), 0,
+    'must render 0 duplicate .step-card.is-fail cards for the turn error');
+  assert.equal(await frame.locator('#board-stream .step-card').count(), 1,
+    'unrelated completed command step card should remain visible');
+
+  // Switching to Compact/Raw log view must still show the error log record
+  await frame.locator('#btn-mode-raw').click();
+  const errRawRow = frame.locator('#board-stream .raw-log-row', { hasText: 'COMPLETE-ERR-TAIL-F1-774' });
+  await errRawRow.waitFor();
+  assert.equal(await errRawRow.count(), 1, 'Compact/Raw log view must show exactly 1 deduplicated error record');
+  assert.ok((await errRawRow.textContent()).includes('✕'));
+});
+
+test('F2 UI: long Notice event renders as wrapping amber is-warn card without truncation or failure icon', async t => {
+  const longNotice =
+    'Notice: Model reasoning effort was automatically adjusted from xhigh to high because current provider slot capacity is saturated; execution continues uninterrupted with full repository context [FULL-NOTICE-TAIL-F2-882].';
+  const ts = '2026-12-06T20:11:00.000Z';
+
+  const sc = dashboard('A');
+  sc.workerStates = [{
+    workerName: worker.name,
+    status: 'completed',
+    threadId: 'local-thread-f2',
+    lastMessage: 'Completed with notice',
+    turns: [{ turnIndex: 1, ts, completedAt: ts, durationMs: 1200, response: 'Completed with notice' }],
+    recentEvents: [
+      { type: 'item.completed', text: longNotice, ts },
+      { type: 'turn.completed', text: 'Turn completed', ts },
+    ],
+  }];
+
+  const { frame, notify } = await mount(t, async name => {
+    assert.equal(name, 'app_get_dashboard_state');
+    return snapshot(sc);
+  });
+
+  await frame.locator('[data-subview="feed"]').click();
+  await frame.locator('[data-bf="tester"]').click();
+  await frame.locator('[data-toggle-worked]').click();
+
+  const warnCards = frame.locator('#board-stream .step-card.is-warn');
+  assert.equal(await warnCards.count(), 1, 'Notice event must render as .step-card.is-warn');
+  assert.equal(await frame.locator('#board-stream .step-card.is-fail').count(), 0,
+    'Notice event must NOT render as .step-card.is-fail');
+
+  const cardText = await warnCards.first().textContent();
+  assert.ok(cardText.includes('FULL-NOTICE-TAIL-F2-882'), 'Notice card must display full notice text without truncation');
+  assert.ok(!cardText.includes('✕'), 'Notice card must NOT display error icon ✕');
+  assert.ok(cardText.includes('⚠'), 'Notice card should display warning icon ⚠');
+
+  const stylesDark = await warnCards.first().locator('.step-label').evaluate(el => {
+    const cs = getComputedStyle(el);
+    return { whiteSpace: cs.whiteSpace, textOverflow: cs.textOverflow, overflow: cs.overflow, color: cs.color };
+  });
+  assert.equal(stylesDark.whiteSpace, 'normal', 'Notice label must wrap lines (white-space: normal)');
+  assert.notEqual(stylesDark.textOverflow, 'ellipsis', 'Notice label must not truncate with ellipsis');
+
+  // Verify light theme also preserves wrapping and updates contrast color
+  await notify('ui/notifications/host-context-changed', { theme: 'light' });
+  await frame.waitForFunction(() => document.body.dataset.theme === 'light');
+  const stylesLight = await warnCards.first().locator('.step-label').evaluate(el => {
+    const cs = getComputedStyle(el);
+    return { whiteSpace: cs.whiteSpace, textOverflow: cs.textOverflow, color: cs.color };
+  });
+  assert.equal(stylesLight.whiteSpace, 'normal');
+  assert.notEqual(stylesLight.textOverflow, 'ellipsis');
+  assert.notEqual(stylesLight.color, stylesDark.color, 'Notice text color should adapt between dark and light themes');
+});
+
+test('F3 UI: distinct Windows PowerShell wrapped long commands render as distinct step cards without wrapper or dangling quotes', async t => {
+  const psPrefix = '"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -Command ';
+  const cmdA = `${psPrefix}"Get-ChildItem -Path src/workers/diagnostics -Recurse -File | Where-Object { $_.Length -gt 1024 } | Select-Object FullName, Length | Sort-Object Length -Descending"`;
+  const cmdB = `${psPrefix}"Get-ChildItem -Path src/workers/diagnostics -Recurse -File | Where-Object { $_.Length -gt 1024 } | Select-Object FullName, LastWriteTime | Sort-Object Name -Ascending"`;
+  const ts = '2026-12-06T20:12:00.000Z';
+
+  const sc = dashboard('A');
+  sc.workerStates = [{
+    workerName: worker.name,
+    status: 'completed',
+    threadId: 'local-thread-f3',
+    lastMessage: 'Inspected diagnostics',
+    turns: [{ turnIndex: 1, ts, completedAt: ts, durationMs: 1500, response: 'Inspected diagnostics' }],
+    recentEvents: [
+      { type: 'item.started', text: `Command started: ${cmdA}`, ts },
+      { type: 'item.started', text: `Command started: ${cmdB}`, ts },
+      { type: 'item.completed', text: `Command done: ${cmdB} (exit 1)`, ts },
+      { type: 'item.completed', text: `Command done: ${cmdA} (exit 0)`, ts },
+      { type: 'turn.completed', text: 'Turn completed', ts },
+    ],
+  }];
+
+  const { frame } = await mount(t, async name => {
+    assert.equal(name, 'app_get_dashboard_state');
+    return snapshot(sc);
+  });
+
+  await frame.locator('[data-subview="feed"]').click();
+  await frame.locator('[data-bf="tester"]').click();
+  await frame.locator('[data-toggle-worked]').click();
+
+  const cards = frame.locator('#board-stream .step-card');
+  assert.equal(await cards.count(), 2, 'two distinct wrapped commands must produce 2 distinct step cards');
+  assert.equal(await frame.locator('#board-stream .step-card.is-fail').count(), 1, 'only exit-1 command should be is-fail');
+
+  const label0 = (await cards.nth(0).locator('.step-label').textContent()).trim();
+  const detail0 = (await cards.nth(0).locator('.step-detail').textContent()).trim();
+  const label1 = (await cards.nth(1).locator('.step-label').textContent()).trim();
+  const detail1 = (await cards.nth(1).locator('.step-detail').textContent()).trim();
+
+  assert.notEqual(label0, label1, 'distinct long commands must render distinct step labels');
+  assert.ok(!/powershell\.exe/i.test(label0) && !/powershell\.exe/i.test(label1), 'PowerShell wrapper must be stripped');
+  assert.ok(label0.includes('Sort-Object Length -Descending'), 'first step must preserve tail of command A');
+  assert.equal(detail0, 'exit 0');
+  assert.ok(label1.includes('Sort-Object Name -Ascending'), 'second step must preserve tail of command B');
+  assert.equal(detail1, 'exit 1');
+  for (const lbl of [label0, label1]) {
+    const body = lbl.replace(/^Ran\s+/, '');
+    assert.equal(body.startsWith('"') || body.endsWith('"'), false, `step label must not have dangling quotes: ${lbl}`);
+  }
+});
+
+test('stopping UI: topbar renders active/stopping status (not Ready) and disables follow-up composer', async t => {
+  const ts = '2026-12-06T20:15:00.000Z';
+  const sc = dashboard('A');
+  sc.workerStates = [{
+    workerName: worker.name,
+    status: 'stopping',
+    threadId: 'local-thread-stopping',
+    currentActivity: 'Running: npm test',
+    turns: [],
+    recentEvents: [
+      { type: 'turn.started', text: 'Turn started', ts },
+      { type: 'item.started', text: 'Command started: npm test', ts },
+    ],
+  }];
+
+  const { frame, calls } = await mount(t, async name => {
+    assert.equal(name, 'app_get_dashboard_state');
+    return snapshot(sc);
+  });
+
+  const badgeText = (await frame.locator('#home-run-badge-text').textContent()).trim();
+  assert.notEqual(badgeText, 'Ready', 'stopping worker must NOT drop topbar badge back to Ready');
+  assert.notEqual(badgeText, 'Done', 'stopping worker must NOT drop topbar badge to Done');
+  assert.ok(/stopping|running/i.test(badgeText), `expected active/stopping topbar badge, got: ${badgeText}`);
+  const badgeClasses = (await frame.locator('#home-run-badge').getAttribute('class')) || '';
+  assert.ok(/\bis-(?:running|stopping)\b/.test(badgeClasses), `expected active badge class, got: ${badgeClasses}`);
+
+  await frame.locator('[data-subview="feed"]').click();
+  await frame.locator('[data-bf="tester"]').click();
+
+  const workedText = (await frame.locator('#board-stream [data-toggle-worked]').first().textContent()).trim();
+  assert.ok(workedText.includes('Stopping'), `expected Stopping workedLabel, got: ${workedText}`);
+  assert.ok(!workedText.includes('Pending'), `must not render Pending workedLabel while stopping: ${workedText}`);
+
+  const input = frame.locator('#native-composer-input');
+  const send = frame.locator('#native-composer-send');
+  assert.equal(await input.isDisabled(), true, 'follow-up textarea must be disabled while stopping');
+  assert.equal(await send.isDisabled(), true, 'follow-up send button must be disabled while stopping');
+  assert.equal(await send.getAttribute('data-can-send'), '0', 'send button data-can-send must be 0 while stopping');
+  assert.equal(calls.filter(c => c.name === 'codex_worker_send').length, 0);
+});
+
+test('Global View falls back to recentPlans[0] when selected plan is reclaimed, while scoped aux_pane stays locked', async t => {
+  // Part 1: Global View (isGlobalView = true) falls back to fallbackPlan when selected plan is missing
+  let reclaimedB = false;
+  let allMissing = false;
+  const { frame, calls } = await mount(t, async (name, args) => {
+    if (name === 'app_refresh_codex_status') {
+      return snapshot({ codexStatus: { source: 'local_cache', account: { loggedIn: false } } });
+    }
+    assert.equal(name, 'app_get_dashboard_state');
+    if (allMissing) {
+      return snapshot({
+        settings: { locale: 'en' },
+        catalog: { groups: [], allModels: [] },
+        requestedPlanMissing: true,
+        activePlan: null,
+        workerStates: [],
+        recentPlans: [{ id: 'GHOST', swarmTitle: 'GHOST', workerCount: 1, completedCount: 0 }],
+      });
+    }
+    if (reclaimedB && args.planId === 'B') {
+      return snapshot({
+        settings: { locale: 'en' },
+        catalog: { groups: [], allModels: [] },
+        requestedPlanMissing: true,
+        activePlan: null,
+        workerStates: [],
+        recentPlans: [{ id: 'A', swarmTitle: 'A', workerCount: 1, completedCount: 1 }],
+      });
+    }
+    return snapshot(dashboard(args.planId || 'A'));
+  }, { serverTools: {} });
+
+  const picker = frame.locator('#global-plan-select');
+  await picker.selectOption('B');
+  await frame.getByText('Goal B', { exact: true }).waitFor();
+
+  reclaimedB = true;
+  await frame.locator('#btn-refresh').click();
+  await frame.getByText('Goal A', { exact: true }).waitFor();
+  assert.equal(await picker.inputValue(), 'A', 'Global View must switch picker to fallback plan A');
+
+  const dashPlanIds = calls.filter(c => c.name === 'app_get_dashboard_state').map(c => c.arguments.planId);
+  assert.equal(dashPlanIds.at(-1), 'A', 'Global View must reload fallback plan A after B is missing');
+
+  // Loop guard: if fallback plan also returns requestedPlanMissing, stop without infinite recursion
+  const beforeLoopGuardCount = calls.filter(c => c.name === 'app_get_dashboard_state').length;
+  allMissing = true;
+  await frame.locator('#btn-refresh').click();
+  await frame.locator('#home-empty').waitFor({ state: 'visible' });
+  await new Promise(r => setTimeout(r, 250));
+  const afterLoopGuardDelta = calls.filter(c => c.name === 'app_get_dashboard_state').length - beforeLoopGuardCount;
+  assert.ok(afterLoopGuardDelta <= 3, `Global View fallback must stop on missing fallback (got ${afterLoopGuardDelta} calls)`);
+
+  // Part 2: Scoped aux_pane view (!isGlobalView) stays locked when requestedPlanMissing is true
+  const scopedHost = await openApp({
+    htmlPath,
+    hostCapabilities: { serverTools: {}, message: { text: {} } },
+    toolResult: { structuredContent: { planId: 'B', conversationId: 'conv-scoped' } },
+    onTool: async name => {
+      assert.equal(name, 'app_get_dashboard_state');
+      return snapshot({
+        settings: { locale: 'en' },
+        catalog: { groups: [], allModels: [] },
+        boundConversationId: 'conv-scoped',
+        requestedPlanMissing: true,
+        activePlan: null,
+        workerStates: [],
+        recentPlans: [{ id: 'A', swarmTitle: 'A', workerCount: 1, completedCount: 1 }],
+      });
+    },
+  });
+  t.after(async () => {
+    await scopedHost.close();
+    assert.deepEqual(scopedHost.errors, [], 'unhandled errors in scoped aux_pane browser');
+  });
+
+  await scopedHost.frame.locator('#home-empty').waitFor({ state: 'visible' });
+  for (let i = 0; i < 40 && !scopedHost.calls.some(c => c.name === 'app_get_dashboard_state' && c.arguments.planId === 'B'); i++) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  await new Promise(r => setTimeout(r, 250));
+  const scopedDashCalls = scopedHost.calls.filter(c => c.name === 'app_get_dashboard_state');
+  assert.ok(scopedDashCalls.some(c => c.arguments.planId === 'B'), 'scoped aux_pane must query its bound planId B');
+  assert.equal(
+    scopedDashCalls.some(c => c.arguments.planId === 'A'),
+    false,
+    'scoped aux_pane must NOT switch to fallback plan A when requestedPlanMissing is true',
+  );
+  assert.equal(await scopedHost.frame.getByText('Goal A', { exact: true }).count(), 0);
+  assert.equal(await scopedHost.frame.locator('#global-picker-bar').isVisible(), false);
+});

@@ -242,6 +242,15 @@ function setBusy(flag) {
 }
 
 function statusPalette(status) {
+  if (status === 'stopping') {
+    return {
+      main: '#ffb829',
+      text: 'var(--saffron)',
+      bg: 'var(--saffron-soft)',
+      border: '#ffb829',
+      icon: '●',
+    };
+  }
   const norm = normalizeAvatarStatus(status);
   if (norm === 'running') {
     return {
@@ -354,11 +363,16 @@ function getWorkerEffectiveStatus(plan, st) {
 
 function getWorkerOneLine(plan, w, st, loc) {
   const effStatus = getWorkerEffectiveStatus(plan, st);
-  if (effStatus === 'running') {
-    return cleanActivityLine(st?.currentActivity || t(loc, 'overviewNoActivity'), 130);
+  if (effStatus === 'running' || effStatus === 'stopping') {
+    return cleanActivityLine(
+      st?.currentActivity ||
+        (effStatus === 'stopping' ? t(loc, 'statusStopping') : t(loc, 'overviewNoActivity')),
+      130,
+    );
   }
-  if (effStatus === 'failed' && st?.error) {
-    return cleanActivityLine(st.error, 130);
+  const errText = st?.error || st?.lastError;
+  if (effStatus === 'failed' && errText) {
+    return cleanActivityLine(errText, 130);
   }
   if (st?.lastMessage) {
     return stripMarkdownInline(st.lastMessage, 130);
@@ -392,6 +406,13 @@ function getWorkerProgress(plan, st, loc) {
       label: filesCount > 0 ? t(loc, 'workerFiles', { count: filesCount }) : `${pct}%`,
     };
   }
+  if (effStatus === 'stopping') {
+    const pct = Math.min(88, Math.max(22, 18 + eventsCount * 5));
+    return {
+      pct,
+      label: t(loc, 'statusStopping'),
+    };
+  }
   if (effStatus === 'failed') return { pct: 45, label: '✕' };
   if (effStatus === 'cancelled' || effStatus === 'interrupted') return { pct: 35, label: '■' };
   return { pct: 8, label: '0%' };
@@ -401,6 +422,7 @@ function collectPlanMetrics(plan, workerStates) {
   const workers = Array.isArray(plan?.workers) ? plan.workers : [];
   let completed = 0;
   let running = 0;
+  let stopping = 0;
   let failed = 0;
   let interrupted = 0;
   let totalIn = 0;
@@ -413,7 +435,10 @@ function collectPlanMetrics(plan, workerStates) {
     const effStatus = getWorkerEffectiveStatus(plan, st);
     const norm = normalizeAvatarStatus(effStatus);
     if (norm === 'completed') completed++;
-    else if (norm === 'running') running++;
+    else if (effStatus === 'stopping') {
+      running++;
+      stopping++;
+    } else if (norm === 'running') running++;
     else if (norm === 'failed') failed++;
     else if (norm === 'interrupted') interrupted++;
 
@@ -443,6 +468,7 @@ function collectPlanMetrics(plan, workerStates) {
     total: workers.length,
     completed,
     running,
+    stopping,
     failed,
     interrupted,
     totalIn,
@@ -1420,10 +1446,21 @@ function patchGlobalPlanPicker() {
     count: recentPlans.length,
   });
 
+  const activePlan = state.dashboard.activePlan;
+  const activeMetrics = activePlan
+    ? collectPlanMetrics(activePlan, state.dashboard.workerStates || [])
+    : null;
+  const resolvePickerStatus = (p) => {
+    if (activePlan && p.id === activePlan.id && activeMetrics && activeMetrics.running > 0) {
+      return activeMetrics.stopping === activeMetrics.running ? 'stopping' : 'running';
+    }
+    return p.runningCount > 0 ? 'running' : p.status;
+  };
+
   const sig = recentPlans
     .map(
       (p) =>
-        `${p.id}|${p.status}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.swarmTitle}|${loc}`,
+        `${p.id}|${resolvePickerStatus(p)}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.swarmTitle}|${loc}`,
     )
     .join(';;');
 
@@ -1433,7 +1470,7 @@ function patchGlobalPlanPicker() {
     for (const p of recentPlans) {
       const opt = document.createElement('option');
       opt.value = p.id;
-      const stTxt = statusLabel(p.runningCount > 0 ? 'running' : p.status, loc);
+      const stTxt = statusLabel(resolvePickerStatus(p), loc);
       const timeStr = formatPlanTimeShort(p.updatedAt || p.createdAt);
       opt.textContent = `[${stTxt}] ${p.swarmTitle} (${p.completedCount}/${p.workerCount})${timeStr ? ` · ${timeStr}` : ''}`;
       frag.appendChild(opt);
@@ -1483,6 +1520,7 @@ function patchHomeHeader() {
     dom.homeTitle.textContent = t(loc, 'brandTitle');
     dom.homeTitle.title = t(loc, 'brandTitle');
     dom.stopAllArea.innerHTML = '';
+    dom.stopAllArea.dataset.sig = '';
     dom.homeRunBadge.classList.remove('is-running');
     dom.homeRunBadgeText.textContent = t(loc, 'liveBadgeIdle');
     return;
@@ -1492,24 +1530,29 @@ function patchHomeHeader() {
   dom.homeTitle.title = plan.swarmTitle || '';
 
   const metrics = collectPlanMetrics(plan, workerStates);
-  const allDone = metrics.total > 0 && metrics.completed === metrics.total && metrics.running === 0;
-  dom.homeRunBadge.classList.toggle('is-running', metrics.running > 0);
+  const hasActive = metrics.running > 0;
+  const allActiveStopping = hasActive && metrics.stopping === metrics.running;
+  const allDone = metrics.total > 0 && metrics.completed === metrics.total && !hasActive;
+  dom.homeRunBadge.classList.toggle('is-running', hasActive);
   dom.homeRunBadgeText.textContent =
-    metrics.running > 0
-      ? t(loc, 'liveBadgeRunning')
-      : allDone
-        ? t(loc, 'liveBadgeDone')
-        : t(loc, 'liveBadgeIdle');
+    allActiveStopping
+      ? t(loc, 'statusStopping')
+      : hasActive
+        ? t(loc, 'liveBadgeRunning')
+        : allDone
+          ? t(loc, 'liveBadgeDone')
+          : t(loc, 'liveBadgeIdle');
 
   // Stop All with inline two-step confirmation
-  if (metrics.running === 0) {
+  if (!hasActive) {
     state.stopAllArmed = false;
     dom.stopAllArea.innerHTML = '';
+    dom.stopAllArea.dataset.sig = '';
     return;
   }
 
   const stoppingAll = state.stoppingKeys.has(`${plan.id}:__all__`);
-  const stopSig = `${plan.id}|${metrics.running}|${state.stopAllArmed}|${stoppingAll}|${loc}`;
+  const stopSig = `${plan.id}|${metrics.running}|${metrics.stopping}|${state.stopAllArmed}|${stoppingAll}|${loc}`;
   if (dom.stopAllArea.dataset.sig === stopSig) return;
   dom.stopAllArea.dataset.sig = stopSig;
 
@@ -1594,9 +1637,11 @@ function patchOverviewSubView(plan, workerStates) {
 
   dom.overviewGoalText.textContent = plan.goal || plan.swarmTitle || t(loc, 'goalCardEmpty');
 
+  const activeRunning = Math.max(0, m.running - m.stopping);
   const metaParts = [];
   if (m.completed) metaParts.push(`${m.completed} ${t(loc, 'statusCompleted')}`);
-  if (m.running) metaParts.push(`${m.running} ${t(loc, 'statusRunning')}`);
+  if (activeRunning) metaParts.push(`${activeRunning} ${t(loc, 'statusRunning')}`);
+  if (m.stopping) metaParts.push(`${m.stopping} ${t(loc, 'statusStopping')}`);
   if (m.failed) metaParts.push(`${m.failed} ${t(loc, 'statusFailed')}`);
   if (m.interrupted) metaParts.push(`${m.interrupted} ${t(loc, 'statusInterrupted')}`);
   const summaryHtml = escapeHtml(metaParts.join(' · '));
@@ -1609,8 +1654,11 @@ function patchOverviewSubView(plan, workerStates) {
 
   // Progress summary bar badge state
   if (m.running > 0) {
-    dom.overviewCheckBadge.style.background = 'var(--iris-soft)';
-    dom.overviewCheckBadge.style.color = 'var(--iris-text)';
+    const onlyStopping = m.stopping === m.running;
+    dom.overviewCheckBadge.style.background = onlyStopping
+      ? 'var(--saffron-soft)'
+      : 'var(--iris-soft)';
+    dom.overviewCheckBadge.style.color = onlyStopping ? 'var(--saffron)' : 'var(--iris-text)';
     dom.overviewCheckBadge.innerHTML = '<span class="spin-ring"></span>';
   } else if (m.failed > 0) {
     dom.overviewCheckBadge.style.background = 'var(--danger-soft)';
@@ -1626,8 +1674,11 @@ function patchOverviewSubView(plan, workerStates) {
   let sumHtml = escapeHtml(
     t(loc, 'overviewProgressDone', { completed: m.completed, total: m.total }),
   );
-  if (m.running) {
-    sumHtml += `<span style="color:var(--iris-text);">${escapeHtml(t(loc, 'progressRunningSuffix', { running: m.running }))}</span>`;
+  if (activeRunning) {
+    sumHtml += `<span style="color:var(--iris-text);">${escapeHtml(t(loc, 'progressRunningSuffix', { running: activeRunning }))}</span>`;
+  }
+  if (m.stopping) {
+    sumHtml += `<span style="color:var(--saffron);">${escapeHtml(t(loc, 'progressStoppingSuffix', { stopping: m.stopping }))}</span>`;
   }
   if (m.failed) {
     sumHtml += `<span style="color:var(--danger);">${escapeHtml(t(loc, 'progressFailedSuffix', { failed: m.failed }))}</span>`;
@@ -1756,8 +1807,11 @@ function patchOverviewSubView(plan, workerStates) {
 // =========================================================================
 // TAB 2: LIVE FEED / AUTHENTIC NATIVE CONVERSATION WINDOW
 // =========================================================================
-function renderStepIcon(kind, ok) {
+function renderStepIcon(kind, ok, level) {
   if (ok === null) return '<span class="spin-ring"></span>';
+  if (kind === 'notice' || level === 'warn') {
+    return '<span class="step-icon-warn" style="color:var(--saffron);flex-shrink:0;">⚠</span>';
+  }
   if (ok === false) return '<span style="color:var(--danger);flex-shrink:0;">✕</span>';
   if (kind === 'read') return '<span style="color:var(--fg-3);flex-shrink:0;">⌕</span>';
   if (kind === 'edit') return '<span style="color:var(--ok);flex-shrink:0;">✎</span>';
@@ -1811,11 +1865,11 @@ function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
 
         <div class="agent-turn-body${showAgentBadge ? ' is-indented' : ''}">
           ${
-            hasTrace || turn.isRunning
+            hasTrace || turn.isRunning || turn.isStopping
               ? `
             <div>
               <button type="button" class="acc-toggle-btn dala-trans" data-toggle-worked="${escapeHtml(turn.id)}">
-                ${turn.isRunning ? '<span class="spin-ring"></span>' : ''}
+                ${turn.isRunning || turn.isStopping ? '<span class="spin-ring"></span>' : ''}
                 <span>${escapeHtml(turn.workedLabel)}</span>
                 <span class="caret-rot${workedOpen ? ' is-open' : ''}">›</span>
               </button>
@@ -1844,20 +1898,29 @@ function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
                     ${
                       turn.steps.length
                         ? turn.steps
-                            .map(
-                              (s) => `
-                          <div class="step-card${s.ok === false ? ' is-fail' : ''}">
+                            .map((s) => {
+                              const isWarn = s.kind === 'notice' || s.level === 'warn';
+                              const isFail = !isWarn && s.ok === false;
+                              const cardCls = isWarn ? ' is-warn' : isFail ? ' is-fail' : '';
+                              const tsColor = isFail
+                                ? 'var(--danger)'
+                                : isWarn
+                                  ? 'var(--saffron)'
+                                  : 'var(--fg-3)';
+                              const displayText = isWarn ? s.fullText || s.label : s.label;
+                              return `
+                          <div class="step-card${cardCls}">
                             <div class="step-card-top">
                               <div class="step-card-left">
-                                ${renderStepIcon(s.kind, s.ok)}
-                                <span class="step-label" title="${escapeHtml(s.label)}">${escapeHtml(s.label)}</span>
+                                ${renderStepIcon(s.kind, s.ok, s.level)}
+                                <span class="step-label" title="${escapeHtml(displayText)}">${escapeHtml(displayText)}</span>
                               </div>
-                              <span class="tiny mono" style="flex-shrink:0;color:${s.ok === false ? 'var(--danger)' : 'var(--fg-3)'};">${escapeHtml(formatShortTime(s.ts))}</span>
+                              <span class="tiny mono" style="flex-shrink:0;color:${tsColor};">${escapeHtml(formatShortTime(s.ts))}</span>
                             </div>
                             ${s.detail ? `<div class="step-detail">${escapeHtml(s.detail)}</div>` : ''}
                           </div>
-                        `,
-                            )
+                        `;
+                            })
                             .join('')
                         : ''
                     }
@@ -1918,7 +1981,14 @@ function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
               <span>${escapeHtml(t(loc, turn.liveCommand ? 'feedRunningHintCmd' : 'feedRunningHintThink'))}</span>
             </div>
           `
-              : ''
+              : turn.isStopping
+                ? `
+            <div class="running-shimmer-row working-shimmer">
+              <span class="run-status-dot dot-live" style="background:var(--saffron);"></span>
+              <span>${escapeHtml(cleanActivityLine(st?.currentActivity || t(loc, 'statusStopping'), 160))}</span>
+            </div>
+          `
+                : ''
           }
         </div>
       </div>
@@ -1983,8 +2053,10 @@ function patchFeedSubView(animateBody = false) {
   // Window Header
   if (isAll) {
     const m = collectPlanMetrics(plan, workerStates);
+    const activeRunning = Math.max(0, m.running - m.stopping);
     const parts = [];
-    if (m.running) parts.push(`${m.running} ${t(loc, 'statusRunning')}`);
+    if (activeRunning) parts.push(`${activeRunning} ${t(loc, 'statusRunning')}`);
+    if (m.stopping) parts.push(`${m.stopping} ${t(loc, 'statusStopping')}`);
     if (m.completed) parts.push(`${m.completed} ${t(loc, 'statusCompleted')}`);
     if (m.failed) parts.push(`${m.failed} ${t(loc, 'statusFailed')}`);
     if (m.interrupted) parts.push(`${m.interrupted} ${t(loc, 'statusInterrupted')}`);
@@ -2092,7 +2164,7 @@ function patchFeedStreamOnly(animateBody = false) {
   const streamSig = `${loc}|${plan.id}|${state.boardFilter}|${state.boardMode}|${[...state.expandedWorked].join(',')}|${[...state.expandedThoughts].join(',')}|${targetWorkers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
-      return `${w.name}:${st?.status || ''}:${st?.recentEvents?.length || 0}:${st?.turns?.length || 0}:${(st?.lastMessage || '').length}:${st?.currentActivity || ''}:${st?.error || ''}`;
+      return `${w.name}:${st?.status || ''}:${st?.recentEvents?.length || 0}:${st?.turns?.length || 0}:${(st?.lastMessage || '').length}:${st?.currentActivity || ''}:${st?.error || st?.lastError || ''}`;
     })
     .join('|')}`;
 
@@ -2128,7 +2200,7 @@ function patchFeedStreamOnly(animateBody = false) {
               const badgeColor =
                 r.status === 'fail'
                   ? 'var(--danger)'
-                  : r.status === 'running'
+                  : r.status === 'warn' || r.status === 'running'
                     ? 'var(--saffron)'
                     : r.status === 'ok'
                       ? 'var(--ok)'
@@ -2158,9 +2230,10 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
     const failedW = workers.find(
       (w) => getWorkerEffectiveStatus(plan, workerStates.find((x) => x.workerName === w.name)) === 'failed',
     );
-    const runW = workers.find(
-      (w) => getWorkerEffectiveStatus(plan, workerStates.find((x) => x.workerName === w.name)) === 'running',
-    );
+    const runW = workers.find((w) => {
+      const effW = getWorkerEffectiveStatus(plan, workerStates.find((x) => x.workerName === w.name));
+      return effW === 'running' || effW === 'stopping';
+    });
     const jumpW = failedW || runW || workers[0];
     const footSig = `all|${loc}|${plan.id}|${jumpW?.name || ''}|${failedW ? 'f' : 'r'}`;
     if (dom.boardFooter.dataset.sig === footSig) return;
@@ -2189,38 +2262,45 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
   const key = `${plan.id}:${activeWorker.name}`;
   const eff = getWorkerEffectiveStatus(plan, activeSt);
   const norm = normalizeAvatarStatus(eff);
+  const isStopping = eff === 'stopping';
   const isRun = norm === 'running';
   const isReclaimed = Boolean(activeSt?.sessionReclaimedAt);
   const isSending = state.sendingFollowups.has(key);
   const hasThread = Boolean(activeSt?.threadId);
-  const canSend = hasThread && !isRun && !isReclaimed && !isSending;
+  const canSend = hasThread && !isRun && !isStopping && !isReclaimed && !isSending;
 
   const placeholder = isReclaimed
     ? t(loc, 'followupDisabledReclaimed')
-    : isRun
-      ? t(loc, 'composerPlaceholderRunning', { name: activeWorker.name })
-      : !hasThread
-        ? t(loc, 'followupDisabledNoThread')
-        : t(loc, 'composerPlaceholder', { name: activeWorker.name });
+    : isStopping
+      ? t(loc, 'composerPlaceholderStopping', { name: activeWorker.name })
+      : isRun
+        ? t(loc, 'composerPlaceholderRunning', { name: activeWorker.name })
+        : !hasThread
+          ? t(loc, 'followupDisabledNoThread')
+          : t(loc, 'composerPlaceholder', { name: activeWorker.name });
 
   const hintText = isReclaimed
     ? t(loc, 'followupDisabledReclaimed')
-    : !hasThread
-      ? t(loc, 'followupDisabledNoThread')
-      : norm === 'failed'
-        ? t(loc, 'composerHintFailed')
-        : norm === 'interrupted'
-          ? t(loc, 'composerHintInterrupted')
-          : isRun
-            ? t(loc, 'composerHintRunning')
-            : t(loc, 'composerHintReady');
+    : isStopping
+      ? t(loc, 'composerHintStopping')
+      : !hasThread
+        ? t(loc, 'followupDisabledNoThread')
+        : norm === 'failed'
+          ? t(loc, 'composerHintFailed')
+          : norm === 'interrupted'
+            ? t(loc, 'composerHintInterrupted')
+            : isRun
+              ? t(loc, 'composerHintRunning')
+              : t(loc, 'composerHintReady');
 
   const tokTxt = formatWorkerTokens(activeSt, loc);
   const sendLabel = isSending
     ? t(loc, 'followupSendingBtn')
-    : isRun
-      ? t(loc, 'composerRunningBtn')
-      : t(loc, 'composerSendBtn');
+    : isStopping
+      ? t(loc, 'composerStoppingBtn')
+      : isRun
+        ? t(loc, 'composerRunningBtn')
+        : t(loc, 'composerSendBtn');
 
   // Preserve mounted textarea in-place for the same worker so typing NEVER loses focus on 1.5s polls!
   if (dom.boardFooter.dataset.composerKey !== key) {
@@ -2559,11 +2639,13 @@ function patchGraphSubView(forceRelayout = false) {
         const sc = statusPalette(eff);
         const tipBelow = pos.y < 140;
         const pillBorder =
-          norm === 'running'
-            ? 'border-color:transparent;'
-            : norm === 'interrupted'
-              ? 'border:1px dashed var(--saffron);'
-              : `border-color:${sc.border};`;
+          eff === 'stopping'
+            ? 'border:1px dashed var(--saffron);'
+            : norm === 'running'
+              ? 'border-color:transparent;'
+              : norm === 'interrupted'
+                ? 'border:1px dashed var(--saffron);'
+                : `border-color:${sc.border};`;
         const durTxt = st?.lastDurationMs ? formatDurationMs(st.lastDurationMs) : '';
         const tokTxt = formatWorkerTokens(st, loc);
         const shortName = w.name.length > 14 ? `${w.name.slice(0, 13)}…` : w.name;
@@ -2611,11 +2693,13 @@ function patchGraphSubView(forceRelayout = false) {
       const qx = (cx + phys.x) / 2 - dy * bend;
       const qy = (cy + phys.y) / 2 + dx * bend;
       const dashAttr =
-        norm === 'failed'
-          ? 'stroke-dasharray="5 5"'
-          : norm === 'interrupted'
-            ? 'stroke-dasharray="3 5"'
-            : '';
+        eff === 'stopping'
+          ? 'stroke-dasharray="4 4"'
+          : norm === 'failed'
+            ? 'stroke-dasharray="5 5"'
+            : norm === 'interrupted'
+              ? 'stroke-dasharray="3 5"'
+              : '';
       html.push(
         `<path d="M ${cx} ${cy} Q ${qx.toFixed(1)} ${qy.toFixed(1)}, ${phys.x.toFixed(1)} ${phys.y.toFixed(1)}" fill="none" stroke="${sc.main}" stroke-width="${isHov ? '2.2' : isRun ? '1.6' : '1.25'}" opacity="${isHov ? '1' : isRun ? '0.78' : '0.46'}" ${dashAttr} />`,
       );
@@ -3416,6 +3500,12 @@ async function runProactiveReclaim(mode = 'safe') {
 async function sendFollowupAction(planId, workerName) {
   const key = `${planId}:${workerName}`;
   if (state.sendingFollowups.has(key)) return;
+  const activePlan = state.dashboard?.activePlan;
+  if (activePlan?.id === planId) {
+    const curSt = (state.dashboard?.workerStates || []).find((x) => x.workerName === workerName);
+    const curEff = getWorkerEffectiveStatus(activePlan, curSt);
+    if (curEff === 'running' || curEff === 'stopping') return;
+  }
   const draft = String(state.followupDrafts.get(key) || '').trim();
   if (!draft) return;
 
@@ -3506,9 +3596,20 @@ function patchAll() {
 
 function hasActiveRunningWork(sc) {
   if (!sc?.activePlan) return false;
-  return (sc.workerStates || []).some(
-    (w) => w.status === 'running' || w.status === 'pending' || w.status === 'stopping',
-  );
+  const workerStates = sc.workerStates || [];
+  if (
+    workerStates.some(
+      (w) => w.status === 'running' || w.status === 'pending' || w.status === 'stopping',
+    )
+  ) {
+    return true;
+  }
+  const workers = Array.isArray(sc.activePlan.workers) ? sc.activePlan.workers : [];
+  return workers.some((w) => {
+    const st = workerStates.find((x) => x.workerName === w.name);
+    const eff = getWorkerEffectiveStatus(sc.activePlan, st);
+    return eff === 'running' || eff === 'pending' || eff === 'stopping';
+  });
 }
 
 function scheduleSmartPoll() {
@@ -3538,7 +3639,7 @@ function buildScopedArgs() {
 }
 
 let dashboardRequestId = 0;
-async function loadState(isSilent = false) {
+async function loadState(isSilent = false, isMissingFallback = false) {
   const requestId = ++dashboardRequestId;
   try {
     const res = await app.callServerTool({
@@ -3560,6 +3661,34 @@ async function loadState(isSilent = false) {
       }
     }
 
+    // In left-sidebar Global View ONLY (strictly never aux_pane), recover cleanly when the
+    // selected plan was reclaimed by switching to the most recent remaining plan (with loop guard).
+    if (state.isGlobalView && sc.requestedPlanMissing && !sc.activePlan) {
+      const stalePlanId =
+        state.selectedPlanId || state.selectedGlobalPlanId || state.boundPlanId || null;
+      state.selectedPlanId = null;
+      state.selectedGlobalPlanId = null;
+      state.boundPlanId = null;
+      state.boardFilter = 'all';
+      state.stopAllArmed = false;
+      state.stopSingleArmed = null;
+      state.expandedMembers.clear();
+      if (
+        !isMissingFallback &&
+        Array.isArray(sc.recentPlans) &&
+        sc.recentPlans.length > 0
+      ) {
+        const fallbackPlan =
+          sc.recentPlans.find((p) => p?.id && p.id !== stalePlanId) || null;
+        if (fallbackPlan?.id) {
+          state.selectedGlobalPlanId = fallbackPlan.id;
+          state.selectedPlanId = fallbackPlan.id;
+          await loadState(true, true);
+          return;
+        }
+      }
+    }
+
     // In left-sidebar global view, auto-select the most recent mission (unless an explicit plan was missing)
     if (
       state.isGlobalView &&
@@ -3571,7 +3700,7 @@ async function loadState(isSilent = false) {
     ) {
       state.selectedGlobalPlanId = sc.recentPlans[0].id;
       state.selectedPlanId = sc.recentPlans[0].id;
-      await loadState(true);
+      await loadState(true, isMissingFallback);
       return;
     }
 

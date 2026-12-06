@@ -6,7 +6,61 @@ import { escapeHtml } from './shared.js';
 import { formatDurationMs, t } from './i18n.js';
 
 /**
- * Strip noisy OS shell wrapper prefixes (Windows PowerShell, pwsh, cmd, bash) from command strings.
+ * Check whether `str` is enclosed by a single balanced outer quote pair (`"..."` or `'...'`).
+ * Returns false for unbalanced quotes (`"foo`) or multiple separate quoted tokens (`"a" "b"`).
+ */
+function hasBalancedOuterQuotes(str) {
+  if (typeof str !== 'string' || str.length < 2) return false;
+  const quote = str[0];
+  if ((quote !== '"' && quote !== "'") || str[str.length - 1] !== quote) {
+    return false;
+  }
+  for (let i = 1; i < str.length - 1; i++) {
+    const ch = str[i];
+    if (quote === '"') {
+      if (
+        (ch === '\\' && (str[i + 1] === '"' || str[i + 1] === '\\')) ||
+        (ch === '`' && str[i + 1] === '"')
+      ) {
+        if (i + 1 < str.length - 1) {
+          i++;
+          continue;
+        }
+      }
+      if (ch === '"') return false;
+    } else if (ch === "'") {
+      // POSIX escaped single quote '\'' inside '...'
+      if (str.slice(i, i + 4) === "'\\''" && i + 3 < str.length - 1) {
+        i += 3;
+        continue;
+      }
+      // PowerShell doubled single quote '' inside '...'
+      if (str[i + 1] === "'" && i + 1 < str.length - 1) {
+        i++;
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+function unwrapBalancedOuterQuotes(str) {
+  if (!hasBalancedOuterQuotes(str)) return null;
+  const quote = str[0];
+  let inner = str.slice(1, -1);
+  if (!inner.trim()) return null;
+  if (quote === '"') {
+    inner = inner.replace(/\\"/g, '"').replace(/`"/g, '"');
+  } else {
+    inner = inner.replace(/'\\''/g, "'").replace(/''/g, "'");
+  }
+  return inner.trim();
+}
+
+/**
+ * Strip noisy OS shell wrapper prefixes (Windows PowerShell, pwsh, cmd, bash/sh/zsh/fish) from command strings.
+ * Preserves already-unwrapped commands and never strips unbalanced outer quotes.
  */
 export function stripShellWrapper(rawCmd) {
   let cmd = String(rawCmd || '').trim();
@@ -14,26 +68,114 @@ export function stripShellWrapper(rawCmd) {
 
   // Remove PowerShell / pwsh wrapper: "C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command ...
   const psRe =
-    /^(?:"[^"]*?(?:powershell|pwsh)(?:\.exe)?"|'[^']*?(?:powershell|pwsh)(?:\.exe)?'|\S*(?:powershell|pwsh)(?:\.exe)?)\s+(?:(?:-\w+(?:\s+(?:Bypass|RemoteSigned|Unrestricted|AllSigned|Hidden))?)\s+)*(?:-Command|-c)\s+/i;
-  // Remove cmd.exe /c wrapper
-  const cmdRe = /^(?:"[^"]*?cmd(?:\.exe)?"|\S*cmd(?:\.exe)?)\s+\/[ck]\s+/i;
-  // Remove /bin/bash -lc or sh -c wrapper
-  const shRe = /^(?:\/[\w/.-]*\/)?(?:bash|zsh|sh)\s+-[a-z]*c\s+/i;
+    /^(?:"(?:[^"]*[\\/])?(?:powershell|pwsh)(?:\.exe)?"|'(?:[^']*[\\/])?(?:powershell|pwsh)(?:\.exe)?'|(?:[^\s"']*[\\/])?(?:powershell|pwsh)(?:\.exe)?)\s+(?:(?!-(?:Command|c)\b)(?:-(?:ExecutionPolicy|ep|WindowStyle|w|InputFormat|if|OutputFormat|of|WorkingDirectory|wd)\s+(?:"[^"]*"|'[^']*'|\S+)|-[a-zA-Z]+)\s+)*(?:-Command|-c)\s+/i;
+  // Remove cmd.exe /d /s /q /c or /k wrapper
+  const cmdRe =
+    /^(?:"(?:[^"]*[\\/])?cmd(?:\.exe)?"|'(?:[^']*[\\/])?cmd(?:\.exe)?'|(?:[^\s"']*[\\/])?cmd(?:\.exe)?)\s+(?:(?!\/[ck]\b)\/[a-zA-Z](?::\S+)?\s+)*\/[ck]\s+/i;
+  // Remove /bin/bash -lc, /usr/bin/env bash -lc, sh -c, zsh -lc, fish -c, dash/ksh wrapper
+  const shRe =
+    /^(?:(?:\/[\w/.-]*\/)?env\s+(?:-[a-zA-Z]+\s+)*)?(?:"(?:[^"]*[\\/])?(?:bash|zsh|sh|fish|dash|ksh)"|'(?:[^']*[\\/])?(?:bash|zsh|sh|fish|dash|ksh)'|(?:[^\s"']*[\\/])?(?:bash|zsh|sh|fish|dash|ksh))\s+(?:(?!-[a-zA-Z]*c\b)(?:-[a-zA-Z]*o\s+\S+|-[a-zA-Z]+)\s+)*-[a-zA-Z]*c\s+/i;
 
-  for (let pass = 0; pass < 2; pass++) {
+  for (let pass = 0; pass < 3; pass++) {
     const prev = cmd;
-    cmd = cmd.replace(psRe, '').replace(cmdRe, '').replace(shRe, '').trim();
-    if (
-      (cmd.startsWith('"') && cmd.endsWith('"') && cmd.length >= 2) ||
-      (cmd.startsWith("'") && cmd.endsWith("'") && cmd.length >= 2)
-    ) {
-      const inner = cmd.slice(1, -1).trim();
-      if (inner) cmd = inner;
+    let stripped = false;
+    for (const re of [psRe, cmdRe, shRe]) {
+      if (re.test(cmd)) {
+        cmd = cmd.replace(re, '').trim();
+        stripped = true;
+        break;
+      }
+    }
+    if (!stripped) break;
+    const unwrapped = unwrapBalancedOuterQuotes(cmd);
+    if (unwrapped !== null) {
+      cmd = unwrapped;
     }
     if (cmd === prev) break;
   }
 
-  return cmd.replace(/\\"/g, '"').trim();
+  return cmd.trim();
+}
+
+/**
+ * Normalize an error string by stripping leading Error:/Turn failed:/Execution error: prefixes
+ * and collapsing/trimming whitespace for reliable cross-source deduplication.
+ */
+export function normalizeErrorMessage(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  while (/^(?:Error|Turn failed|Execution error)\s*:\s*/i.test(s)) {
+    s = s.replace(/^(?:Error|Turn failed|Execution error)\s*:\s*/i, '').trim();
+  }
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function matchNormalizedErrorPair(na, nb) {
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const aTrunc = /(?:…|\.{3})\s*$/.test(na);
+  const bTrunc = /(?:…|\.{3})\s*$/.test(nb);
+  const ca = na.replace(/(?:…|\.{3})\s*$/, '').trim();
+  const cb = nb.replace(/(?:…|\.{3})\s*$/, '').trim();
+  if (!ca || !cb) return false;
+  if (ca === cb) return true;
+  if (aTrunc && ca.length >= 4 && cb.startsWith(ca)) return true;
+  if (bTrunc && cb.length >= 4 && ca.startsWith(cb)) return true;
+  if (ca.length >= 4 && cb.startsWith(ca) && /[\s(:;,.—–-]/.test(cb[ca.length] || '')) return true;
+  if (cb.length >= 4 && ca.startsWith(cb) && /[\s(:;,.—–-]/.test(ca[cb.length] || '')) return true;
+  if (ca.length >= 12 && cb.includes(ca)) return true;
+  if (cb.length >= 12 && ca.includes(cb)) return true;
+  return false;
+}
+
+/**
+ * Determine whether two error texts represent the same underlying failure
+ * (exact normalized match, truncated prefix match, or contained body).
+ */
+export function errorBodiesMatch(a, b) {
+  const na = normalizeErrorMessage(a);
+  const nb = normalizeErrorMessage(b);
+  if (matchNormalizedErrorPair(na, nb)) return true;
+  const ma = normalizeErrorMessage(stripMarkdownInline(a, 0));
+  const mb = normalizeErrorMessage(stripMarkdownInline(b, 0));
+  if ((ma !== na || mb !== nb) && matchNormalizedErrorPair(ma, mb)) return true;
+  return false;
+}
+
+function normalizeCommandKey(cmd) {
+  return String(cmd || '').replace(/\s+/g, ' ').trim();
+}
+
+function findMatchingPendingCmdIndex(pendingList, key) {
+  if (!key || !Array.isArray(pendingList) || pendingList.length === 0) return -1;
+  // Pass 1: exact match on full normalized command string (prevents prefix collisions)
+  for (let i = pendingList.length - 1; i >= 0; i--) {
+    if (pendingList[i].key === key) return i;
+  }
+  // Pass 2: ellipsis-truncated prefix fallback ONLY when at least one side was truncated
+  const keyTrunc = /(?:…|\.{3})$/.test(key);
+  const keyBase = key.replace(/(?:…|\.{3})$/, '').trim();
+  for (let i = pendingList.length - 1; i >= 0; i--) {
+    const pKey = pendingList[i].key;
+    const pTrunc = /(?:…|\.{3})$/.test(pKey);
+    if (!keyTrunc && !pTrunc) continue;
+    const pBase = pKey.replace(/(?:…|\.{3})$/, '').trim();
+    const minLen = Math.min(keyBase.length, pBase.length);
+    if (minLen < 24) continue;
+    if ((pTrunc && keyBase.startsWith(pBase)) || (keyTrunc && pBase.startsWith(keyBase))) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function filterDuplicateErrorSteps(steps, errorBanner) {
+  if (!errorBanner || !Array.isArray(steps) || steps.length === 0) return steps;
+  return steps.filter((step) => {
+    if (step.kind !== 'error' && step.level !== 'error') return true;
+    const body = step.normalizedError || step.fullText || step.label || '';
+    return !errorBodiesMatch(body, errorBanner);
+  });
 }
 
 /**
@@ -75,8 +217,12 @@ export function cleanActivityLine(rawText, maxLen = 140) {
       exitSuffix = exitM[1];
       body = body.slice(0, -exitM[0].length);
     }
-    const cleaned = stripShellWrapper(body);
-    s = `${prefix}: ${cleaned}${exitSuffix}`;
+    const cleaned = stripShellWrapper(body).replace(/\s+/g, ' ').trim();
+    const out = `${prefix}: ${cleaned}${exitSuffix}`;
+    if (maxLen > 0 && out.length > maxLen) {
+      return `${out.slice(0, maxLen - 1)}…`;
+    }
+    return out;
   }
   return stripMarkdownInline(s, maxLen);
 }
@@ -243,11 +389,12 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
     }
 
     // Command started -> track for deduplication with Command done
-    const cmdStartM = raw.match(/^Command started:\s*(.+)$/i);
+    const cmdStartM = raw.match(/^Command started:\s*([\s\S]+)$/i);
     if (cmdStartM) {
       const cleaned = stripShellWrapper(cmdStartM[1]);
+      const key = normalizeCommandKey(cleaned);
       pendingCmds.push({
-        key: cleaned.slice(0, 60),
+        key,
         cmd: cleaned,
         ts,
         stepIndex: steps.length,
@@ -265,19 +412,13 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
     }
 
     // Command done -> merge into matching pending Command started row!
-    const cmdDoneM = raw.match(/^Command done:\s*(.+?)(?:\s*\(exit\s+(-?\d+)\))?$/i);
+    const cmdDoneM = raw.match(/^Command done:\s*([\s\S]+?)(?:\s*\(exit\s+(-?\d+)\))?$/i);
     if (cmdDoneM) {
       const cleaned = stripShellWrapper(cmdDoneM[1]);
       const exitCode = cmdDoneM[2] !== undefined ? Number(cmdDoneM[2]) : 0;
       const ok = exitCode === 0;
-      const key = cleaned.slice(0, 60);
-      let matchIdx = -1;
-      for (let i = pendingCmds.length - 1; i >= 0; i--) {
-        if (pendingCmds[i].key === key || pendingCmds[i].cmd === cleaned) {
-          matchIdx = i;
-          break;
-        }
-      }
+      const key = normalizeCommandKey(cleaned);
+      const matchIdx = findMatchingPendingCmdIndex(pendingCmds, key);
       if (matchIdx >= 0) {
         const p = pendingCmds.splice(matchIdx, 1)[0];
         const target = steps[p.stepIndex];
@@ -339,14 +480,70 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
       continue;
     }
 
-    // Checklist / notice / error
-    const isErr = /^(Error|Execution error|Turn failed|Notice):/i.test(raw);
-    if (isErr || raw.startsWith('Checklist')) {
+    // Runtime Notice (non-fatal amber/warn card — NOT an error state; preserve full text)
+    const noticeM = raw.match(/^Notice:\s*([\s\S]+)$/i);
+    if (noticeM) {
+      const body = noticeM[1].replace(/\s+/g, ' ').trim();
+      if (body) {
+        const fullNoticeText = `Notice: ${body}`;
+        steps.push({
+          kind: 'notice',
+          level: 'warn',
+          label: fullNoticeText,
+          fullText: fullNoticeText,
+          detail: '',
+          ok: true,
+          ts,
+        });
+      }
+      continue;
+    }
+
+    // Error events (deduplicated by normalized error body within the stream)
+    const isErr =
+      ev?.type === 'error' ||
+      ev?.type === 'turn.failed' ||
+      /^(Error|Execution error|Turn failed):/i.test(raw);
+    if (isErr) {
+      const normalizedError = normalizeErrorMessage(raw);
+      const existingErr = steps.find(
+        (s) =>
+          s.kind === 'error' &&
+          errorBodiesMatch(s.normalizedError || s.fullText || s.label, normalizedError || raw),
+      );
+      if (existingErr) {
+        const prevBody = existingErr.normalizedError || '';
+        if (
+          normalizedError.length > prevBody.length &&
+          !/(?:…|\.{3})\s*$/.test(normalizedError)
+        ) {
+          existingErr.label = stripMarkdownInline(raw, 160);
+          existingErr.fullText = raw;
+          existingErr.normalizedError = normalizedError;
+          existingErr.ts = ts || existingErr.ts;
+        }
+      } else {
+        steps.push({
+          kind: 'error',
+          level: 'error',
+          label: stripMarkdownInline(raw, 160),
+          fullText: raw,
+          normalizedError,
+          detail: '',
+          ok: false,
+          ts,
+        });
+      }
+      continue;
+    }
+
+    // Checklist update
+    if (raw.startsWith('Checklist')) {
       steps.push({
-        kind: isErr ? 'cmd' : 'read',
+        kind: 'read',
         label: stripMarkdownInline(raw, 160),
         detail: '',
-        ok: !isErr,
+        ok: true,
         ts,
       });
     }
@@ -359,8 +556,6 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
       cmd: lastPending.cmd,
       ts: lastPending.ts,
     };
-    // Remove the pending duplicate from completed steps list when promoted to live command card
-    steps.splice(lastPending.stepIndex, 1);
   }
 
   return {
@@ -411,38 +606,45 @@ function partitionEventsByTurns(events, turns, hasActiveRunningTurn) {
 export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
   const effStatus = st?.status || (plan?.status === 'launched' ? 'pending' : plan?.status || 'pending');
   const isRunning = effStatus === 'running';
+  const isStopping = effStatus === 'stopping';
+  const hasActiveTurn = isRunning || isStopping;
   const turns = Array.isArray(st?.turns) ? st.turns : [];
   const events = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
   const files = Array.isArray(st?.changedFiles) ? st.changedFiles : [];
-  const buckets = partitionEventsByTurns(events, turns, isRunning);
+  const buckets = partitionEventsByTurns(events, turns, hasActiveTurn);
   const out = [];
 
   for (let i = 0; i < turns.length; i++) {
     const tr = turns[i];
-    const isLast = i === turns.length - 1 && !isRunning;
+    const isLast = i === turns.length - 1 && !hasActiveTurn;
     const { steps, thoughts } = parseEventsToSteps(buckets[i], false);
     const durTxt = formatDurationMs(tr.durationMs || st?.lastDurationMs || 0);
     const turnStatus = tr.status || (tr.error ? 'failed' : 'completed');
 
     let workedLabel = t(locale, 'feedWorkedFor', { dur: durTxt });
     if (turnStatus === 'failed') workedLabel = t(locale, 'feedFailedAfter', { dur: durTxt });
+    else if (turnStatus === 'stopping') workedLabel = t(locale, 'statusStopping');
     else if (turnStatus === 'cancelled' || turnStatus === 'interrupted') {
       workedLabel = t(locale, 'feedStoppedAt', { dur: durTxt });
     }
 
     const shortTid = st?.threadId ? `${st.threadId.slice(0, 12)}…` : '—';
+    const errorBanner =
+      tr.error || (isLast && effStatus === 'failed' ? st?.error || st?.lastError : '') || '';
+    const filteredSteps = filterDuplicateErrorSteps(steps, errorBanner);
     out.push({
       id: `${plan.id}:${worker.name}:t${tr.turnIndex || i + 1}`,
       ts: tr.ts || tr.completedAt || '',
       senderLabel: tr.resumed ? t(locale, 'feedSenderFollowup') : t(locale, 'feedSenderDispatch'),
       prompt: extractReadablePrompt(tr.prompt || tr.promptPreview, tr.resumed ? '' : worker.task, tr.resumed),
       isRunning: false,
+      isStopping: false,
       workedLabel,
-      steps,
+      steps: filteredSteps,
       thoughts,
       liveCommand: null,
       files: isLast ? files : [],
-      errorBanner: tr.error || (isLast && effStatus === 'failed' ? st?.error : '') || '',
+      errorBanner,
       interruptedBanner:
         isLast && (effStatus === 'cancelled' || effStatus === 'interrupted')
           ? t(locale, 'feedInterruptedHint', { tid: shortTid })
@@ -451,14 +653,14 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
     });
   }
 
-  // Add active running turn (or initial pending turn when no turns have completed yet)
-  if (isRunning || turns.length === 0) {
-    const bucketIdx = isRunning ? turns.length : 0;
+  // Add active running/stopping turn (or initial pending turn when no turns have completed yet)
+  if (hasActiveTurn || turns.length === 0) {
+    const bucketIdx = hasActiveTurn ? turns.length : 0;
     const turnEvents = buckets[bucketIdx] || [];
-    const { steps, thoughts, liveCommand: parsedLiveCmd } = parseEventsToSteps(turnEvents, isRunning);
+    const { steps, thoughts, liveCommand: parsedLiveCmd } = parseEventsToSteps(turnEvents, hasActiveTurn);
 
     let liveCommand = parsedLiveCmd;
-    if (isRunning && !liveCommand && st?.currentActivity && /^Running:\s*/i.test(st.currentActivity)) {
+    if (hasActiveTurn && !liveCommand && st?.currentActivity && /^Running:\s*/i.test(st.currentActivity)) {
       const cmdRaw = st.currentActivity.replace(/^Running:\s*/i, '');
       liveCommand = { cmd: stripShellWrapper(cmdRaw), ts: st.updatedAt || '' };
     }
@@ -476,6 +678,9 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
     const startMs = Date.parse(turnEvents[0]?.ts || st?.updatedAt || plan?.launchedAt || '') || Date.now();
     const liveDurTxt = formatDurationMs(Math.max(1000, Date.now() - startMs));
     const shortTid = st?.threadId ? `${st.threadId.slice(0, 12)}…` : '—';
+    const errorBanner =
+      !hasActiveTurn && effStatus === 'failed' ? st?.error || st?.lastError || '' : '';
+    const filteredSteps = filterDuplicateErrorSteps(steps, errorBanner);
 
     out.push({
       id: `${plan.id}:${worker.name}:live${turns.length + 1}`,
@@ -483,20 +688,23 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
       senderLabel: isFollowup ? t(locale, 'feedSenderFollowup') : t(locale, 'feedSenderDispatch'),
       prompt: activePrompt,
       isRunning,
+      isStopping,
       workedLabel: isRunning
         ? t(locale, 'feedWorkingFor', { dur: liveDurTxt })
-        : effStatus === 'failed'
-          ? t(locale, 'feedFailedAfter', { dur: formatDurationMs(st?.lastDurationMs || 0) })
-          : effStatus === 'cancelled' || effStatus === 'interrupted'
-            ? t(locale, 'feedStoppedAt', { dur: formatDurationMs(st?.lastDurationMs || 0) })
-            : t(locale, 'statusPending'),
-      steps,
+        : isStopping
+          ? t(locale, 'statusStopping')
+          : effStatus === 'failed'
+            ? t(locale, 'feedFailedAfter', { dur: formatDurationMs(st?.lastDurationMs || 0) })
+            : effStatus === 'cancelled' || effStatus === 'interrupted'
+              ? t(locale, 'feedStoppedAt', { dur: formatDurationMs(st?.lastDurationMs || 0) })
+              : t(locale, 'statusPending'),
+      steps: filteredSteps,
       thoughts,
       liveCommand,
       files,
-      errorBanner: !isRunning && effStatus === 'failed' ? st?.error || '' : '',
+      errorBanner,
       interruptedBanner:
-        !isRunning && (effStatus === 'cancelled' || effStatus === 'interrupted')
+        !hasActiveTurn && (effStatus === 'cancelled' || effStatus === 'interrupted')
           ? t(locale, 'feedInterruptedHint', { tid: shortTid })
           : '',
       markdownHtml: renderCleanMarkdown(st?.lastMessage || ''),
@@ -514,7 +722,8 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
   for (const w of targetWorkers) {
     const st = workerStates.find((x) => x.workerName === w.name);
     const events = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
-    const pendingByKey = new Map();
+    const pendingCmds = [];
+    let lastTurnFailEntry = null;
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
@@ -523,10 +732,15 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
       const ts = ev?.ts || '';
       const tsMs = Date.parse(ts) || 0;
 
-      const startM = raw.match(/^Command started:\s*(.+)$/i);
+      if (raw === 'Turn started' || raw.startsWith('Follow-up sent:')) {
+        lastTurnFailEntry = null;
+      }
+
+      const startM = raw.match(/^Command started:\s*([\s\S]+)$/i);
       if (startM) {
         const cleaned = stripShellWrapper(startM[1]);
-        const key = cleaned.slice(0, 60);
+        const key = normalizeCommandKey(cleaned);
+        const isActive = st?.status === 'running' || st?.status === 'stopping';
         const entry = {
           key: `${w.name}:${i}:${ts}`,
           workerName: w.name,
@@ -534,22 +748,22 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
           tsMs,
           seq: i,
           text: `$ ${cleaned}`,
-          status: st?.status === 'running' ? 'running' : 'ok',
-          badge: st?.status === 'running' ? '●' : '✓',
+          status: isActive ? 'running' : 'ok',
+          badge: isActive ? '●' : '✓',
         };
-        pendingByKey.set(key, entry);
+        pendingCmds.push({ key, entry });
         rows.push(entry);
         continue;
       }
 
-      const doneM = raw.match(/^Command done:\s*(.+?)(?:\s*\(exit\s+(-?\d+)\))?$/i);
+      const doneM = raw.match(/^Command done:\s*([\s\S]+?)(?:\s*\(exit\s+(-?\d+)\))?$/i);
       if (doneM) {
         const cleaned = stripShellWrapper(doneM[1]);
         const exitCode = doneM[2] !== undefined ? Number(doneM[2]) : 0;
-        const key = cleaned.slice(0, 60);
-        const existing = pendingByKey.get(key);
-        if (existing) {
-          pendingByKey.delete(key);
+        const key = normalizeCommandKey(cleaned);
+        const matchIdx = findMatchingPendingCmdIndex(pendingCmds, key);
+        if (matchIdx >= 0) {
+          const existing = pendingCmds.splice(matchIdx, 1)[0].entry;
           existing.text = `Ran ${cleaned}`;
           existing.status = exitCode === 0 ? 'ok' : 'fail';
           existing.badge = exitCode === 0 ? '✓' : `✕ ${exitCode}`;
@@ -570,8 +784,57 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
         continue;
       }
 
+      const isNotice = /^Notice:/i.test(raw);
+      if (isNotice) {
+        const fullNoticeText = raw.replace(/\s+/g, ' ').trim();
+        rows.push({
+          key: `${w.name}:${i}:${ts}`,
+          workerName: w.name,
+          ts,
+          tsMs,
+          seq: i,
+          text: fullNoticeText,
+          status: 'warn',
+          badge: '⚠',
+        });
+        continue;
+      }
+
       const isFail =
         ev.type === 'error' || ev.type === 'turn.failed' || /^(Error|Execution error|Turn failed):/i.test(raw);
+      if (isFail) {
+        const normalizedErr = normalizeErrorMessage(raw);
+        if (
+          lastTurnFailEntry &&
+          errorBodiesMatch(lastTurnFailEntry._normalizedErr || lastTurnFailEntry.text, normalizedErr || raw)
+        ) {
+          if (
+            normalizedErr.length > (lastTurnFailEntry._normalizedErr || '').length &&
+            !/(?:…|\.{3})\s*$/.test(normalizedErr)
+          ) {
+            lastTurnFailEntry.text = cleanActivityLine(raw, 280);
+            lastTurnFailEntry._normalizedErr = normalizedErr;
+            lastTurnFailEntry.ts = ts || lastTurnFailEntry.ts;
+            lastTurnFailEntry.tsMs = tsMs || lastTurnFailEntry.tsMs;
+          }
+          continue;
+        }
+        const failEntry = {
+          key: `${w.name}:${i}:${ts}`,
+          workerName: w.name,
+          ts,
+          tsMs,
+          seq: i,
+          text: cleanActivityLine(raw, 280),
+          status: 'fail',
+          badge: '✕',
+          _normalizedErr: normalizedErr,
+        };
+        lastTurnFailEntry = failEntry;
+        rows.push(failEntry);
+        continue;
+      }
+
       const isDone = ev.type === 'turn.completed' || raw.startsWith('Turn completed');
       rows.push({
         key: `${w.name}:${i}:${ts}`,
@@ -580,8 +843,8 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
         tsMs,
         seq: i,
         text: cleanActivityLine(raw, 280),
-        status: isFail ? 'fail' : isDone ? 'ok' : 'info',
-        badge: isFail ? '✕' : isDone ? '✓' : '·',
+        status: isDone ? 'ok' : 'info',
+        badge: isDone ? '✓' : '·',
       });
     }
   }

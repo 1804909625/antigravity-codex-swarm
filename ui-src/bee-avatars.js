@@ -229,7 +229,7 @@ export const COORDINATOR_BEE_CFG = Object.freeze({
 });
 
 export function normalizeAvatarStatus(status) {
-  if (status === 'running' || status === 'launched') return 'running';
+  if (status === 'running' || status === 'launched' || status === 'stopping') return 'running';
   if (status === 'completed' || status === 'waiting') return 'completed';
   if (status === 'failed') return 'failed';
   if (status === 'interrupted' || status === 'cancelled') return 'interrupted';

@@ -13,8 +13,25 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(process.env.SWARM_E2E_ROOT || path.join(here, '..'));
 const loadSrc = name => import(pathToFileURL(path.join(root, 'src', name + '.mjs')).href);
 const loadHook = name => import(pathToFileURL(path.join(root, 'hooks', name + '.mjs')).href);
+const loadUiSrc = name => import(pathToFileURL(path.join(root, 'ui-src', name + '.js')).href);
 
-const { CodexSwarmRunner, prepareWorkerWorkspace } = await loadSrc('codex-runner');
+const {
+  CodexSwarmRunner,
+  normalizeErrorText,
+  prepareWorkerWorkspace,
+  stripShellWrapper: stripBackendShellWrapper,
+  summarizeSdkEvent,
+} = await loadSrc('codex-runner');
+const {
+  buildCompactLogEntries,
+  buildWorkerTurnsViewModel,
+  errorBodiesMatch,
+  normalizeErrorMessage,
+  parseEventsToSteps,
+  stripShellWrapper: stripUiShellWrapper,
+} = await loadUiSrc('feed-utils');
+const { normalizeAvatarStatus } = await loadUiSrc('bee-avatars');
+const { t: translateUi } = await loadUiSrc('i18n');
 const { CodexResourceReclaimer } = await loadSrc('reclaimer');
 const { CodexSwarmStore } = await loadSrc('store');
 const { resolveWorkerDraft, sanitizeWorkerName } = await loadSrc('router');
@@ -625,4 +642,327 @@ test('P1-10: role "auditor" routes by default to inherit / read-only', async t =
   const names = plan.workers.map(w => w.name);
   assert.equal(new Set(names).size, 4, 'all 4 worker names must be distinct without collision: ' + names.join(', '));
   assert.notEqual(names[3].toLowerCase(), 'con', 'Windows reserved device name must be safely renamed');
+});
+
+test('F1: backend dedups identical error + turn.failed events and view-model hides duplicate error cards while keeping raw log', async t => {
+  const temp = makeTempDir(t, '.reg-f1-');
+  const store = new CodexSwarmStore(path.join(temp, 'data'));
+  const plan = store.createPlan({
+    workers: [{ name: 'w-err', workspace: 'inherit', model: 'm', reasoningEffort: 'high', task: 'Run check' }],
+    cwd: temp,
+    conversationId: 'conv-f1',
+    approvalMode: 'auto',
+  });
+
+  const fullErr =
+    'Provider quota exhausted for project workspace-alpha while streaming completion (code 429; retry after 60s; detail-marker-F1-COMPLETE)';
+  const distinctErr = 'Secondary downstream network reset after quota retry';
+  const noticeMsg = 'Using fallback model tier due to upstream pressure.';
+
+  let turnCall = 0;
+  const runner = new CodexSwarmRunner({
+    store,
+    createCodexClient: () => ({
+      startThread: () => ({
+        runStreamed: async () => {
+          turnCall += 1;
+          return {
+            events: (async function* () {
+              yield { type: 'thread.started', thread_id: 'thr-f1-001' };
+              yield { type: 'turn.started' };
+              yield { type: 'item.completed', item: { type: 'error', message: noticeMsg } };
+              yield { type: 'error', message: fullErr };
+              yield { type: 'turn.failed', error: { message: fullErr } };
+              throw new Error(fullErr);
+            })(),
+          };
+        },
+      }),
+      resumeThread: () => ({
+        runStreamed: async () => {
+          turnCall += 1;
+          return {
+            events: (async function* () {
+              yield { type: 'turn.started' };
+              yield { type: 'error', message: fullErr };
+              yield { type: 'turn.failed', error: { message: distinctErr } };
+            })(),
+          };
+        },
+      }),
+    }),
+  });
+
+  t.after(async () => {
+    await runner.shutdownAll();
+  });
+
+  runner.startPlan(plan.id);
+  const done1 = await runner.waitForPlan(plan.id, { timeoutSec: 10 });
+  assert.equal(done1.settled, true);
+  assert.equal(turnCall, 1);
+
+  const st1 = store.getWorkerState(plan.id, 'w-err');
+  assert.equal(st1.status, 'failed');
+  assert.equal(st1.error, fullErr, 'workerState.error must preserve complete error text');
+  assert.equal(st1.turns[0].error, fullErr, 'turns[0].error must preserve complete error text');
+
+  const isErrEv = (e) =>
+    e.type === 'error' ||
+    e.type === 'turn.failed' ||
+    /^(Error|Turn failed|Execution error):/i.test(String(e.text || ''));
+  const errEvents1 = st1.recentEvents.filter(isErrEv);
+  assert.equal(errEvents1.length, 1, 'identical error + turn.failed + thrown error must dedup to 1 recentEvent');
+  assert.equal(normalizeErrorText(errEvents1[0].text), normalizeErrorText(fullErr));
+  assert.equal(
+    st1.recentEvents.filter((e) => String(e.text || '').startsWith('Notice:')).length,
+    1,
+    'Notice event must remain intact alongside error dedup',
+  );
+
+  // Follow-up turn (cross-turn) records its own error and preserves distinct errors within a turn
+  runner.sendWorkerMessage(plan.id, 'w-err', 'Retry once more');
+  const done2 = await runner.waitForPlan(plan.id, { timeoutSec: 10 });
+  assert.equal(done2.settled, true);
+  assert.equal(turnCall, 2);
+
+  const st2 = store.getWorkerState(plan.id, 'w-err');
+  const errEvents2 = st2.recentEvents.filter(isErrEv);
+  assert.equal(errEvents2.length, 3, 'turn 1 (1 error) + turn 2 (2 distinct errors) = 3 total error events');
+
+  // Frontend view-model dedup on legacy persisted state containing BOTH Error: and Turn failed: + lastError
+  const ts1 = '2026-12-06T20:00:01.000Z';
+  const ts2 = '2026-12-06T20:00:02.000Z';
+  const ts3 = '2026-12-06T20:00:03.000Z';
+  const legacyEvents = [
+    { type: 'turn.started', text: 'Turn started', ts: ts1 },
+    { type: 'item.started', text: 'Command started: npm test', ts: ts1 },
+    { type: 'item.completed', text: 'Command done: npm test (exit 2)', ts: ts2 },
+    { type: 'error', text: `Error: ${fullErr}`, ts: ts2 },
+    { type: 'turn.failed', text: `Turn failed: ${fullErr}`, ts: ts3 },
+  ];
+
+  const parsed = parseEventsToSteps(legacyEvents, false);
+  const parsedErrSteps = parsed.steps.filter((s) => s.kind === 'error');
+  assert.equal(parsedErrSteps.length, 1, 'parseEventsToSteps must deduplicate matching Error + Turn failed events');
+  assert.equal(
+    parsed.steps.filter((s) => s.kind === 'cmd' && s.ok === false).length,
+    1,
+    'real failed command step must remain visible',
+  );
+
+  const workerDef = { name: 'w-err', task: 'Run check' };
+  const legacyWorkerState = {
+    workerName: 'w-err',
+    status: 'failed',
+    error: fullErr,
+    lastError: fullErr,
+    turns: [{ turnIndex: 1, ts: ts1, completedAt: ts3, status: 'failed', error: fullErr }],
+    recentEvents: legacyEvents,
+  };
+  const vmTurns = buildWorkerTurnsViewModel({ id: 'p-f1', workers: [workerDef] }, workerDef, legacyWorkerState, 'en');
+  assert.equal(vmTurns.length, 1);
+  assert.equal(vmTurns[0].errorBanner, fullErr, 'turn must expose single complete errorBanner');
+  assert.equal(
+    vmTurns[0].steps.filter((s) => s.kind === 'error' || s.level === 'error').length,
+    0,
+    'duplicate error step cards matching errorBanner must be filtered from turn.steps',
+  );
+  assert.equal(
+    vmTurns[0].steps.filter((s) => s.kind === 'cmd' && s.ok === false).length,
+    1,
+    'non-error failed command steps must not be filtered out',
+  );
+  assert.equal(normalizeErrorMessage(`Turn failed: Error: ${fullErr}`), fullErr);
+  assert.equal(errorBodiesMatch(`Error: ${fullErr.slice(0, 80)}…`, fullErr), true);
+
+  // Compact / Raw log mode retains the single error log entry
+  const compactRows = buildCompactLogEntries([workerDef], [workerDef], [legacyWorkerState]);
+  const failLogRows = compactRows.filter((r) => r.status === 'fail' && /Provider quota exhausted/.test(r.text));
+  assert.equal(failLogRows.length, 1, 'Compact/Raw log view must keep exactly 1 error record');
+  assert.equal(failLogRows[0].badge, '✕');
+});
+
+test('F2: long Notice event parses as non-error warn card with full untruncated text', () => {
+  const longNoticeBody =
+    'Automatic reasoning effort fallback engaged because provider capacity for xhigh tier is temporarily constrained across region us-east; continuing task execution seamlessly on high tier without discarding local edits [NOTICE-TAIL-F2-991].';
+  assert.ok(longNoticeBody.length > 180, 'fixture notice must exceed old 160-char truncation cap');
+
+  const sdkSummary = summarizeSdkEvent({
+    type: 'item.completed',
+    item: { type: 'error', message: longNoticeBody },
+  });
+  assert.equal(sdkSummary.text, `Notice: ${longNoticeBody}`);
+
+  const ts = '2026-12-06T20:01:00.000Z';
+  const parsed = parseEventsToSteps([{ type: sdkSummary.type, text: sdkSummary.text, ts }], false);
+  assert.equal(parsed.steps.length, 1);
+  const step = parsed.steps[0];
+  assert.equal(step.kind, 'notice');
+  assert.equal(step.level, 'warn');
+  assert.equal(step.ok, true, 'Notice must NOT be flagged ok:false');
+  assert.equal(step.label, `Notice: ${longNoticeBody}`, 'Notice label must retain full text without truncation');
+  assert.equal(step.fullText, `Notice: ${longNoticeBody}`);
+  assert.ok(step.fullText.includes('NOTICE-TAIL-F2-991'));
+
+  const workerDef = { name: 'w-notice', task: 'Analyze' };
+  const workerState = {
+    workerName: 'w-notice',
+    status: 'failed',
+    error: 'Unrelated terminal failure',
+    turns: [{ turnIndex: 1, ts, completedAt: ts, status: 'failed', error: 'Unrelated terminal failure' }],
+    recentEvents: [{ type: sdkSummary.type, text: sdkSummary.text, ts }],
+  };
+  const vmTurns = buildWorkerTurnsViewModel({ id: 'p-f2', workers: [workerDef] }, workerDef, workerState, 'en');
+  assert.equal(vmTurns[0].steps.length, 1, 'Notice card must not be stripped by errorBanner dedup');
+  assert.equal(vmTurns[0].steps[0].kind, 'notice');
+  assert.equal(vmTurns[0].steps[0].level, 'warn');
+
+  const compactRows = buildCompactLogEntries([workerDef], [workerDef], [workerState]);
+  assert.equal(compactRows.length, 1);
+  assert.equal(compactRows[0].status, 'warn');
+  assert.equal(compactRows[0].badge, '⚠');
+  assert.equal(compactRows[0].text, `Notice: ${longNoticeBody}`);
+});
+
+test('F3: backend + frontend strip 76-char Windows PowerShell wrapper before truncation without dangling quotes or pendingCmds collisions', () => {
+  const ps76Prefix =
+    '"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -Command ';
+  assert.ok(ps76Prefix.length >= 76, `expected >=76-char prefix, got ${ps76Prefix.length}`);
+
+  const psShortPrefix =
+    '"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command ';
+  const coreA =
+    'Get-ChildItem -Path src/workers/diagnostics -Recurse -File | Where-Object { $_.Length -gt 1024 } | Select-Object FullName, Length | Sort-Object Length -Descending';
+  const coreB =
+    'Get-ChildItem -Path src/workers/diagnostics -Recurse -File | Where-Object { $_.Length -gt 1024 } | Select-Object FullName, LastWriteTime | Sort-Object Name -Ascending';
+  const wrappedA = `${psShortPrefix}"${coreA}"`;
+  const wrappedB = `${ps76Prefix}"${coreB}"`;
+
+  // Escaped inner quotes and other OS shell wrappers
+  const quotedInner = `${ps76Prefix}"Select-String -Path \\"src/codex-runner.mjs\\" -Pattern \\"summarizeSdkEvent\\""`;
+  assert.equal(
+    stripBackendShellWrapper(quotedInner),
+    'Select-String -Path "src/codex-runner.mjs" -Pattern "summarizeSdkEvent"',
+  );
+  assert.equal(
+    stripUiShellWrapper(quotedInner),
+    'Select-String -Path "src/codex-runner.mjs" -Pattern "summarizeSdkEvent"',
+  );
+  assert.equal(
+    stripBackendShellWrapper('cmd.exe /d /s /c "git status --short"'),
+    'git status --short',
+  );
+  assert.equal(
+    stripBackendShellWrapper('/bin/bash -lc "ls -la src/ && pwd"'),
+    'ls -la src/ && pwd',
+  );
+
+  // Backend summarizeSdkEvent strips wrapper BEFORE truncating
+  const startA = summarizeSdkEvent({
+    type: 'item.started',
+    item: { type: 'command_execution', command: wrappedA },
+  });
+  const startB = summarizeSdkEvent({
+    type: 'item.started',
+    item: { type: 'command_execution', command: wrappedB },
+  });
+  const doneB = summarizeSdkEvent({
+    type: 'item.completed',
+    item: { type: 'command_execution', command: wrappedB, exit_code: 1 },
+  });
+  const doneA = summarizeSdkEvent({
+    type: 'item.completed',
+    item: { type: 'command_execution', command: wrappedA, exit_code: 0 },
+  });
+
+  for (const ev of [startA, startB, doneA, doneB]) {
+    assert.ok(ev.activity.length <= 160, `activity must be <=160 chars, got ${ev.activity.length}`);
+    assert.ok(ev.text.length <= 260, `event text must be <=260 chars, got ${ev.text.length}`);
+    assert.ok(!/powershell\.exe/i.test(ev.text), `wrapper prefix must be stripped: ${ev.text}`);
+    const body = ev.text.replace(/^Command (?:started|done):\s*/i, '').replace(/\s*\(exit -?\d+\)$/, '');
+    assert.ok(body.length > 24, `must retain >24 chars of real command body: ${body}`);
+    assert.equal(body.startsWith('"') || body.startsWith("'"), false, `must not have dangling leading quote: ${body}`);
+    assert.equal(body.endsWith('"') || body.endsWith("'"), false, `must not have dangling trailing quote: ${body}`);
+  }
+  assert.notEqual(startA.text, startB.text, 'distinct long commands must not collide after truncation');
+  assert.ok(startA.text.includes('Sort-Object Length -Descending'));
+  assert.ok(startB.text.includes('Sort-Object Name -Ascending'));
+
+  // Frontend parseEventsToSteps + buildCompactLogEntries on interleaved backend-summarized AND legacy raw-wrapped events
+  const ts = '2026-12-06T20:02:00.000Z';
+  for (const [modeName, events] of [
+    [
+      'backend-summarized',
+      [
+        { type: startA.type, text: startA.text, ts },
+        { type: startB.type, text: startB.text, ts },
+        { type: doneB.type, text: doneB.text, ts },
+        { type: doneA.type, text: doneA.text, ts },
+      ],
+    ],
+    [
+      'legacy-raw-wrapped',
+      [
+        { type: 'item.started', text: `Command started: ${wrappedA}`, ts },
+        { type: 'item.started', text: `Command started: ${wrappedB}`, ts },
+        { type: 'item.completed', text: `Command done: ${wrappedB} (exit 1)`, ts },
+        { type: 'item.completed', text: `Command done: ${wrappedA} (exit 0)`, ts },
+      ],
+    ],
+  ]) {
+    const parsed = parseEventsToSteps(events, false);
+    assert.equal(parsed.steps.length, 2, `${modeName}: must produce 2 distinct cmd steps`);
+    const [stepA, stepB] = parsed.steps;
+    assert.ok(stepA.label.includes('Sort-Object Length -Descending'), `${modeName}: stepA lost its distinct tail`);
+    assert.equal(stepA.ok, true, `${modeName}: stepA must match exit 0 without colliding with stepB`);
+    assert.equal(stepA.detail, 'exit 0');
+    assert.ok(stepB.label.includes('Sort-Object Name -Ascending'), `${modeName}: stepB lost its distinct tail`);
+    assert.equal(stepB.ok, false, `${modeName}: stepB must match exit 1 without colliding with stepA`);
+    assert.equal(stepB.detail, 'exit 1');
+    for (const st of [stepA, stepB]) {
+      const cmdPart = st.label.replace(/^Ran\s+/, '');
+      assert.equal(cmdPart.startsWith('"') || cmdPart.endsWith('"'), false, `${modeName}: no dangling quotes`);
+    }
+
+    const workerDef = { name: 'w-cmd', task: 'Inspect' };
+    const rows = buildCompactLogEntries([workerDef], [workerDef], [{ workerName: 'w-cmd', status: 'completed', recentEvents: events }]);
+    assert.equal(rows.length, 2, `${modeName}: compact log must merge each command pair without collision`);
+    assert.equal(rows[0].status, 'ok');
+    assert.equal(rows[1].status, 'fail');
+  }
+});
+
+test('stopping status maps as active avatar and yields statusStopping workedLabel', () => {
+  const avatarStatus = normalizeAvatarStatus('stopping');
+  assert.notEqual(avatarStatus, 'pending', "normalizeAvatarStatus('stopping') must not fall back to 'pending'");
+  assert.ok(
+    avatarStatus === 'running' || avatarStatus === 'stopping',
+    `expected active avatar status for 'stopping', got '${avatarStatus}'`,
+  );
+
+  const ts = '2026-12-06T20:15:00.000Z';
+  const workerDef = { name: 'w-stop', task: 'Run long verification' };
+  const plan = { id: 'p-stop', status: 'launched', workers: [workerDef] };
+  const stoppingState = {
+    workerName: 'w-stop',
+    status: 'stopping',
+    threadId: 'local-thread-stop',
+    recentEvents: [{ type: 'turn.started', text: 'Turn started', ts }],
+  };
+
+  for (const locale of ['en', 'zh-CN']) {
+    const vmTurns = buildWorkerTurnsViewModel(plan, workerDef, stoppingState, locale);
+    assert.equal(vmTurns.length, 1, `${locale}: stopping worker must render an active turn card`);
+    assert.equal(
+      vmTurns[0].workedLabel,
+      translateUi(locale, 'statusStopping'),
+      `${locale}: stopping worker workedLabel must equal statusStopping`,
+    );
+    assert.notEqual(
+      vmTurns[0].workedLabel,
+      translateUi(locale, 'statusPending'),
+      `${locale}: stopping worker workedLabel must not fall back to statusPending`,
+    );
+  }
 });
