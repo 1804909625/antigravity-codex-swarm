@@ -11,7 +11,7 @@ import {
 } from './i18n.js';
 import { applyThemeToDocument } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '1.5.1' }, {});
+const app = new App({ name: 'Codex Swarm', version: '1.5.2' }, {});
 
 const FALLBACK_NATIVE_MODELS = [
   { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'extra'], hasEfforts: true },
@@ -30,6 +30,7 @@ const state = {
   busy: false,
   pollTimer: null,
   toasts: [],
+  lastSelectionMode: null,
   mounted: false,
 };
 
@@ -264,20 +265,24 @@ function mountShellOnce() {
           <button type="button" class="subtab-btn active" role="tab" aria-selected="true" data-tab="models" id="tab-models-btn"></button>
           <button type="button" class="subtab-btn" role="tab" aria-selected="false" data-tab="swarm" id="tab-workers-btn"></button>
         </div>
-        <span class="tiny mono" id="active-default-readout"></span>
+        <span class="tiny mono readout-text" id="active-default-readout"></span>
       </div>
 
       <div id="view-models">
         <div class="surface empty-box" id="models-empty"></div>
         <div class="surface" id="models-surface" hidden>
-          <div class="agent-pool-bar" id="agent-pool-bar" hidden>
-            <div class="agent-pool-top">
-              <span class="agent-pool-count" id="agent-pool-count"></span>
-              <button type="button" class="btn btn-xs" id="btn-select-all-visible" data-busy-lock="1"></button>
+          <div class="pool-bar-wrap" id="agent-pool-wrap" aria-hidden="true">
+            <div class="pool-bar-inner">
+              <div class="agent-pool-bar" id="agent-pool-bar">
+                <div class="agent-pool-top">
+                  <span class="agent-pool-count" id="agent-pool-count"></span>
+                  <button type="button" class="btn btn-xs" id="btn-select-all-visible" data-busy-lock="1" tabindex="-1"></button>
+                </div>
+                <div class="tiny agent-pool-hint" id="agent-pool-hint"></div>
+              </div>
             </div>
-            <div class="tiny agent-pool-hint" id="agent-pool-hint"></div>
           </div>
-          <div id="models-groups-list"></div>
+          <div id="models-groups-list" data-selection-mode="global_fixed"></div>
         </div>
 
         <details class="shell-card" id="shell-card">
@@ -352,6 +357,7 @@ function mountShellOnce() {
   dom.viewSwarm = document.getElementById('view-swarm');
   dom.modelsEmpty = document.getElementById('models-empty');
   dom.modelsSurface = document.getElementById('models-surface');
+  dom.agentPoolWrap = document.getElementById('agent-pool-wrap');
   dom.agentPoolBar = document.getElementById('agent-pool-bar');
   dom.agentPoolCount = document.getElementById('agent-pool-count');
   dom.btnSelectAllVisible = document.getElementById('btn-select-all-visible');
@@ -697,14 +703,27 @@ function patchPolicyAndShell() {
     btn.setAttribute('aria-checked', active ? 'true' : 'false');
   });
 
+  const modeChanged =
+    state.lastSelectionMode !== null && state.lastSelectionMode !== selection;
+  state.lastSelectionMode = selection;
+
+  let nextReadout;
   if (selection === 'agent_auto') {
     const { slugs } = getEffectiveAgentAllowedSet();
-    dom.activeDefaultReadout.textContent = t(loc, 'readoutAgentAuto', {
+    nextReadout = t(loc, 'readoutAgentAuto', {
       count: slugs.length,
     });
   } else {
     const effLabel = formatEffortLabel(loc, s.defaultCodexEffort || 'high');
-    dom.activeDefaultReadout.textContent = `${s.defaultCodexModel || 'gpt-6.2-sol'} · ${effLabel}`;
+    nextReadout = `${s.defaultCodexModel || 'gpt-6.2-sol'} · ${effLabel}`;
+  }
+  if (dom.activeDefaultReadout.textContent !== nextReadout) {
+    dom.activeDefaultReadout.textContent = nextReadout;
+  }
+  if (modeChanged) {
+    dom.activeDefaultReadout.classList.remove('is-switching');
+    void dom.activeDefaultReadout.offsetWidth;
+    dom.activeDefaultReadout.classList.add('is-switching');
   }
 
   // Incrementally patch linked Native Relay Shell Model + Effort dropdowns
@@ -809,43 +828,46 @@ function patchModelsIncremental() {
   dom.modelsSurface.hidden = false;
 
   const isAgentMode = s.modelSelectionMode === 'agent_auto';
+  const selectionModeValue = isAgentMode ? 'agent_auto' : 'global_fixed';
+  dom.modelsGroupsList.dataset.selectionMode = selectionModeValue;
+
   const visibleGroup = allGroups.find((g) => !g.hidden);
   const hiddenGroup = allGroups.find((g) => g.hidden);
   const orderedGroups = [visibleGroup, hiddenGroup].filter(Boolean);
   const { set: allowedSet, slugs: allowedSlugs, visibleCount } =
     getEffectiveAgentAllowedSet();
 
-  // Agent Auto mode pool bar (shown ONLY in agent_auto mode)
-  dom.agentPoolBar.hidden = !isAgentMode;
-  if (isAgentMode) {
-    const visibleModels = visibleGroup?.models || [];
-    const hiddenModels = hiddenGroup?.models || [];
-    const visSelected = visibleModels.filter((m) => allowedSet.has(m.slug)).length;
-    const hidSelected = hiddenModels.filter((m) => allowedSet.has(m.slug)).length;
-    const countLabel =
-      hidSelected > 0
-        ? t(loc, 'agentPoolCountWithHidden', {
-            selected: allowedSlugs.length,
-            visibleSelected: visSelected,
-            total: visibleCount,
-            hidden: hidSelected,
-          })
-        : t(loc, 'agentPoolCount', {
-            selected: visSelected,
-            total: visibleCount,
-          });
-    if (dom.agentPoolCount.textContent !== countLabel) {
-      dom.agentPoolCount.textContent = countLabel;
-    }
-    const selectAllText = t(loc, 'agentSelectAllVisible');
-    if (dom.btnSelectAllVisible.textContent !== selectAllText) {
-      dom.btnSelectAllVisible.textContent = selectAllText;
-    }
-    const hintText = t(loc, 'agentPoolHint');
-    if (dom.agentPoolHint.textContent !== hintText) {
-      dom.agentPoolHint.textContent = hintText;
-    }
+  // Agent Auto mode pool bar (smooth CSS grid-template-rows expand/collapse, always populated)
+  const visibleModels = visibleGroup?.models || [];
+  const hiddenModels = hiddenGroup?.models || [];
+  const visSelected = visibleModels.filter((m) => allowedSet.has(m.slug)).length;
+  const hidSelected = hiddenModels.filter((m) => allowedSet.has(m.slug)).length;
+  const countLabel =
+    hidSelected > 0
+      ? t(loc, 'agentPoolCountWithHidden', {
+          selected: allowedSlugs.length,
+          visibleSelected: visSelected,
+          total: visibleCount,
+          hidden: hidSelected,
+        })
+      : t(loc, 'agentPoolCount', {
+          selected: visSelected,
+          total: visibleCount,
+        });
+  if (dom.agentPoolCount.textContent !== countLabel) {
+    dom.agentPoolCount.textContent = countLabel;
   }
+  const selectAllText = t(loc, 'agentSelectAllVisible');
+  if (dom.btnSelectAllVisible.textContent !== selectAllText) {
+    dom.btnSelectAllVisible.textContent = selectAllText;
+  }
+  const hintText = t(loc, 'agentPoolHint');
+  if (dom.agentPoolHint.textContent !== hintText) {
+    dom.agentPoolHint.textContent = hintText;
+  }
+  dom.agentPoolWrap.classList.toggle('is-open', isAgentMode);
+  dom.agentPoolWrap.setAttribute('aria-hidden', isAgentMode ? 'false' : 'true');
+  dom.btnSelectAllVisible.tabIndex = isAgentMode ? 0 : -1;
 
   const existingGroups = new Map();
   for (const el of dom.modelsGroupsList.children) {
@@ -941,12 +963,9 @@ function patchModelsIncremental() {
       checkBadge.classList.toggle('is-checkbox', isAgentMode);
       checkBadge.classList.toggle('checked', isChecked);
 
-      // Effort strip:
-      // - global_fixed: clickable radio pills [auto] + supported efforts (unified green check)
-      // - agent_auto: muted readonly capability tags (supported efforts only, no auto pill)
-      const allEffortKeys = isAgentMode
-        ? m.supportedEfforts
-        : ['auto', ...m.supportedEfforts];
+      // Effort strip: ALWAYS retain ['auto', ...m.supportedEfforts] in DOM so
+      // auto-pill smoothly shrinks/expands via CSS transition without layout jumps
+      const allEffortKeys = ['auto', ...m.supportedEfforts];
       const strip = row.querySelector('.effort-strip');
       strip.setAttribute('role', isAgentMode ? 'presentation' : 'radiogroup');
       const existingEffBtns = new Map();
@@ -978,9 +997,14 @@ function patchModelsIncremental() {
         const label = formatEffortLabel(loc, eff);
         if (eb.textContent !== label) eb.textContent = label;
         const isActiveEff = !isAgentMode && isDef && eff === currentEff;
-        eb.className = isAgentMode
-          ? 'effort-tag is-readonly'
-          : `effort-tag${eff === 'auto' ? ' auto-pill' : ''}${isActiveEff ? ' active' : ''}`;
+        const classes = ['effort-tag'];
+        if (eff === 'auto') classes.push('auto-pill');
+        if (isAgentMode) {
+          classes.push('is-readonly');
+        } else if (isActiveEff) {
+          classes.push('active');
+        }
+        eb.className = classes.join(' ');
         eb.dataset.lockedDisabled = isAgentMode ? '1' : '0';
         eb.disabled = isAgentMode || state.busy;
         eb.tabIndex = isAgentMode ? -1 : 0;
@@ -988,7 +1012,10 @@ function patchModelsIncremental() {
           eb.removeAttribute('role');
           eb.removeAttribute('aria-checked');
           eb.removeAttribute('title');
+          if (eff === 'auto') eb.setAttribute('aria-hidden', 'true');
+          else eb.removeAttribute('aria-hidden');
         } else {
+          eb.removeAttribute('aria-hidden');
           eb.setAttribute('role', 'radio');
           eb.setAttribute('aria-checked', isActiveEff ? 'true' : 'false');
           eb.title = t(loc, 'pickEffortTitle', {

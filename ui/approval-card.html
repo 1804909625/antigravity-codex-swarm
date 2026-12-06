@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Codex Swarm Approval</title>
-  <style>/* Smoked Obsidian & Daylight Crystal optical tokens (v1.5.1) */
+  <style>/* Smoked Obsidian & Daylight Crystal optical tokens (v1.5.2) */
 :root {
   color-scheme: dark;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -889,7 +889,24 @@ details.group-acc > summary {
 details.group-acc > summary::-webkit-details-marker { display: none; }
 details.group-acc > summary:hover { background: var(--card-hover); }
 
-/* Agent Auto Candidate Pool Bar */
+/* Agent Auto Candidate Pool Bar (smooth grid-row expand/collapse) */
+.pool-bar-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition: grid-template-rows 220ms var(--ease-out), opacity 180ms ease;
+}
+.pool-bar-wrap.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+.pool-bar-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
 .agent-pool-bar {
   padding: 9px 12px;
   border-bottom: 1px solid var(--border-1);
@@ -918,29 +935,44 @@ details.group-acc > summary:hover { background: var(--card-hover); }
 }
 
 .model-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   padding: 9px 12px 9px 14px;
   border-top: 1px solid var(--border-1);
-  background: var(--well);
+  background-color: var(--well);
   cursor: pointer;
   user-select: none;
   outline: none;
-  transition: background-color 130ms ease, border-color 130ms ease;
+  transition: background-color 220ms var(--ease-out), opacity 220ms var(--ease-out);
 }
-.model-row:hover { background: var(--card-hover); }
+.model-row::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, var(--ok-soft), transparent 76%);
+  opacity: 0;
+  transition: opacity 220ms var(--ease-out);
+}
+.model-row:hover { background-color: var(--card-hover); }
 .model-row:focus-visible {
   box-shadow: inset 0 0 0 1.5px var(--ok-border);
 }
-.model-row.is-selected {
-  background: linear-gradient(90deg, var(--ok-soft), transparent 76%), var(--well);
+.model-row.is-selected::before {
+  opacity: 1;
 }
-.model-row.is-selected:hover {
-  background: linear-gradient(90deg, var(--ok-soft), transparent 68%), var(--card-hover);
+#models-groups-list[data-selection-mode="agent_auto"] .model-row:not(.is-selected) {
+  opacity: 0.72;
+}
+#models-groups-list[data-selection-mode="agent_auto"] .model-row:not(.is-selected):hover {
+  opacity: 0.92;
 }
 .model-row-info {
+  position: relative;
+  z-index: 1;
   min-width: 0;
   flex: 1;
   display: flex;
@@ -957,8 +989,10 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   color: var(--fg);
 }
 
-/* Unified Green Check Indicator (Circle for Radio / Rounded Square for Checkbox) */
+/* Unified Green Check Indicator (Circle 50% <-> Rounded Square 6px morph + micro-bounce check) */
 .check-badge {
+  position: relative;
+  z-index: 1;
   width: 22px;
   height: 22px;
   flex-shrink: 0;
@@ -968,10 +1002,14 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   border: 1.5px solid var(--border-2);
   background: rgba(255, 255, 255, 0.02);
   color: transparent;
-  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+  transition:
+    border-radius 220ms var(--ease-out),
+    background-color 180ms ease,
+    border-color 180ms ease,
+    box-shadow 200ms ease;
 }
 .check-badge.is-radio {
-  border-radius: var(--r-pill);
+  border-radius: 50%;
 }
 .check-badge.is-checkbox {
   border-radius: 6px;
@@ -986,12 +1024,17 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   box-shadow: 0 0 0 1px var(--ok-soft), var(--specular);
 }
 .check-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: 13px;
   font-weight: 700;
   line-height: 1;
   opacity: 0;
-  transform: scale(0.7);
-  transition: opacity 120ms ease, transform 140ms var(--ease-out);
+  transform: scale(0.45);
+  transition:
+    transform 200ms cubic-bezier(0.34, 1.4, 0.64, 1),
+    opacity 150ms ease;
 }
 .check-badge.checked .check-mark {
   opacity: 1;
@@ -1019,7 +1062,17 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+  white-space: nowrap;
+  transition:
+    border-color 200ms var(--ease-out),
+    color 200ms var(--ease-out),
+    background-color 200ms var(--ease-out),
+    opacity 200ms var(--ease-out),
+    max-width 200ms var(--ease-out),
+    padding-inline 200ms var(--ease-out),
+    margin-inline 200ms var(--ease-out),
+    border-width 200ms var(--ease-out),
+    transform 200ms var(--ease-out);
 }
 .effort-tag:hover:not(:disabled):not(.is-readonly) {
   color: var(--fg);
@@ -1032,6 +1085,18 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   border-color: var(--iris-border);
   background: var(--iris-soft);
   color: var(--fg);
+  max-width: 120px;
+  overflow: hidden;
+}
+#models-groups-list[data-selection-mode="agent_auto"] .effort-tag.auto-pill {
+  max-width: 0;
+  padding-inline: 0;
+  margin-inline: -2.5px;
+  border-width: 0;
+  opacity: 0;
+  transform: scale(0.88);
+  overflow: hidden;
+  pointer-events: none;
 }
 .effort-tag.active {
   color: var(--ok);
@@ -1052,6 +1117,24 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   background: transparent;
   border-color: var(--border-1);
   color: var(--fg-3);
+}
+
+/* Mode readout micro-swap animation */
+.readout-text {
+  display: inline-block;
+}
+.readout-text.is-switching {
+  animation: readout-swap 160ms var(--ease-out) both;
+}
+@keyframes readout-swap {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 /* Inline Conversation Approval Card */
@@ -1177,6 +1260,25 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   background: var(--card);
   border: 1px solid var(--border-1);
   box-shadow: var(--specular);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pool-bar-wrap,
+  .model-row,
+  .model-row::before,
+  .check-badge,
+  .check-mark,
+  .effort-tag,
+  .seg-btn,
+  .shell-caret,
+  .help-popover,
+  .toast-pill,
+  .toast-progress,
+  .readout-text.is-switching {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
 }
 html,body{background:transparent!important;}</style>
 </head>
@@ -1313,7 +1415,7 @@ container holding the app. Specify either width or maxWidth, and either height o
           </div>
           ${l?`<textarea data-field="task" data-idx="${s}" ${i?"":"disabled"}>${ue(a.task||"")}</textarea>`:""}
         </div>
-      `}).join("")}function $z(e,t,n,i,r={}){let{onRerender:o=()=>{},onImmediateSave:a=()=>{},onDebouncedSave:s=()=>{},onBlurSave:c=()=>{}}=typeof r=="function"?{onRerender:r}:r;e.querySelectorAll("[data-field]").forEach(l=>{let d=l.tagName==="SELECT",m=d?"change":"input";l.addEventListener(m,p=>{let h=Number(l.dataset.idx),g=l.dataset.field,S=n[h];if(S)if(S[g]=p.target.value,g==="provider"){if(S.provider==="codex"){let z=t?.settings?.defaultCodexModel||"gpt-6.2-sol",E=Uc(t,z),R=t?.settings?.defaultCodexEffort;S.model=z,S.modelDisplayName=E?.displayName||z,S.reasoningEffort=R&&R!=="auto"&&E?.supportedEfforts?.includes(R)?R:E?.supportedEfforts?.includes("high")?"high":E?.defaultReasoningLevel||"high",S.serviceTier="default"}else S.model="(coordinator default)",S.modelDisplayName="(coordinator default)",S.reasoningEffort="";o(),a()}else if(g==="model"&&S.provider!=="native"){let z=Uc(t,S.model);z&&!z.supportedEfforts.includes(S.reasoningEffort)&&(S.reasoningEffort=z.defaultReasoningLevel||z.supportedEfforts[0]||"high"),S.modelDisplayName=z?.displayName||S.model,o(),a()}else d?a():s()}),d||l.addEventListener("blur",()=>{c()})}),e.querySelectorAll('[data-action="remove-worker"]').forEach(l=>{l.addEventListener("click",()=>{let d=Number(l.dataset.idx);n.splice(d,1),i.clear(),o(),a()})}),e.querySelectorAll('[data-action="toggle-task"]').forEach(l=>{l.addEventListener("click",()=>{let d=Number(l.dataset.idx);i.has(d)?i.delete(d):i.add(d),o()})})}function Gv(e){let t=e==="light"?"light":"dark";document.documentElement.dataset.theme=t,document.body.dataset.theme=t}var Cn=new Hd({name:"Codex Swarm Approval",version:"1.5.1"},{}),q={planId:null,dashboard:null,draftWorkers:[],expandedTasks:new Set,syncStatus:"ready",syncError:"",dirty:!1,debounceTimer:null,pollTimer:null,saveInFlight:!1,queuedSave:!1};function zz(){return li(q.dashboard?.settings?.locale)}function wz(e){q.draftWorkers=(e?.workers||[]).map(t=>({...t,ownedPaths:Array.isArray(t.ownedPaths)?[...t.ownedPaths]:[]}))}function Wv(){let e=document.getElementById("sync-note");if(!e)return;let t=zz();q.syncStatus==="saving"?(e.className="sync-note",e.textContent=ce(t,"syncSaving")):q.syncStatus==="saved"?(e.className="sync-note ok",e.textContent=ce(t,"syncSaved")):q.syncStatus==="error"?(e.className="sync-note error",e.textContent=ce(t,"syncError",{error:q.syncError})):(e.className="sync-note",e.textContent=ce(t,"syncReady"))}async function Dc(){let e=q.dashboard?.activePlan;if(!(!e||e.status!=="awaiting_approval")){if(q.debounceTimer&&(clearTimeout(q.debounceTimer),q.debounceTimer=null),q.saveInFlight){q.queuedSave=!0;return}q.saveInFlight=!0,q.dirty=!1,q.syncStatus="saving",Wv();try{let t=await Cn.callServerTool({name:"codex_plan_update",arguments:{planId:e.id,workers:q.draftWorkers}});if(t?.isError)throw new Error(t.content?.[0]?.text||"Update failed");t?.structuredContent?.plan&&q.dashboard&&(q.dashboard.activePlan=t.structuredContent.plan),q.syncStatus="saved",q.syncError=""}catch(t){q.syncStatus="error",q.syncError=t?.message||String(t)}finally{q.saveInFlight=!1,Wv(),q.queuedSave&&(q.queuedSave=!1,Dc())}}}function FE(){q.dirty=!0,q.debounceTimer&&clearTimeout(q.debounceTimer),q.debounceTimer=setTimeout(()=>{q.debounceTimer=null,Dc()},200)}function Jd(){q.pollTimer&&(clearTimeout(q.pollTimer),q.pollTimer=null);let e=q.dashboard?.activePlan;e&&e.status==="awaiting_approval"&&(q.pollTimer=setTimeout(()=>HE(),500))}async function HE(){q.pollTimer=null;let e=q.dashboard?.activePlan;if(!(!q.planId||!e||e.status!=="awaiting_approval")){try{let n=(await Cn.callServerTool({name:"app_get_plan_status",arguments:{planId:q.planId}}))?.structuredContent?.status;if(n&&n!=="awaiting_approval"){await Yv(q.planId,!1);return}}catch{}Jd()}}async function Yv(e=q.planId,t=!1){if(e)try{let i=(await Cn.callServerTool({name:"app_get_dashboard_state",arguments:{planId:e}}))?.structuredContent;if(!i)return;let r=q.dashboard?.activePlan?.status,o=q.dashboard?.settings?.locale,a=i.activePlan,s=r!==a?.status,c=o!==i.settings?.locale,l=document.activeElement,d=t&&l&&["INPUT","SELECT","TEXTAREA"].includes(l.tagName);if(t&&!s&&!c){Jd();return}q.dashboard=i,(!t||s)&&!q.dirty&&!q.saveInFlight&&wz(a),(!d||s)&&ui(),Jd()}catch{t||ui(),Jd()}}function ui(){let e=document.getElementById("app");if(!e)return;let t=zz();document.documentElement.lang=t;let n=q.dashboard?.activePlan;if(!n){e.innerHTML=`<div class="inline-shell"><div class="done-strip"><span class="tiny">${ue(ce(t,"cardLoading"))}</span></div></div>`;return}let i=n.status==="awaiting_approval",r=i?q.draftWorkers.length:(n.workers||[]).length,o=i?q.draftWorkers:n.workers||[],a="warn",s=ce(t,"cardHeaderAwaiting",{count:r}),c=ce(t,"cardSubAwaiting",{title:n.swarmTitle}),l=ce(t,"badgeAwaiting"),d="";if(n.status==="cancelled"?(a="danger",s=ce(t,"cardHeaderCancelled",{count:r}),c=ce(t,"cardSubCancelled",{title:n.swarmTitle}),l=ce(t,"badgeCancelled"),d=`<span class="sync-note">${ue(ce(t,"readonlyFooterCancelled"))}</span>`):!i&&n.approvalMode==="auto"?(a="ok",s=ce(t,"cardHeaderAuto",{count:r}),c=ce(t,"cardSubAuto",{title:n.swarmTitle}),l=ce(t,"badgeAutoApproved"),d=`<span class="sync-note ok">${ue(ce(t,"readonlyFooterAuto"))}</span>`):i?d=`
+      `}).join("")}function $z(e,t,n,i,r={}){let{onRerender:o=()=>{},onImmediateSave:a=()=>{},onDebouncedSave:s=()=>{},onBlurSave:c=()=>{}}=typeof r=="function"?{onRerender:r}:r;e.querySelectorAll("[data-field]").forEach(l=>{let d=l.tagName==="SELECT",m=d?"change":"input";l.addEventListener(m,p=>{let h=Number(l.dataset.idx),g=l.dataset.field,S=n[h];if(S)if(S[g]=p.target.value,g==="provider"){if(S.provider==="codex"){let z=t?.settings?.defaultCodexModel||"gpt-6.2-sol",E=Uc(t,z),R=t?.settings?.defaultCodexEffort;S.model=z,S.modelDisplayName=E?.displayName||z,S.reasoningEffort=R&&R!=="auto"&&E?.supportedEfforts?.includes(R)?R:E?.supportedEfforts?.includes("high")?"high":E?.defaultReasoningLevel||"high",S.serviceTier="default"}else S.model="(coordinator default)",S.modelDisplayName="(coordinator default)",S.reasoningEffort="";o(),a()}else if(g==="model"&&S.provider!=="native"){let z=Uc(t,S.model);z&&!z.supportedEfforts.includes(S.reasoningEffort)&&(S.reasoningEffort=z.defaultReasoningLevel||z.supportedEfforts[0]||"high"),S.modelDisplayName=z?.displayName||S.model,o(),a()}else d?a():s()}),d||l.addEventListener("blur",()=>{c()})}),e.querySelectorAll('[data-action="remove-worker"]').forEach(l=>{l.addEventListener("click",()=>{let d=Number(l.dataset.idx);n.splice(d,1),i.clear(),o(),a()})}),e.querySelectorAll('[data-action="toggle-task"]').forEach(l=>{l.addEventListener("click",()=>{let d=Number(l.dataset.idx);i.has(d)?i.delete(d):i.add(d),o()})})}function Gv(e){let t=e==="light"?"light":"dark";document.documentElement.dataset.theme=t,document.body.dataset.theme=t}var Cn=new Hd({name:"Codex Swarm Approval",version:"1.5.2"},{}),q={planId:null,dashboard:null,draftWorkers:[],expandedTasks:new Set,syncStatus:"ready",syncError:"",dirty:!1,debounceTimer:null,pollTimer:null,saveInFlight:!1,queuedSave:!1};function zz(){return li(q.dashboard?.settings?.locale)}function wz(e){q.draftWorkers=(e?.workers||[]).map(t=>({...t,ownedPaths:Array.isArray(t.ownedPaths)?[...t.ownedPaths]:[]}))}function Wv(){let e=document.getElementById("sync-note");if(!e)return;let t=zz();q.syncStatus==="saving"?(e.className="sync-note",e.textContent=ce(t,"syncSaving")):q.syncStatus==="saved"?(e.className="sync-note ok",e.textContent=ce(t,"syncSaved")):q.syncStatus==="error"?(e.className="sync-note error",e.textContent=ce(t,"syncError",{error:q.syncError})):(e.className="sync-note",e.textContent=ce(t,"syncReady"))}async function Dc(){let e=q.dashboard?.activePlan;if(!(!e||e.status!=="awaiting_approval")){if(q.debounceTimer&&(clearTimeout(q.debounceTimer),q.debounceTimer=null),q.saveInFlight){q.queuedSave=!0;return}q.saveInFlight=!0,q.dirty=!1,q.syncStatus="saving",Wv();try{let t=await Cn.callServerTool({name:"codex_plan_update",arguments:{planId:e.id,workers:q.draftWorkers}});if(t?.isError)throw new Error(t.content?.[0]?.text||"Update failed");t?.structuredContent?.plan&&q.dashboard&&(q.dashboard.activePlan=t.structuredContent.plan),q.syncStatus="saved",q.syncError=""}catch(t){q.syncStatus="error",q.syncError=t?.message||String(t)}finally{q.saveInFlight=!1,Wv(),q.queuedSave&&(q.queuedSave=!1,Dc())}}}function FE(){q.dirty=!0,q.debounceTimer&&clearTimeout(q.debounceTimer),q.debounceTimer=setTimeout(()=>{q.debounceTimer=null,Dc()},200)}function Jd(){q.pollTimer&&(clearTimeout(q.pollTimer),q.pollTimer=null);let e=q.dashboard?.activePlan;e&&e.status==="awaiting_approval"&&(q.pollTimer=setTimeout(()=>HE(),500))}async function HE(){q.pollTimer=null;let e=q.dashboard?.activePlan;if(!(!q.planId||!e||e.status!=="awaiting_approval")){try{let n=(await Cn.callServerTool({name:"app_get_plan_status",arguments:{planId:q.planId}}))?.structuredContent?.status;if(n&&n!=="awaiting_approval"){await Yv(q.planId,!1);return}}catch{}Jd()}}async function Yv(e=q.planId,t=!1){if(e)try{let i=(await Cn.callServerTool({name:"app_get_dashboard_state",arguments:{planId:e}}))?.structuredContent;if(!i)return;let r=q.dashboard?.activePlan?.status,o=q.dashboard?.settings?.locale,a=i.activePlan,s=r!==a?.status,c=o!==i.settings?.locale,l=document.activeElement,d=t&&l&&["INPUT","SELECT","TEXTAREA"].includes(l.tagName);if(t&&!s&&!c){Jd();return}q.dashboard=i,(!t||s)&&!q.dirty&&!q.saveInFlight&&wz(a),(!d||s)&&ui(),Jd()}catch{t||ui(),Jd()}}function ui(){let e=document.getElementById("app");if(!e)return;let t=zz();document.documentElement.lang=t;let n=q.dashboard?.activePlan;if(!n){e.innerHTML=`<div class="inline-shell"><div class="done-strip"><span class="tiny">${ue(ce(t,"cardLoading"))}</span></div></div>`;return}let i=n.status==="awaiting_approval",r=i?q.draftWorkers.length:(n.workers||[]).length,o=i?q.draftWorkers:n.workers||[],a="warn",s=ce(t,"cardHeaderAwaiting",{count:r}),c=ce(t,"cardSubAwaiting",{title:n.swarmTitle}),l=ce(t,"badgeAwaiting"),d="";if(n.status==="cancelled"?(a="danger",s=ce(t,"cardHeaderCancelled",{count:r}),c=ce(t,"cardSubCancelled",{title:n.swarmTitle}),l=ce(t,"badgeCancelled"),d=`<span class="sync-note">${ue(ce(t,"readonlyFooterCancelled"))}</span>`):!i&&n.approvalMode==="auto"?(a="ok",s=ce(t,"cardHeaderAuto",{count:r}),c=ce(t,"cardSubAuto",{title:n.swarmTitle}),l=ce(t,"badgeAutoApproved"),d=`<span class="sync-note ok">${ue(ce(t,"readonlyFooterAuto"))}</span>`):i?d=`
       <button type="button" class="btn btn-xs" id="btn-add">${ue(ce(t,"addWorkerBtn"))}</button>
       <span class="sync-note" id="sync-note"></span>
     `:(a="ok",s=ce(t,"cardHeaderApproved",{count:r}),c=ce(t,"cardSubApproved",{title:n.swarmTitle}),l=ce(t,"badgeApprovedRunning"),d=`<span class="sync-note ok">${ue(ce(t,"readonlyFooterApproved"))}</span>`),e.innerHTML=`

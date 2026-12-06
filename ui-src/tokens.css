@@ -1,4 +1,4 @@
-/* Smoked Obsidian & Daylight Crystal optical tokens (v1.5.1) */
+/* Smoked Obsidian & Daylight Crystal optical tokens (v1.5.2) */
 :root {
   color-scheme: dark;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -883,7 +883,24 @@ details.group-acc > summary {
 details.group-acc > summary::-webkit-details-marker { display: none; }
 details.group-acc > summary:hover { background: var(--card-hover); }
 
-/* Agent Auto Candidate Pool Bar */
+/* Agent Auto Candidate Pool Bar (smooth grid-row expand/collapse) */
+.pool-bar-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition: grid-template-rows 220ms var(--ease-out), opacity 180ms ease;
+}
+.pool-bar-wrap.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+.pool-bar-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
 .agent-pool-bar {
   padding: 9px 12px;
   border-bottom: 1px solid var(--border-1);
@@ -912,29 +929,44 @@ details.group-acc > summary:hover { background: var(--card-hover); }
 }
 
 .model-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   padding: 9px 12px 9px 14px;
   border-top: 1px solid var(--border-1);
-  background: var(--well);
+  background-color: var(--well);
   cursor: pointer;
   user-select: none;
   outline: none;
-  transition: background-color 130ms ease, border-color 130ms ease;
+  transition: background-color 220ms var(--ease-out), opacity 220ms var(--ease-out);
 }
-.model-row:hover { background: var(--card-hover); }
+.model-row::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, var(--ok-soft), transparent 76%);
+  opacity: 0;
+  transition: opacity 220ms var(--ease-out);
+}
+.model-row:hover { background-color: var(--card-hover); }
 .model-row:focus-visible {
   box-shadow: inset 0 0 0 1.5px var(--ok-border);
 }
-.model-row.is-selected {
-  background: linear-gradient(90deg, var(--ok-soft), transparent 76%), var(--well);
+.model-row.is-selected::before {
+  opacity: 1;
 }
-.model-row.is-selected:hover {
-  background: linear-gradient(90deg, var(--ok-soft), transparent 68%), var(--card-hover);
+#models-groups-list[data-selection-mode="agent_auto"] .model-row:not(.is-selected) {
+  opacity: 0.72;
+}
+#models-groups-list[data-selection-mode="agent_auto"] .model-row:not(.is-selected):hover {
+  opacity: 0.92;
 }
 .model-row-info {
+  position: relative;
+  z-index: 1;
   min-width: 0;
   flex: 1;
   display: flex;
@@ -951,8 +983,10 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   color: var(--fg);
 }
 
-/* Unified Green Check Indicator (Circle for Radio / Rounded Square for Checkbox) */
+/* Unified Green Check Indicator (Circle 50% <-> Rounded Square 6px morph + micro-bounce check) */
 .check-badge {
+  position: relative;
+  z-index: 1;
   width: 22px;
   height: 22px;
   flex-shrink: 0;
@@ -962,10 +996,14 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   border: 1.5px solid var(--border-2);
   background: rgba(255, 255, 255, 0.02);
   color: transparent;
-  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+  transition:
+    border-radius 220ms var(--ease-out),
+    background-color 180ms ease,
+    border-color 180ms ease,
+    box-shadow 200ms ease;
 }
 .check-badge.is-radio {
-  border-radius: var(--r-pill);
+  border-radius: 50%;
 }
 .check-badge.is-checkbox {
   border-radius: 6px;
@@ -980,12 +1018,17 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   box-shadow: 0 0 0 1px var(--ok-soft), var(--specular);
 }
 .check-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: 13px;
   font-weight: 700;
   line-height: 1;
   opacity: 0;
-  transform: scale(0.7);
-  transition: opacity 120ms ease, transform 140ms var(--ease-out);
+  transform: scale(0.45);
+  transition:
+    transform 200ms cubic-bezier(0.34, 1.4, 0.64, 1),
+    opacity 150ms ease;
 }
 .check-badge.checked .check-mark {
   opacity: 1;
@@ -1013,7 +1056,17 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+  white-space: nowrap;
+  transition:
+    border-color 200ms var(--ease-out),
+    color 200ms var(--ease-out),
+    background-color 200ms var(--ease-out),
+    opacity 200ms var(--ease-out),
+    max-width 200ms var(--ease-out),
+    padding-inline 200ms var(--ease-out),
+    margin-inline 200ms var(--ease-out),
+    border-width 200ms var(--ease-out),
+    transform 200ms var(--ease-out);
 }
 .effort-tag:hover:not(:disabled):not(.is-readonly) {
   color: var(--fg);
@@ -1026,6 +1079,18 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   border-color: var(--iris-border);
   background: var(--iris-soft);
   color: var(--fg);
+  max-width: 120px;
+  overflow: hidden;
+}
+#models-groups-list[data-selection-mode="agent_auto"] .effort-tag.auto-pill {
+  max-width: 0;
+  padding-inline: 0;
+  margin-inline: -2.5px;
+  border-width: 0;
+  opacity: 0;
+  transform: scale(0.88);
+  overflow: hidden;
+  pointer-events: none;
 }
 .effort-tag.active {
   color: var(--ok);
@@ -1046,6 +1111,24 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   background: transparent;
   border-color: var(--border-1);
   color: var(--fg-3);
+}
+
+/* Mode readout micro-swap animation */
+.readout-text {
+  display: inline-block;
+}
+.readout-text.is-switching {
+  animation: readout-swap 160ms var(--ease-out) both;
+}
+@keyframes readout-swap {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 /* Inline Conversation Approval Card */
@@ -1171,4 +1254,23 @@ details.group-acc > summary:hover { background: var(--card-hover); }
   background: var(--card);
   border: 1px solid var(--border-1);
   box-shadow: var(--specular);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pool-bar-wrap,
+  .model-row,
+  .model-row::before,
+  .check-badge,
+  .check-mark,
+  .effort-tag,
+  .seg-btn,
+  .shell-caret,
+  .help-popover,
+  .toast-pill,
+  .toast-progress,
+  .readout-text.is-switching {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
 }
