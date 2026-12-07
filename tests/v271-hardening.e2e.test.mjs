@@ -1384,6 +1384,52 @@ test('v2.7.1 UX B: Real Sidecar HTTP/SSE (/api/rev, /api/events 401/200), Chrome
   await page.locator('#btn-switch-latest-active').click();
   await page.getByText('Newer active plan goal', { exact: true }).waitFor();
   await page.locator('#new-active-plan-banner').waitFor({ state: 'hidden' });
+
+  // 4. v2.7.2 Regression: 8 simultaneous Chrome tabs on the SAME HTTP/1.1 origin must NEVER exhaust Chromium's 6-socket pool
+  assert.equal(sseHandle.getClientCount(), 0, 'Sidecar UI must hold 0 persistent SSE sockets');
+  const extraPages = [];
+  try {
+    for (let i = 0; i < 7; i++) {
+      const p = await context.newPage();
+      p.setDefaultTimeout(6000);
+      extraPages.push(p);
+      await p.goto(`${baseUrl}/?conversationId=${encodeURIComponent(cid)}`);
+      await p.getByText('Newer active plan goal', { exact: true }).waitFor();
+    }
+    assert.equal(sseHandle.getClientCount(), 0, '8 open Sidecar tabs must still hold 0 persistent SSE sockets');
+  } finally {
+    await Promise.all(extraPages.map((p) => p.close().catch(() => {})));
+  }
+
+  // 5. v2.7.2 Regression: attachSseToServer enforces maxClients cap (default 2) by evicting oldest stream
+  const sseCtrls = [new AbortController(), new AbortController(), new AbortController()];
+  try {
+    const sseStreams = [];
+    for (const ctrl of sseCtrls) {
+      const r = await fetch(`${baseUrl}/api/events`, {
+        headers: { 'X-Sidecar-Token': TOKEN },
+        signal: ctrl.signal,
+      });
+      assert.equal(r.status, 200);
+      sseStreams.push(r);
+    }
+    assert.ok(sseHandle.getClientCount() <= 2, `SSE client cap must stay <= 2, got ${sseHandle.getClientCount()}`);
+    // Oldest stream must have been cleanly closed by server eviction
+    const firstReader = sseStreams[0].body.getReader();
+    let evictedClosed = false;
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      const { done } = await firstReader.read();
+      if (done) {
+        evictedClosed = true;
+        break;
+      }
+    }
+    firstReader.releaseLock();
+    assert.equal(evictedClosed, true, 'Oldest SSE client must be cleanly evicted when exceeding maxClients');
+  } finally {
+    for (const ctrl of sseCtrls) ctrl.abort();
+  }
 });
 
 // ============================================================================

@@ -20,6 +20,8 @@ const SIDECAR_HEAD_INJECT =
 const DEFAULT_WATCH_DEBOUNCE_MS = 100;
 const DEFAULT_WATCH_STAT_INTERVAL_MS = 1000;
 const DEFAULT_SSE_HEARTBEAT_MS = 25_000;
+const DEFAULT_SSE_MAX_CLIENTS = 2;
+const DEFAULT_SSE_MAX_CONNECTION_MS = 45_000;
 const WATCHED_SUBDIRS = ['plans', 'workers', 'conversations'];
 
 export const UI_ALLOWED_TOOLS = new Set([
@@ -476,7 +478,7 @@ export async function createCodexSwarmSidecarBridge({
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const mcpClient = new Client(
-    { name: 'codex-swarm-sidecar-bridge', version: '2.7.1' },
+    { name: 'codex-swarm-sidecar-bridge', version: '2.7.2' },
     { capabilities: {} },
   );
 
@@ -680,7 +682,13 @@ export async function createCodexSwarmSidecarBridge({
  */
 export function attachSseToServer(
   httpServer,
-  { bridge, token = '', heartbeatMs = DEFAULT_SSE_HEARTBEAT_MS } = {},
+  {
+    bridge,
+    token = '',
+    heartbeatMs = DEFAULT_SSE_HEARTBEAT_MS,
+    maxClients = DEFAULT_SSE_MAX_CLIENTS,
+    maxConnectionMs = DEFAULT_SSE_MAX_CONNECTION_MS,
+  } = {},
 ) {
   if (!httpServer || typeof httpServer.on !== 'function') {
     throw new Error('attachSseToServer requires a valid Node http.Server.');
@@ -694,6 +702,14 @@ export function attachSseToServer(
     Number.isFinite(Number(heartbeatMs)) && Number(heartbeatMs) > 0
       ? Number(heartbeatMs)
       : DEFAULT_SSE_HEARTBEAT_MS;
+  const maxClientCap =
+    Number.isFinite(Number(maxClients)) && Number(maxClients) >= 1
+      ? Math.floor(Number(maxClients))
+      : DEFAULT_SSE_MAX_CLIENTS;
+  const maxLifetimeMs =
+    Number.isFinite(Number(maxConnectionMs)) && Number(maxConnectionMs) > 0
+      ? Number(maxConnectionMs)
+      : DEFAULT_SSE_MAX_CONNECTION_MS;
   const existingListeners = httpServer.listeners('request').slice();
   httpServer.removeAllListeners('request');
 
@@ -753,6 +769,14 @@ export function attachSseToServer(
       return;
     }
 
+    // Cap concurrent SSE streams well below Chromium's 6-socket HTTP/1.1 per-origin limit
+    // by evicting the oldest client(s) first so GET / and POST /api/tool never starve.
+    while (clients.size >= maxClientCap) {
+      const oldest = clients.values().next().value;
+      if (!oldest) break;
+      oldest.close(true);
+    }
+
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache',
@@ -765,6 +789,7 @@ export function attachSseToServer(
 
     let clientCleaned = false;
     let pingTimer = null;
+    let maxLifetimeTimer = null;
     let unsubChanges = () => {};
 
     const clientEntry = {
@@ -775,6 +800,10 @@ export function attachSseToServer(
         if (pingTimer) {
           clearInterval(pingTimer);
           pingTimer = null;
+        }
+        if (maxLifetimeTimer) {
+          clearTimeout(maxLifetimeTimer);
+          maxLifetimeTimer = null;
         }
         try {
           unsubChanges();
@@ -834,6 +863,12 @@ export function attachSseToServer(
       if (typeof pingTimer.unref === 'function') {
         pingTimer.unref();
       }
+      maxLifetimeTimer = setTimeout(() => {
+        clientEntry.close(true);
+      }, maxLifetimeMs);
+      if (typeof maxLifetimeTimer.unref === 'function') {
+        maxLifetimeTimer.unref();
+      }
     }
 
     req.on('close', () => clientEntry.close(false));
@@ -883,7 +918,12 @@ async function startSidecarServer() {
 
   app.api(
     '/api/rev',
-    async () => bridge.getRev(),
+    async () =>
+      new Response(JSON.stringify(bridge.getRev()), {
+        contentType: 'application/json',
+        status: 200,
+        headers: { 'Cache-Control': 'no-store' },
+      }),
     'GET',
   );
 

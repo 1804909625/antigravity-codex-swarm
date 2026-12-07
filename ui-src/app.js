@@ -35,7 +35,7 @@ import {
   normalizePlanStatus,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '2.7.1' }, {});
+const app = new App({ name: 'Codex Swarm', version: '2.7.2' }, {});
 
 const FEED_FILTER_ALL = '__all__';
 function isFeedFilterAll(filterVal = state.boardFilter) {
@@ -763,13 +763,15 @@ function bindSidecarHostEvents() {
 }
 
 // =========================================================================
-// SIDECAR REAL-TIME SYNC (/api/events SSE + /api/rev lightweight fallback)
+// SIDECAR REAL-TIME SYNC (short-lived /api/rev poll — zero persistent HTTP/1.1 sockets)
+// Antigravity proxies all Sidecar aux_pane views across conversations through a single
+// HTTP/1.1 loopback gateway origin; Chromium enforces a hard 6-socket-per-origin limit.
+// Using sub-millisecond /api/rev requests instead of persistent /api/events SSE streams
+// guarantees 0/6 long-lived sockets so opening/switching tabs can never starve GET /.
 // =========================================================================
-let sidecarSseController = null;
-let sidecarSseReconnectTimer = null;
-let sidecarSseBackoffMs = 1000;
-let sidecarSseConnected = false;
-let sidecarSseUnsupported = false;
+const SIDECAR_REV_POLL_MS = 1200;
+const SIDECAR_REV_TIMEOUT_MS = 4000;
+let sidecarRevController = null;
 let sidecarRevTimer = null;
 let sidecarRevUnsupported = false;
 let sidecarRevInFlight = false;
@@ -797,144 +799,6 @@ function handleSidecarRevAdvance(rev, { allowRefresh = true } = {}) {
   }
 }
 
-function parseSseChunkBuffer(chunkText, onEvent) {
-  const normalized = chunkText.replace(/\r\n/g, '\n');
-  const blocks = normalized.split('\n\n');
-  const remainder = blocks.pop() ?? '';
-  for (const block of blocks) {
-    if (!block.trim()) continue;
-    let eventName = 'message';
-    const dataLines = [];
-    for (const line of block.split('\n')) {
-      if (!line || line.startsWith(':')) continue;
-      if (line.startsWith('event:')) {
-        eventName = line.slice(6).trim() || 'message';
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart());
-      }
-    }
-    if (dataLines.length > 0) {
-      onEvent(eventName, dataLines.join('\n'));
-    }
-  }
-  return remainder;
-}
-
-function scheduleSidecarSseReconnect(overrideDelayMs = null) {
-  if (sidecarLiveStopped || sidecarSseUnsupported) return;
-  if (sidecarSseReconnectTimer) {
-    clearTimeout(sidecarSseReconnectTimer);
-    sidecarSseReconnectTimer = null;
-  }
-  const delay = overrideDelayMs !== null ? overrideDelayMs : sidecarSseBackoffMs;
-  if (overrideDelayMs === null) {
-    sidecarSseBackoffMs = Math.min(15000, sidecarSseBackoffMs * 2);
-  }
-  sidecarSseReconnectTimer = setTimeout(() => {
-    sidecarSseReconnectTimer = null;
-    if (!sidecarLiveStopped && !sidecarSseUnsupported) {
-      connectSidecarEvents();
-    }
-  }, delay);
-}
-
-async function connectSidecarEvents() {
-  if (sidecarLiveStopped || sidecarSseUnsupported || !isSidecarRuntime()) return;
-  if (sidecarSseController) {
-    try {
-      sidecarSseController.abort();
-    } catch {
-      // ignore
-    }
-    sidecarSseController = null;
-  }
-  const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  sidecarSseController = controller;
-  try {
-    const fetchOpts = { method: 'GET' };
-    if (controller) fetchOpts.signal = controller.signal;
-    const resp = await window.sidecar.fetch('/api/events', fetchOpts);
-    if (sidecarLiveStopped || controller?.signal?.aborted) return;
-    if (!resp || resp.status === 404 || resp.status === 405 || resp.status === 501) {
-      sidecarSseUnsupported = true;
-      sidecarSseConnected = false;
-      return;
-    }
-    if (!resp.ok) {
-      sidecarSseConnected = false;
-      scheduleSidecarSseReconnect();
-      return;
-    }
-
-    const onSseEvent = (eventName, rawData) => {
-      let parsed = null;
-      try {
-        parsed = JSON.parse(rawData);
-      } catch {
-        parsed = null;
-      }
-      if (eventName === 'ready') {
-        sidecarSseBackoffMs = 1000;
-        if (parsed && typeof parsed.rev === 'number') {
-          handleSidecarRevAdvance(parsed.rev, { allowRefresh: state.lastSeenSidecarRev !== null });
-        }
-      } else if (eventName === 'state-changed') {
-        sidecarSseBackoffMs = 1000;
-        if (parsed && typeof parsed.rev === 'number') {
-          handleSidecarRevAdvance(parsed.rev, { allowRefresh: true });
-        } else {
-          scheduleSidecarStateSync(100);
-        }
-      }
-    };
-
-    if (resp.body && typeof resp.body.getReader === 'function') {
-      sidecarSseConnected = true;
-      sidecarSseBackoffMs = 1000;
-      const reader = resp.body.getReader();
-      const decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
-      let buf = '';
-      try {
-        while (!sidecarLiveStopped && !controller?.signal?.aborted) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          const textChunk =
-            typeof value === 'string'
-              ? value
-              : decoder
-                ? decoder.decode(value, { stream: true })
-                : String(value || '');
-          buf = parseSseChunkBuffer(buf + textChunk, onSseEvent);
-        }
-      } finally {
-        try {
-          reader.releaseLock();
-        } catch {
-          // ignore
-        }
-      }
-      sidecarSseConnected = false;
-      if (!sidecarLiveStopped && !controller?.signal?.aborted) {
-        scheduleSidecarSseReconnect();
-      }
-      return;
-    }
-
-    // Non-streaming fallback response (e.g. buffered mock)
-    if (typeof resp.text === 'function') {
-      const txt = await resp.text();
-      if (txt) parseSseChunkBuffer(`${txt}\n\n`, onSseEvent);
-    }
-    sidecarSseConnected = false;
-    scheduleSidecarSseReconnect();
-  } catch {
-    sidecarSseConnected = false;
-    if (!sidecarLiveStopped && !controller?.signal?.aborted && !sidecarSseUnsupported) {
-      scheduleSidecarSseReconnect();
-    }
-  }
-}
-
 async function pollSidecarRevOnce() {
   if (
     sidecarLiveStopped ||
@@ -946,8 +810,23 @@ async function pollSidecarRevOnce() {
     return;
   }
   sidecarRevInFlight = true;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  sidecarRevController = controller;
+  let timeoutId = null;
+  if (controller) {
+    timeoutId = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch {
+        // ignore
+      }
+    }, SIDECAR_REV_TIMEOUT_MS);
+  }
   try {
-    const resp = await window.sidecar.fetch('/api/rev', { method: 'GET' });
+    const fetchOpts = { method: 'GET', cache: 'no-store' };
+    if (controller) fetchOpts.signal = controller.signal;
+    const resp = await window.sidecar.fetch('/api/rev', fetchOpts);
+    if (sidecarLiveStopped || controller?.signal?.aborted) return;
     if (!resp || resp.status === 404 || resp.status === 405 || resp.status === 501) {
       sidecarRevUnsupported = true;
       if (sidecarRevTimer) {
@@ -970,6 +849,10 @@ async function pollSidecarRevOnce() {
   } catch {
     // Graceful degradation with zero console/page errors
   } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (sidecarRevController === controller) {
+      sidecarRevController = null;
+    }
     sidecarRevInFlight = false;
   }
 }
@@ -977,29 +860,21 @@ async function pollSidecarRevOnce() {
 function startSidecarLiveSync() {
   if (!isSidecarRuntime()) return;
   sidecarLiveStopped = false;
-  if (!sidecarSseUnsupported) {
-    connectSidecarEvents();
-  }
   if (!sidecarRevUnsupported && !sidecarRevTimer) {
     pollSidecarRevOnce();
-    sidecarRevTimer = setInterval(pollSidecarRevOnce, 2500);
+    sidecarRevTimer = setInterval(pollSidecarRevOnce, SIDECAR_REV_POLL_MS);
   }
 }
 
 function stopSidecarLiveSync() {
   sidecarLiveStopped = true;
-  sidecarSseConnected = false;
-  if (sidecarSseController) {
+  if (sidecarRevController) {
     try {
-      sidecarSseController.abort();
+      sidecarRevController.abort();
     } catch {
       // ignore
     }
-    sidecarSseController = null;
-  }
-  if (sidecarSseReconnectTimer) {
-    clearTimeout(sidecarSseReconnectTimer);
-    sidecarSseReconnectTimer = null;
+    sidecarRevController = null;
   }
   if (sidecarRevTimer) {
     clearInterval(sidecarRevTimer);
@@ -6781,8 +6656,8 @@ function onPaneBecameVisible() {
   }
   if (now - lastPaneWakeAt < 400) return;
   lastPaneWakeAt = now;
-  if (state.isSidecar && !sidecarSseConnected && !sidecarSseUnsupported) {
-    scheduleSidecarSseReconnect(0);
+  if (state.isSidecar && !sidecarRevUnsupported && !sidecarRevTimer) {
+    startSidecarLiveSync();
   }
   loadState(true);
 }
@@ -6801,6 +6676,9 @@ window.addEventListener('pageshow', (ev) => {
   }
 });
 window.addEventListener('pagehide', () => {
+  stopSidecarLiveSync();
+});
+window.addEventListener('beforeunload', () => {
   stopSidecarLiveSync();
 });
 
@@ -7043,8 +6921,8 @@ async function init() {
     const initialHostCid = normalizeCid(window.sidecar?.conversationId);
     state.lastObservedSidecarCid = initialHostCid;
     state.boundConversationId = normalizeCid(initialHostCid || urlCid);
-    startSidecarLiveSync();
     await loadState(false);
+    startSidecarLiveSync();
     return;
   }
 
