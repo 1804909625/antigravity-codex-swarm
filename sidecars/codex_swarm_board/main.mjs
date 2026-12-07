@@ -113,7 +113,7 @@ export async function createCodexSwarmSidecarBridge({
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const mcpClient = new Client(
-    { name: 'codex-swarm-sidecar-bridge', version: '2.6.1' },
+    { name: 'codex-swarm-sidecar-bridge', version: '2.7.0' },
     { capabilities: {} },
   );
 

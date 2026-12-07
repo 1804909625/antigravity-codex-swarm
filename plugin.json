@@ -1,8 +1,8 @@
 {
   "name": "codex-swarm",
   "displayName": "Codex Swarm",
-  "version": "2.6.1",
-  "description": "Direct-connect Codex multi-agent plugin for Antigravity powered by @openai/codex-sdk, featuring a global sidebar + side-pane 4-view visual dashboard (Overview/Feed/Workers/Graph), inline follow-ups, Git worktree isolation, and foolproof scheduled + one-click resource reclamation.",
+  "version": "2.7.0",
+  "description": "Direct-connect Codex multi-agent plugin for Antigravity powered by @openai/codex-sdk, featuring a zero-click auto-bound right-side Sidecar 4-view visual dashboard (Overview/Feed/Workers/Graph), inline follow-ups, Git worktree isolation, and foolproof scheduled + one-click resource reclamation.",
   "author": {
     "name": "1804909625",
     "url": "https://github.com/1804909625"
@@ -16,6 +16,6 @@
   "suggestedPrompts": [
     "/codex-swarm 重构认证模块并补充测试，先弹出审批清单确认",
     "/codex-swarm --auto 并行实现前后端接口并安排交叉审查",
-    "打开 Codex Swarm 侧边栏切换全局默认模型或中英文界面"
+    "打开右侧 Codex Swarm 面板切换全局默认模型、本会话覆盖或中英文界面"
   ]
 }

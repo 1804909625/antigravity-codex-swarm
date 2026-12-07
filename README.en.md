@@ -2,23 +2,21 @@
 
 [简体中文](./README.md) | **English (Current)**
 
-> A minimal, direct-connect **Google Antigravity** multi-agent plugin (`v2.6.1`) powered directly by OpenAI's official open-source **`@openai/codex-sdk`** (driving the platform-native Rust `codex` binary with **zero native Swarm bridge and zero Gemini relay shell**). Features a **dual-surface architecture (left-sidebar `global` Global Console MCP App + right-side `aux_pane` Conversation Workbench powered by a built-in plugin Sidecar with zero-click auto-binding)**, **per-conversation independent memory and policy overrides**, a **zero-timeout inline approval & revision card (`✓ Approve & Launch` / `Reject (with revision notes)`)**, **strict fail-closed Git worktree isolation**, **live Codex account & quota monitoring**, and a **foolproof scheduled + one-click resource reclaimer (`4h` default TTL)**.
+> A minimal, direct-connect **Google Antigravity** multi-agent plugin (`v2.7.0`) powered directly by OpenAI's official open-source **`@openai/codex-sdk`** (driving the platform-native Rust `codex` binary with **zero native Swarm bridge and zero Gemini relay shell**). Features a **zero-click auto-bound right-side `aux_pane` Conversation Workbench powered by a built-in plugin Sidecar (4-view live dashboard, full Codex execution timeline, quota monitor & Settings center)**, **per-conversation independent memory and policy overrides**, a **zero-timeout inline approval & revision card (`✓ Approve & Launch` / `Reject (with revision notes)`)**, **strict fail-closed Git worktree isolation**, **live Codex account & quota monitoring**, and an **archive-first (`7d` default retention, collapsed Advanced drawer in Settings) worktree & session cleanup system**.
 
 ---
 
 ## Highlights
 
-### 1. Dual-Surface Architecture: Left-Sidebar Global Console + Right-Side Sidecar Workbench
-- **Left-Sidebar Global Console (`global`, MCP App)**:
-  - Exposed as a top-level left-sidebar entrypoint via `open_codex_swarm_panel`. Displays the **Codex Device & Live Quota Status Card** (account plan/email, primary `5h` / `7d` windows, plus model-specific `extraLimits` low/exhausted alerts), the **Cross-Session Active & Recent Plans Overview** (in-place expandable per-plan worker accordion, two-step inline confirmation for Emergency Stop, and read-only 4-view Detail drill-down), and the **Global Default Policy, Model Pool & Resource Reclaim Center**.
-- **Right-Side Conversation Workbench (`aux_pane`, built-in plugin Sidecar `sidecars/codex_swarm_board`)**:
+### 1. Right-Side Built-In Sidecar Conversation Workbench (`aux_pane`, Zero-Click Auto-Bind)
+- **Zero-Click Conversation Auto-Binding (`sidecars/codex_swarm_board`)**:
   - Hosted natively via Antigravity's Sidecar runtime (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), reading `window.sidecar.conversationId` from `/preload.js` for **zero-click automatic conversation binding**;
   - Supports **`window.sidecar.ui.toggleConversation`** for one-click cross-conversation navigation and `toggleAuxPane` for side-pane file inspection;
   - Shares the exact same `plugin_data/codex-swarm` data directory as the MCP server, dispatches allowlisted UI actions through an in-process MCP bridge at `/api/tool`, and coordinates cross-process worker stops via persisted `stopRequestedAt` signals;
-  - Also accessible directly via `[Open Codex Swarm](sidecar://codex-swarm/codex_swarm_board/?auto_open=false)`.
+  - Also accessible directly via `[Open Codex Swarm](sidecar://codex-swarm/codex_swarm_board/?auto_open=false)`; click **`⚙ Settings`** (or the live quota pill) at any time to manage live Codex quotas, global defaults vs per-conversation overrides, and resource reclamation.
 - **4 Flicker-Free Sub-Views (WCAG AA `>= 4.5:1` Dark & Light Themes + 320px/420px Narrow-Pane Layout + `zh-CN` / `en`)**:
   - **`Overview`**: Mission goal card, collapsible checklist, real worker status badges, and responsive team grid with click-to-inspect navigation;
-  - **`Live Feed`**: Native conversation bubble timeline + compact raw log mode with worker filters, collapsible thought/tool drawers, and full keyboard accessibility;
+  - **`Live Feed`**: Native conversation bubble timeline + compact raw log mode with full expandable Codex command output, reasoning traces, GFM markdown tables, and smart auto-scroll to the latest message;
   - **`Workers`**: Complete multi-turn conversation history (`prompt` & `response` per turn, safely capped at 12,000 chars/turn), clickable changed-file pills, and an inline **`Ctrl+Enter` follow-up composer** calling `codex_worker_send` (`resumeThread()`);
   - **`Graph`**: Pure native SVG organic star constellation with 10 animated honeybee species avatars, drag & relayout controls, and viewport-clamped hover/focus tooltips.
 
@@ -44,10 +42,10 @@
   - `workspace: "inherit"` (read-only research/review) runs directly in `cwd`;
   - `workspace: "share"` / `"branch"` (file-editing authors) creates dedicated Git worktrees (`codex-swarm/<planShort>-<workerName>`) and persists `worktreePath` and `branch`;
   - **Never Silently Mutates the Main Repo**: If explicit `share`/`branch` worktree creation fails (for example due to Git `safe.directory` dubious ownership checks, an unborn repository with no commits, or a missing explicit `cwd` throwing `WORKING_DIRECTORY_MISSING`), the runner **refuses to run instead of silently falling back to the main working tree** and surfaces the exact Git stderr message.
-- **Multi-Instance Leases & Cross-Process Stop**: Per-worker `AbortController` + disk heartbeat leases allow `codex_swarm_wait` to recover expired dead-PID leases cleanly to `interrupted`, while cross-process `stopRequestedAt` signals let Global Console or Sidecar stops cleanly abort workers owned by another process.
+- **Multi-Instance Leases & Cross-Process Stop**: Per-worker `AbortController` + disk heartbeat leases allow `codex_swarm_wait` to recover expired dead-PID leases cleanly to `interrupted`, while cross-process `stopRequestedAt` signals let right-side Sidecar stops cleanly abort workers owned by another process.
 
-### 5. Foolproof Resource Reclaimer (`4h` Default TTL + Stale Draft Cleanup + Dirty-Tree Safety)
-- **Retention TTL Options**: **`1h` / `4h` (default) / `24h` / `7d`** (`1 / 4 / 24 / 168` hours), triggered via 3s cold-start catch-up, 15-minute `.unref()` periodic sweep, and on-demand manual reclamation.
+### 5. Archive-First Cleanup System (`7d` Default Retention + Default-Collapsed Advanced Drawer + Dirty-Tree Safety)
+- **Archive-First Retention Options**: **`1h` / `4h` / `24h` / `7d` (default)** (`1 / 4 / 24 / 168` hours), tucked inside a **default-collapsed `Advanced · Archive & Worktree Cleanup` drawer** at the bottom of Settings (showing a header badge only when unmerged worktrees exist to prevent accidental clicks), paired with 3s cold-start catch-up and 15-minute `.unref()` sweeps.
 - **Ironclad Safety Guarantees**:
   - **Never scans `~/.codex/sessions`**: Serially executes native `codex delete --force <UUID>` only on valid ledger-registered UUIDs;
   - **Reclaim-vs-Resume Mutex**: Acquires per-worker lease locks and re-reads fresh disk state before deleting any Codex session, worktree, or plan file so active or concurrently resumed workers are never touched;
@@ -56,11 +54,10 @@
 
 ---
 
-## Core MCP Toolset (10 Core Tools, `eager: true`)
+## Core MCP Toolset (9 Core Tools, `eager: true`)
 
 | Tool | Purpose |
 | :--- | :--- |
-| `open_codex_swarm_panel` | Open the left-sidebar `global` Global Console (the right-side `aux_pane` workbench is served natively by the built-in Sidecar) |
 | `codex_list_models` | Read the newest-first local Codex catalog, conversation-scoped `effectiveSettings`, and cross-turn `conversationMemory` |
 | `codex_plan_create` | Create a conversation-scoped plan and render the zero-timeout live-saving inline approval & revision card |
 | `codex_plan_approve` | Atomically approve, request revision, or cancel a plan with `expectedUpdatedAt` concurrency checks; supports one-step `launch: true` |
@@ -124,7 +121,7 @@ foreach ($d in @('assets','src','hooks','skills','sidecars','ui-src','ui')) {
   Copy-Item -Recurse -Force (Join-Path $src $d) $targetDir
 }
 
-# 3. Verify installed version (both should print 2.6.1) and syntax-check entrypoints
+# 3. Verify installed version (both should print 2.7.0) and syntax-check entrypoints
 (Get-Content (Join-Path $dst 'plugin.json')  -Raw | ConvertFrom-Json).version
 (Get-Content (Join-Path $dst 'package.json') -Raw | ConvertFrom-Json).version
 node --check (Join-Path $dst 'src\server.mjs')
@@ -137,9 +134,9 @@ node --check (Join-Path $dst 'sidecars\codex_swarm_board\main.mjs')
 
 ## Usage
 
-1. **Configure Global Defaults & Monitor Quota in the Left Sidebar**:
-   - Open **`Codex Swarm`** from the Antigravity left sidebar to inspect Codex plan status, `5h`/`7d` + model-specific quota windows, and active runs across all conversations;
-   - Configure global **Launch Approval** (`Confirm | Auto-Run`), **Model Strategy** (`Global Lock | Agent Auto`), per-model reasoning efforts, UI locale (`EN / ZH`), and **Resource Reclaim TTL** (`1h / 4h (default) / 24h / 7d`).
+1. **Configure Defaults, Session Overrides & Monitor Quota in Right-Side Settings**:
+   - Open **`Codex Swarm`** in the right auxiliary pane and click **`⚙ Settings`** (or the topbar quota pill) to inspect Codex plan status and `5h`/`7d` + model-specific quota windows;
+   - Switch between **`Edit Global Defaults`** and **`Edit Session Overrides`** to configure **Launch Approval** (`Confirm | Auto-Run`), **Model Strategy** (`Unified Model | Agent Auto`), per-model reasoning efforts, and UI locale (`EN / ZH`), or expand **`Advanced · Archive & Worktree Cleanup`** when needed (`1h / 4h / 24h / 7d (default)`).
 2. **Confirm Mode (Default)**:
    ```text
    /codex-swarm Refactor auth middleware and add integration tests
@@ -158,8 +155,8 @@ node --check (Join-Path $dst 'sidecars\codex_swarm_board\main.mjs')
 
 ```text
 antigravity-codex-swarm/
-├── plugin.json                            # Antigravity plugin manifest (v2.6.1)
-├── mcp_config.json                        # stdio MCP server configuration (10 eager core tools)
+├── plugin.json                            # Antigravity plugin manifest (v2.7.0)
+├── mcp_config.json                        # stdio MCP server configuration (9 eager core tools)
 ├── hooks.json                             # SessionStart / PreInvocation / PostToolUse active-conversation hook
 ├── hooks/sync-approval.mjs                # Records last-active-conversation.json + legacy approval sync
 ├── sidecars/codex_swarm_board/
@@ -168,19 +165,19 @@ antigravity-codex-swarm/
 ├── skills/codex-swarm/SKILL.md            # Direct-connect /codex-swarm coordinator & inline approval workflow
 ├── src/
 │   ├── models.mjs                         # Newest-first version sorting & single-group catalog loader
-│   ├── router.mjs                         # Global lock, agent_auto whitelist, effort locks & 4h default TTL
+│   ├── router.mjs                         # Global lock, agent_auto whitelist, effort locks & 7d archive-first default TTL
 │   ├── store.mjs                          # File-locked settings, conversations/<cid>.json memory/overrides & plan lock
 │   ├── codex-runner.mjs                   # Official @openai/codex-sdk runner, strict Git worktrees & cross-process stop
 │   ├── codex-status.mjs                   # Local Codex auth, 5h/7d & extraLimits quota telemetry service
-│   ├── reclaimer.mjs                      # Foolproof reclaimer (lease mutex, 4h default TTL, stale drafts & dirty protection)
-│   └── server.mjs                         # MCP server, toolset, global console entrypoint & MCP App resources
+│   ├── reclaimer.mjs                      # Archive-first reclaimer (lease mutex, 7d default TTL, stale drafts & dirty protection)
+│   └── server.mjs                         # MCP server, toolset & inline approval card MCP App resource
 ├── ui-src/
 │   ├── i18n.js                            # 100% parity zh-CN / en localization dictionaries
 │   ├── tokens.css                         # Dala dark/light WCAG AA theme tokens & 320px/420px responsive layout
 │   ├── bee-avatars.js                     # 10 animated honeybee species SVGs & Queen Bee logo
 │   ├── feed-utils.js                      # Multi-turn aggregation, live activity parsing & compact log builders
 │   ├── shared.js                          # Shared model picker & inline roster editor helpers
-│   ├── app.js                             # Dual-surface workbench (Sidecar zero-click auto-bind + Global Console + 4 views)
+│   ├── app.js                             # Right-side Sidecar workbench (zero-click auto-bind + 4 views + Settings)
 │   └── approval-card.js                   # Zero-timeout inline approval/revision card (expectedUpdatedAt + Retry Notify)
 ├── ui/                                    # Prebuilt self-contained single-file HTML bundles (strict CSP safe)
 ├── scripts/build-ui.mjs                   # esbuild single-file HTML bundler

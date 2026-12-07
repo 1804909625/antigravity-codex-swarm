@@ -103,7 +103,7 @@ test('v2.6.1 A1 Sidecar Chrome: 0-click auto-bind via window.sidecar, theme-chan
   await sidecarHost.page.getByText('Automatically bind sidecar conversation', { exact: true }).waitFor();
   assert.equal(await sidecarHost.page.locator('#aux-unbound-card').isVisible(), false);
   assert.equal(await sidecarHost.page.locator('#home-board').isVisible(), true);
-  assert.equal(await sidecarHost.page.locator('#global-console').isVisible(), false);
+  assert.equal(await sidecarHost.page.locator('#global-console').count(), 0);
   const firstCall = sidecarHost.calls.find(c => c.name === 'app_get_dashboard_state');
   assert.equal(firstCall?.arguments?.surface, 'aux_pane');
   assert.equal(firstCall?.arguments?.conversationId, 'conv-sidecar-zero');
@@ -340,40 +340,19 @@ test('v2.6.1 UI P1-1 & P1-2 (approval-card): late autosave after Reject stays lo
   assert.match(card2.messages[0].content[0].text, /Use read-only sandbox/);
 });
 
-test('v2.6.1 UI P1-3: Global Console Stop requires two-step inline confirmation per planId', async t => {
-  const recentPlans = [{
-    id: 'plan-gc-stop',
-    conversationId: 'conv-gc',
-    swarmTitle: 'Long Running Build',
-    goal: 'Build all packages',
-    cwd: 'C:\\repo\\build',
-    status: 'launched',
-    executed: true,
-    workerCount: 2,
-    completedCount: 0,
-    runningCount: 2,
-    stoppingCount: 0,
-    failedCount: 0,
-    updatedAt: '2026-12-07T04:50:00.000Z',
-    workersSummary: [
-      { name: 'w1', role: 'author', model: 'gpt-a', status: 'running', durationMs: 5000, currentActivity: 'Compiling' },
-      { name: 'w2', role: 'verifier', model: 'gpt-b', status: 'running', durationMs: 4000, currentActivity: 'Testing' },
-    ],
-  }];
-
-  const host = await openApp({
+test('v2.7 UI: aux_pane Stop All requires two-step inline confirmation before calling codex_worker_stop', async t => {
+  let running = true;
+  const host = await openSidecarApp({
     htmlPath: appHtmlPath,
-    locale: 'zh-CN',
-    hostCapabilities: { serverTools: {} },
+    conversationId: 'conv-stop-all',
     onTool: async name => {
       if (name === 'codex_worker_stop') {
-        recentPlans[0].runningCount = 0;
-        recentPlans[0].workersSummary.forEach(w => { w.status = 'cancelled'; });
+        running = false;
         return snapshot({ stopped: [{ workerName: 'w1', wasRunning: true }, { workerName: 'w2', wasRunning: true }] });
       }
       return snapshot({
-        surface: 'global',
-        boundConversationId: null,
+        surface: 'aux_pane',
+        boundConversationId: 'conv-stop-all',
         unboundSession: false,
         settings: { locale: 'zh-CN' },
         effectiveSettings: { locale: 'zh-CN' },
@@ -382,10 +361,23 @@ test('v2.6.1 UI P1-3: Global Console Stop requires two-step inline confirmation 
         overriddenKeys: [],
         catalog: modelsCatalog,
         codexStatus: realisticQuotaStatus,
-        recentPlans,
         conversationPlans: [],
-        activePlan: null,
-        workerStates: [],
+        recentPlans: [],
+        activePlan: {
+          id: 'plan-aux-stop',
+          conversationId: 'conv-stop-all',
+          swarmTitle: 'Long Running Build',
+          goal: 'Build all packages',
+          status: 'launched',
+          workers: [
+            { name: 'w1', role: 'author', model: 'gpt-a', reasoningEffort: 'high', workspace: 'inherit', task: 'Compile' },
+            { name: 'w2', role: 'verifier', model: 'gpt-b', reasoningEffort: 'high', workspace: 'inherit', task: 'Test' },
+          ],
+        },
+        workerStates: [
+          { workerName: 'w1', status: running ? 'running' : 'cancelled', currentActivity: 'Compiling' },
+          { workerName: 'w2', status: running ? 'running' : 'cancelled', currentActivity: 'Testing' },
+        ],
       });
     },
   });
@@ -394,32 +386,27 @@ test('v2.6.1 UI P1-3: Global Console Stop requires two-step inline confirmation 
     assert.deepEqual(host.errors, []);
   });
 
-  const { frame, calls } = host;
-  await frame.locator('#global-console').waitFor({ state: 'visible' });
+  const { page, calls } = host;
+  await page.locator('#btn-stop-all-arm').waitFor({ state: 'visible' });
 
   // First click arms inline confirmation, NEVER calls codex_worker_stop!
-  await frame.locator('button[data-stop-plan="plan-gc-stop"]').click();
-  const confirmBar = frame.locator('.gc-stop-confirm[data-stop-confirm-plan="plan-gc-stop"]');
-  await confirmBar.waitFor({ state: 'visible' });
-  const confirmText = await confirmBar.textContent();
-  assert.ok(confirmText.includes('Long Running Build'), 'confirmation bar must display plan title');
-  assert.ok(confirmText.includes('2'), 'confirmation bar must display active worker count');
+  await page.locator('#btn-stop-all-arm').click();
+  await page.locator('#btn-stop-all-yes').waitFor({ state: 'visible' });
   assert.equal(calls.filter(c => c.name === 'codex_worker_stop').length, 0,
-    'single click on Global Console Stop must NOT immediately call codex_worker_stop');
+    'single click on Stop All must NOT immediately call codex_worker_stop');
 
   // Cancel disarms without calling stop
-  await frame.locator('button[data-stop-plan-cancel="plan-gc-stop"]').click();
-  await confirmBar.waitFor({ state: 'hidden' });
+  await page.locator('#btn-stop-all-no').click();
+  await page.locator('#btn-stop-all-arm').waitFor({ state: 'visible' });
   assert.equal(calls.filter(c => c.name === 'codex_worker_stop').length, 0);
 
   // Re-arm and confirm -> calls codex_worker_stop once
-  await frame.locator('button[data-stop-plan="plan-gc-stop"]').click();
-  await confirmBar.waitFor({ state: 'visible' });
-  await frame.locator('button[data-stop-plan-confirm="plan-gc-stop"]').click();
-  await frame.locator('button[data-stop-plan="plan-gc-stop"]').waitFor({ state: 'detached' });
+  await page.locator('#btn-stop-all-arm').click();
+  await page.locator('#btn-stop-all-yes').click();
+  await page.locator('#btn-stop-all-yes').waitFor({ state: 'detached' });
   assert.deepEqual(
     calls.filter(c => c.name === 'codex_worker_stop').map(c => c.arguments),
-    [{ planId: 'plan-gc-stop' }],
+    [{ planId: 'plan-aux-stop' }],
   );
 });
 
@@ -492,61 +479,54 @@ test('v2.6.1 UI P2/P3: unified status badges, multi-turn Turn 1 green / Turn 2 f
     });
   }
 
-  // 3. Multi-turn worker: Turn 1 completed stays green/completed when Turn 2 failed + Global Detail error jump says Inspect Failure
+  // 3. Multi-turn worker: Turn 1 completed stays green/completed when Turn 2 failed
   const multiHost = await openApp({
     htmlPath: appHtmlPath,
     locale: 'en',
-    hostCapabilities: { serverTools: {} },
-    onTool: async (name, args) => {
-      const base = {
-        surface: 'global',
-        boundConversationId: null,
-        unboundSession: false,
-        settings: { locale: 'en' },
-        effectiveSettings: { locale: 'en' },
-        globalSettings: { locale: 'en' },
-        overrideActive: false,
-        overriddenKeys: [],
-        catalog: modelsCatalog,
-        codexStatus: realisticQuotaStatus,
-        recentPlans: [{
-          id: 'p-mt', conversationId: 'conv-mt', swarmTitle: 'Multi Turn', goal: 'Multi turn test',
-          status: 'launched', executed: true, workerCount: 1, completedCount: 0, runningCount: 0, failedCount: 1,
-          workersSummary: [{ name: 'dev', role: 'author', model: 'gpt-a', status: 'failed', error: 'Turn 2 exploded' }],
-        }],
-        conversationPlans: [],
-      };
-      if (args.planId === 'p-mt') {
-        return snapshot({
-          ...base,
-          activePlan: {
-            id: 'p-mt', conversationId: 'conv-mt', swarmTitle: 'Multi Turn', goal: 'Multi turn test',
-            status: 'launched', workers: [{ name: 'dev', role: 'author', model: 'gpt-a', reasoningEffort: 'high', workspace: 'inherit', task: 'Initial task' }],
-          },
-          workerStates: [{
-            workerName: 'dev',
-            status: 'failed',
-            threadId: 'thr-mt',
-            error: 'Turn 2 exploded',
-            turns: [
-              { turnIndex: 1, ts: '2026-12-07T01:00:00.000Z', completedAt: '2026-12-07T01:00:05.000Z', durationMs: 5000, status: 'completed', response: 'Turn 1 succeeded cleanly' },
-              { turnIndex: 2, ts: '2026-12-07T01:01:00.000Z', completedAt: '2026-12-07T01:01:02.000Z', durationMs: 2000, status: 'failed', resumed: true, prompt: 'Follow up', error: 'Turn 2 exploded' },
-            ],
-            recentEvents: [
-              { type: 'turn.started', text: 'Turn started', ts: '2026-12-07T01:00:00.000Z' },
-              { type: 'turn.completed', text: 'Turn completed', ts: '2026-12-07T01:00:05.000Z' },
-              { type: 'turn.started', text: 'Turn started', ts: '2026-12-07T01:01:00.000Z' },
-              { type: 'turn.failed', text: 'Turn failed: Turn 2 exploded', ts: '2026-12-07T01:01:02.000Z' },
-            ],
-          }],
-        });
-      }
-      return snapshot({ ...base, activePlan: null, workerStates: [] });
-    },
+    toolResult: { structuredContent: { conversationId: 'conv-mt', planId: 'p-mt' } },
+    onTool: async () => snapshot({
+      surface: 'aux_pane',
+      boundConversationId: 'conv-mt',
+      unboundSession: false,
+      settings: { locale: 'en' },
+      effectiveSettings: { locale: 'en' },
+      globalSettings: { locale: 'en' },
+      overrideActive: false,
+      overriddenKeys: [],
+      catalog: modelsCatalog,
+      codexStatus: realisticQuotaStatus,
+      conversationPlans: [{
+        id: 'p-mt', conversationId: 'conv-mt', swarmTitle: 'Multi Turn', goal: 'Multi turn test',
+        status: 'launched', executed: true, workerCount: 1, completedCount: 0, runningCount: 0, failedCount: 1,
+      }],
+      recentPlans: [{
+        id: 'p-mt', conversationId: 'conv-mt', swarmTitle: 'Multi Turn', goal: 'Multi turn test',
+        status: 'launched', executed: true, workerCount: 1, completedCount: 0, runningCount: 0, failedCount: 1,
+      }],
+      activePlan: {
+        id: 'p-mt', conversationId: 'conv-mt', swarmTitle: 'Multi Turn', goal: 'Multi turn test',
+        status: 'launched', workers: [{ name: 'dev', role: 'author', model: 'gpt-a', reasoningEffort: 'high', workspace: 'inherit', task: 'Initial task' }],
+      },
+      workerStates: [{
+        workerName: 'dev',
+        status: 'failed',
+        threadId: 'thr-mt',
+        error: 'Turn 2 exploded',
+        turns: [
+          { turnIndex: 1, ts: '2026-12-07T01:00:00.000Z', completedAt: '2026-12-07T01:00:05.000Z', durationMs: 5000, status: 'completed', response: 'Turn 1 succeeded cleanly' },
+          { turnIndex: 2, ts: '2026-12-07T01:01:00.000Z', completedAt: '2026-12-07T01:01:02.000Z', durationMs: 2000, status: 'failed', resumed: true, prompt: 'Follow up', error: 'Turn 2 exploded' },
+        ],
+        recentEvents: [
+          { type: 'turn.started', text: 'Turn started', ts: '2026-12-07T01:00:00.000Z' },
+          { type: 'turn.completed', text: 'Turn completed', ts: '2026-12-07T01:00:05.000Z' },
+          { type: 'turn.started', text: 'Turn started', ts: '2026-12-07T01:01:00.000Z' },
+          { type: 'turn.failed', text: 'Turn failed: Turn 2 exploded', ts: '2026-12-07T01:01:02.000Z' },
+        ],
+      }],
+    }),
   });
   t.after(async () => { await multiHost.close(); assert.deepEqual(multiHost.errors, []); });
 
-  await multiHost.frame.locator('button[data-open-detail="p-mt"]').click();
   await multiHost.frame.getByText('Multi turn test', { exact: true }).waitFor();
   await multiHost.frame.locator('[data-subview="feed"]').click();
   await multiHost.frame.locator('#board-stream .md-body', { hasText: 'Turn 1 succeeded cleanly' }).waitFor();
@@ -557,10 +537,9 @@ test('v2.6.1 UI P2/P3: unified status badges, multi-turn Turn 1 green / Turn 2 f
     'Turn 1 completed must stay green/completed when Turn 2 fails');
   assert.equal(await turns.nth(1).getAttribute('data-turn-status'), 'failed',
     'Turn 2 must show failed status');
-  const errActionBtn = multiHost.frame.locator('#board-stream .banner-error button, #board-stream [data-open-win]').last();
-  if (await errActionBtn.count() > 0) {
-    assert.match(await errActionBtn.textContent(), /Inspect Failure|查看失败详情/i);
-  }
+  const jumpBtn = multiHost.frame.locator('#btn-all-jump-worker');
+  await jumpBtn.waitFor({ state: 'visible' });
+  assert.match(await jumpBtn.textContent(), /Inspect failed @dev|查看异常子代理 @dev/i);
 
   // 4. Pinned missing plan with 0 alternates shows reclaimed message (NOT first-time guide)
   const missingHost = await openApp({

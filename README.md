@@ -2,23 +2,21 @@
 
 **简体中文（当前）** | [English](./README.en.md)
 
-> 极简、纯直连的 **Google Antigravity** 多代理插件（`v2.6.1`）：直接基于 OpenAI 官方开源的 **`@openai/codex-sdk`** 驱动本机官方 Rust `codex` 二进制并发执行多代理任务（**零原生 Swarm 桥接层、零 Gemini 传话壳**）。内置 **双界面架构（左侧主边栏 `global` 全局控制台 MCP App + 右侧 `aux_pane` 内置 Sidecar 对话工作台零点击自动绑定）**、**按会话独立记忆与策略覆盖**、**零超时行内审批与修订卡片（`✓ 同意并启动` / `拒绝（附修改意见）`）**、**严格 Git Worktree 隔离防误改保护**、**Codex 账户与实时配额监控**，以及 **默认 `4h` 的防呆定时与一键资源回收系统**。
+> 极简、纯直连的 **Google Antigravity** 多代理插件（`v2.7.0`）：直接基于 OpenAI 官方开源的 **`@openai/codex-sdk`** 驱动本机官方 Rust `codex` 二进制并发执行多代理任务（**零原生 Swarm 桥接层、零 Gemini 传话壳**）。内置 **右侧 `aux_pane` Sidecar 对话工作台（零点击自动绑定当前对话，含四视图实时看板、完整 Codex 执行时间线、配额监控与设置中心）**、**按会话独立记忆与策略覆盖**、**零超时行内审批与修订卡片（`✓ 同意并启动` / `拒绝（附修改意见）`）**、**严格 Git Worktree 隔离防误改保护**、**Codex 账户与实时配额监控**，以及 **归档优先（默认 `7d` 保留、设置页默认折叠防误点）的工作树与历史清理系统**。
 
 ---
 
 ## 核心特性
 
-### 1. 双界面架构：左侧全局控制台 + 右侧内置 Sidecar 对话工作台
-- **左侧主边栏全局控制台（`global`，MCP App）**：
-  - 通过 `open_codex_swarm_panel` 暴露为左侧一级全局入口，宽屏聚合展示 **Codex 设备与实时配额状态卡**（5h / 7d 主窗口与模型专属 `extraLimits` 低配额/耗尽预警）、**跨会话运行中与历史任务总览**（原地展开子代理一行摘要、全局紧急停止带行内二次确认、点击进入四视图只读详情并一键返回），以及 **全局默认策略、模型候选池与资源回收中心**。
-- **右侧对话工作台（`aux_pane`，内置插件 Sidecar `sidecars/codex_swarm_board`）**：
+### 1. 右侧内置 Sidecar 对话工作台（`aux_pane`，零点击自动绑定）
+- **零点击自动绑定当前对话（`sidecars/codex_swarm_board`）**：
   - 由插件内置 Sidecar（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`）原生承载，通过 `/preload.js` 读取 `window.sidecar.conversationId` 实现 **零点击自动绑定当前对话**，无需手动挑选会话；
   - 支持 **`window.sidecar.ui.toggleConversation`** 跨会话一键跳转与 `toggleAuxPane` 侧栏文件预览；
   - 与 MCP Server 共享同一份 `plugin_data/codex-swarm` 持久化数据目录，通过白名单受控的 `/api/tool` 进程内 MCP 桥接执行面板操作，并通过磁盘持久化停止信号（`stopRequestedAt`）实现跨进程安全中止；
-  - 也可在对话中通过 `[Open Codex Swarm](sidecar://codex-swarm/codex_swarm_board/?auto_open=false)` 快捷打开。
+  - 也可在对话中通过 `[Open Codex Swarm](sidecar://codex-swarm/codex_swarm_board/?auto_open=false)` 快捷打开，点击顶部 **`⚙ 设置`** 即可集中管理 Codex 实时配额、全局默认策略 / 本会话策略覆盖与资源回收。
 - **四视图零闪烁看板（暗色 / 亮色 WCAG AA `>= 4.5:1` 高对比主题 + 320px/420px 窄栏自适应 + 中英双语）**：
   - **`总览（Overview）`**：目标卡片、任务进度清单、子代理真实运行状态胶囊与团队网格，点击直达对应子代理；
-  - **`实况流（Live Feed）`**：原生对话气泡流 + 紧凑原始日志双模式切换，支持按成员筛选、可折叠思考/工具时间线与键盘无障碍操作；
+  - **`实况流（Live Feed）`**：原生对话气泡流 + 紧凑原始日志双模式切换，完整还原 Codex 命令输出（可展开完整 stdout/stderr）、思考过程、正文/GFM 表格，并自动跟随最新消息滚动；
   - **`子代理（Workers）`**：完整多轮对话记录（每轮 `prompt` 与 `response`，单轮安全上限 12,000 字符）、可点击改动文件列表，以及底部 **`Ctrl+Enter` 快捷追问输入框**（调用 `codex_worker_send` 续接官方 `resumeThread()`）；
   - **`关系图（Graph）`**：原生 SVG + 10 种动态蜜蜂头像组成的有机星型拓扑，支持拖拽与一键重排，悬浮/聚焦提示框自动钳制在画布边界内不裁切。
 
@@ -44,10 +42,10 @@
   - `workspace: "inherit"`（只读调研/代码审查）直接在 `cwd` 运行；
   - `workspace: "share"` / `"branch"`（需要修改文件的 Author）在 Git 仓库中创建独立工作树（`codex-swarm/<planShort>-<workerName>`）并记录 `worktreePath` 与 `branch`；
   - **严格失败保护**：当显式请求 `share` / `branch` 隔离但 Git Worktree 创建失败时（例如 Git `safe.directory` 属主校验失败、仓库尚无初始提交、或显式传入的 `cwd` 目录不存在触发 `WORKING_DIRECTORY_MISSING`），引擎**直接拒绝执行并透传原始 Git 错误信息**，绝不静默回退到主仓库直接改文件。
-- **多实例租约自愈与跨进程即时中止**：每个运行中 Worker 维护 `AbortController` 与磁盘租约心跳；`codex_swarm_wait` 检测到已退出进程的过期租约时自动安全收敛为 `interrupted`；从全局控制台或 Sidecar 发起停止时可跨进程精准触发持有方中止。
+- **多实例租约自愈与跨进程即时中止**：每个运行中 Worker 维护 `AbortController` 与磁盘租约心跳；`codex_swarm_wait` 检测到已退出进程的过期租约时自动安全收敛为 `interrupted`；从右侧 Sidecar 面板发起停止时可跨进程精准触发持有方中止。
 
-### 5. 防呆资源回收系统（默认 `4h` TTL + 空草稿清理 + 脏树保护）
-- **保留时长选项**：支持 **`1 小时` / `4 小时（默认）` / `24 小时` / `7 天`**（`1h / 4h / 24h / 168h`），冷启动 3 秒延迟补扫 + 每 15 分钟低频扫尾 + 手动一键回收三点幂等触发。
+### 5. 归档优先与防误点资源清理系统（默认 `7d` 保留 + 默认折叠高级抽屉 + 脏树保护）
+- **归档优先保留时长**：支持 **`1 小时` / `4 小时` / `24 小时` / `7 天（默认）`**（`1h / 4h / 24h / 168h`），设置页底部默认折叠在 **`高级 · 历史归档与工作树清理`** 抽屉内（仅在存在未合并脏工作树时于标题栏提醒，防止误点清空），配合冷启动 3 秒补扫 + 每 15 分钟低频巡检。
 - **严防误删铁律**：
   - **严禁扫描 `~/.codex/sessions`**：仅对台账登记的合法 UUID `threadId` 串行执行原生 `codex delete --force <UUID>`；
   - **回收/续跑互斥锁**：删除任何会话、Worktree 或历史计划前均获取每 Worker 租约文件锁并重读磁盘状态，确保绝不误删正在运行、停止中或刚被续跑唤醒的任务；
@@ -56,11 +54,10 @@
 
 ---
 
-## 核心 MCP 工具集（10 个核心工具 `eager: true` 零 schema 延迟）
+## 核心 MCP 工具集（9 个核心工具 `eager: true` 零 schema 延迟）
 
 | 工具名 | 作用 |
 | :--- | :--- |
-| `open_codex_swarm_panel` | 打开左侧主边栏 `global` 全局控制台（右侧对话工作台由内置 Sidecar 原生自动绑定） |
 | `codex_list_models` | 读取本地最新到最旧 Codex 模型目录、会话有效策略（`effectiveSettings`）及跨轮次 `conversationMemory` |
 | `codex_plan_create` | 创建会话隔离的子代理计划并渲染零超时行内审批与修订卡片 |
 | `codex_plan_approve` | 原子锁定并校验 `expectedUpdatedAt` 审批/修订/取消计划；支持 `launch: true` 一步启动 |
@@ -124,7 +121,7 @@ foreach ($d in @('assets','src','hooks','skills','sidecars','ui-src','ui')) {
   Copy-Item -Recurse -Force (Join-Path $src $d) $targetDir
 }
 
-# 3. 检查已安装版本号（应均为 2.6.1）并验证核心入口语法
+# 3. 检查已安装版本号（应均为 2.7.0）并验证核心入口语法
 (Get-Content (Join-Path $dst 'plugin.json')  -Raw | ConvertFrom-Json).version
 (Get-Content (Join-Path $dst 'package.json') -Raw | ConvertFrom-Json).version
 node --check (Join-Path $dst 'src\server.mjs')
@@ -137,9 +134,9 @@ node --check (Join-Path $dst 'sidecars\codex_swarm_board\main.mjs')
 
 ## 日常使用
 
-1. **在左侧全局控制台配置全局默认策略与监控配额**：
-   - 从 Antigravity 左侧主边栏打开 **`Codex Swarm`**，查看 Codex 账号套餐、5h/7d 与模型专属剩余配额；
-   - 调整全局 **启动审批**（`人工确认 / 自动放行`）、**选模策略**（`全局统一 / Agent 自主`）、模型与单模型推理等级、中英文界面（`EN / ZH`），以及 **资源回收 TTL**（`1h / 4h（默认）/ 24h / 7d`）。
+1. **在右侧面板的「⚙ 设置」中配置全局默认策略与监控配额**：
+   - 从 Antigravity 右侧辅助栏打开 **`Codex Swarm`**，点击顶栏配额胶囊或 **`⚙ 设置`** 查看 Codex 账号套餐、5h/7d 与模型专属剩余配额；
+   - 在 **`编辑全局默认`** 与 **`编辑本会话覆盖`** 间按需切换，调整 **启动审批**（`人工确认 / 自动放行`）、**选模策略**（`统一模型 / Agent 自主`）、模型与单模型推理等级、中英文界面（`EN / ZH`），需要时可展开底部 **`高级 · 历史归档与工作树清理`** 调整保留期（`1h / 4h / 24h / 7d（默认）`）。
 2. **在对话中直接调用 `/codex-swarm`（人工确认模式，默认）**：
    ```text
    /codex-swarm 重构认证模块并补充集成测试
@@ -158,8 +155,8 @@ node --check (Join-Path $dst 'sidecars\codex_swarm_board\main.mjs')
 
 ```text
 antigravity-codex-swarm/
-├── plugin.json                            # Antigravity 插件清单（v2.6.1）
-├── mcp_config.json                        # stdio MCP Server 注册配置（10 个核心工具 eager 加载）
+├── plugin.json                            # Antigravity 插件清单（v2.7.0）
+├── mcp_config.json                        # stdio MCP Server 注册配置（9 个核心工具 eager 加载）
 ├── hooks.json                             # SessionStart / PreInvocation / PostToolUse 轻量活跃会话跟踪 Hook
 ├── hooks/sync-approval.mjs                # 记录 last-active-conversation.json 及兼容审批状态同步
 ├── sidecars/codex_swarm_board/
@@ -168,19 +165,19 @@ antigravity-codex-swarm/
 ├── skills/codex-swarm/SKILL.md            # /codex-swarm 协调器直连与行内审批规范
 ├── src/
 │   ├── models.mjs                         # models_cache.json 最新到最旧单分组解析与校验
-│   ├── router.mjs                         # global_fixed / agent_auto 白名单、推理等级锁与默认 4h TTL 策略
+│   ├── router.mjs                         # global_fixed / agent_auto 白名单、推理等级锁与默认 7d 归档策略
 │   ├── store.mjs                          # 全局配置锁合并、conversations/<cid>.json 独立记忆/覆盖与计划锁
 │   ├── codex-runner.mjs                   # @openai/codex-sdk 直连执行器、严格 Git Worktree、多实例租约与跨进程中止
 │   ├── codex-status.mjs                   # 本机 Codex 账号、5h/7d 与 extraLimits 配额状态服务
-│   ├── reclaimer.mjs                      # 防呆资源回收器（互斥锁、默认 4h TTL、过期空草稿清理与脏树保护）
-│   └── server.mjs                         # MCP Server、工具集、global 控制台入口与双 MCP App 资源注册
+│   ├── reclaimer.mjs                      # 防呆资源清理器（互斥锁、默认 7d 归档保留、过期空草稿清理与脏树保护）
+│   └── server.mjs                         # MCP Server、工具集与行内审批卡片 MCP App 资源注册
 ├── ui-src/
 │   ├── i18n.js                            # zh-CN / en 100% 对齐双语词典
 │   ├── tokens.css                         # Dala 暗色/亮色 WCAG AA 样式与 320px/420px 窄栏响应式布局
 │   ├── bee-avatars.js                     # 10 种动态蜜蜂头像与蜂王标志 SVG
 │   ├── feed-utils.js                      # 对话轮次聚合、实况活动清洗与紧凑日志构造
 │   ├── shared.js                          # 共享模型选择与行内审批成员编辑器
-│   ├── app.js                             # 双界面增量 DOM 工作台（Sidecar 零点击自动绑定 + 全局控制台 + 四视图）
+│   ├── app.js                             # 右侧 Sidecar 增量 DOM 工作台（零点击自动绑定 + 四视图 + 设置中心）
 │   └── approval-card.js                   # 零超时行内审批/修订卡片（expectedUpdatedAt 保护 + 重试通知）
 ├── ui/                                    # esbuild 预构建单文件自包含 HTML 产物（严格 CSP 兼容）
 ├── scripts/build-ui.mjs                   # esbuild 单文件打包脚本

@@ -38,7 +38,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_PLUGIN_ROOT = path.resolve(__dirname, '..');
 
-export const APP_URI = 'ui://codex-swarm/app.html';
 export const APPROVAL_CARD_URI = 'ui://codex-swarm/approval-card.html';
 export const APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
@@ -103,7 +102,7 @@ export function extractConversationId(args, extra) {
   const explicitArg = normalizeConversationId(args?.conversationId);
   if (explicitArg) return explicitArg;
 
-  if (args?.surface === 'aux_pane' || args?.surface === 'global') {
+  if (args?.surface === 'aux_pane') {
     return '';
   }
 
@@ -280,15 +279,13 @@ export function createCodexSwarmServer({
       : { ownerInstanceId: instanceId },
   );
 
-  const uiHtmlPath =
-    process.env.CODEX_SWARM_APP_HTML || path.join(pluginRoot, 'ui', 'app.html');
   const approvalCardHtmlPath =
     process.env.CODEX_SWARM_APPROVAL_HTML ||
     path.join(pluginRoot, 'ui', 'approval-card.html');
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '2.6.1',
+    version: '2.7.0',
   });
 
   function readStrictEffectiveSettingsOrError(cid) {
@@ -514,77 +511,8 @@ export function createCodexSwarmServer({
     };
   }
 
-  function buildGlobalSessions(summarizedPlans) {
-    const groups = new Map();
-    for (const sp of summarizedPlans || []) {
-      const realCid = normalizeConversationId(sp.conversationId);
-      const key = realCid || '__unbound__';
-      let group = groups.get(key);
-      if (!group) {
-        group = {
-          conversationId: key,
-          realCid,
-          planCount: 0,
-          activeCount: 0,
-          resumableCount: 0,
-          latestUpdatedAt: null,
-          latestTitle: '',
-          latestCwd: '',
-          plans: [],
-        };
-        groups.set(key, group);
-      }
-      group.plans.push(sp);
-      group.planCount++;
-      group.activeCount += Number(sp.runningCount || 0);
-      group.resumableCount += Number(sp.resumableCount || 0);
-      const ts = sp.updatedAt || sp.createdAt || null;
-      const isNewer =
-        ts &&
-        (!group.latestUpdatedAt ||
-          String(ts).localeCompare(String(group.latestUpdatedAt)) > 0);
-      if (isNewer) {
-        group.latestUpdatedAt = ts;
-        if (sp.swarmTitle) group.latestTitle = sp.swarmTitle;
-        if (sp.cwd) group.latestCwd = sp.cwd;
-      } else {
-        if (!group.latestTitle && sp.swarmTitle) {
-          group.latestTitle = sp.swarmTitle;
-        }
-        if (!group.latestCwd && sp.cwd) {
-          group.latestCwd = sp.cwd;
-        }
-      }
-    }
-
-    const sessions = [];
-    for (const group of groups.values()) {
-      const overrideActive = group.realCid
-        ? Boolean(store.getEffectiveSettings(group.realCid).overrideActive)
-        : false;
-      sessions.push({
-        conversationId: group.conversationId,
-        planCount: group.planCount,
-        activeCount: group.activeCount,
-        resumableCount: group.resumableCount,
-        hasResumableThread: group.resumableCount > 0,
-        latestUpdatedAt: group.latestUpdatedAt,
-        latestTitle: group.latestTitle || 'Codex Swarm Task',
-        latestCwd: group.latestCwd || '',
-        overrideActive,
-        plans: group.plans,
-      });
-    }
-
-    sessions.sort((a, b) =>
-      String(b.latestUpdatedAt || '').localeCompare(String(a.latestUpdatedAt || '')),
-    );
-    return sessions;
-  }
-
   function buildDashboardState({ planId, conversationId, surface } = {}) {
-    const normalizedSurface =
-      surface === 'global' || surface === 'aux_pane' ? surface : null;
+    const normalizedSurface = surface === 'aux_pane' ? 'aux_pane' : null;
     const requestCid = normalizeConversationId(conversationId);
     const cleanPlanId = String(planId || '').trim();
     const globalSettings = store.getSettings();
@@ -595,59 +523,6 @@ export function createCodexSwarmServer({
     const codexStatus = statusService.getCachedOrSnapshot({
       triggerBackgroundRefresh: !disableScheduler,
     });
-
-    if (normalizedSurface === 'global') {
-      const effectiveAgentPool = resolveAgentAllowedPool(catalog, globalSettings);
-      const allSummarizedPlans = store
-        .listAllPlans()
-        .map(summarizeRecentPlan)
-        .filter(
-          (sp) =>
-            sp.executed ||
-            sp.status === 'awaiting_approval' ||
-            sp.status === 'approved',
-        );
-      const recentPlans = allSummarizedPlans.slice(0, 20);
-      const globalSessions = buildGlobalSessions(allSummarizedPlans);
-
-      let activePlan = null;
-      let requestedPlanMissing = false;
-      let workerStates = [];
-      if (cleanPlanId) {
-        const scoped = resolveScopedPlan({ planId: cleanPlanId, conversationId: '' });
-        activePlan = scoped.activePlan;
-        requestedPlanMissing = Boolean(scoped.requestedPlanMissing);
-        workerStates = activePlan ? store.listWorkerStates(activePlan.id) : [];
-      }
-
-      const reclaimStats = reclaimer.getReclaimStats({
-        protectedPlanIds: activePlan ? [activePlan.id] : [],
-      });
-
-      return {
-        surface: 'global',
-        boundConversationId: null,
-        unboundSession: false,
-        settings: globalSettings,
-        effectiveSettings: globalSettings,
-        globalSettings,
-        settingsOverride: {},
-        overrideActive: false,
-        overriddenKeys: [],
-        catalog,
-        effectiveAgentAllowedModels: effectiveAgentPool.slugs,
-        activePlan,
-        requestedPlanMissing,
-        workerStates,
-        recentPlans,
-        globalSessions,
-        conversationPlans: [],
-        reclaimStats,
-        codexStatus,
-        pluginRoot,
-        dataDir: store.dataDir,
-      };
-    }
 
     const scoped = resolveScopedPlan({
       planId: cleanPlanId,
@@ -832,31 +707,8 @@ export function createCodexSwarmServer({
     };
   }
 
-  // Register MCP App HTML resources (aux_pane workbench + inline approval card)
-  server.registerResource(
-    'codex-swarm-app',
-    APP_URI,
-    {
-      title: 'Codex Swarm Side Pane',
-      description:
-        'Right-side aux_pane workbench for dual-mode policy switches, single-group local Codex models, and live direct-SDK worker monitoring.',
-      mimeType: APP_MIME_TYPE,
-      _meta: { ui: { prefersBorder: false } },
-    },
-    async () => {
-      const html = readUiBundleOrThrow(uiHtmlPath, 'Codex Swarm Side Pane');
-      return {
-        contents: [
-          {
-            uri: APP_URI,
-            mimeType: APP_MIME_TYPE,
-            text: html,
-          },
-        ],
-      };
-    },
-  );
-
+  // Register MCP App HTML resource for the inline approval card
+  // (the right-side aux_pane workbench is served directly by the built-in Sidecar)
   server.registerResource(
     'codex-swarm-approval-card',
     APPROVAL_CARD_URI,
@@ -881,74 +733,7 @@ export function createCodexSwarmServer({
     },
   );
 
-  // 1. Entrypoint tool for MCP App (both right-side aux_pane and left-sidebar global view)
-  server.registerTool(
-    'open_codex_swarm_panel',
-    {
-      title: 'Codex Swarm',
-      description:
-        'Open or bind the Codex Swarm panel (right-side aux_pane or left-sidebar global view) for policy settings, local Codex model selection, and live visual swarm monitoring.',
-      inputSchema: {
-        conversationId: z
-          .string()
-          .optional()
-          .describe('Current main conversation ID for strict per-conversation worker isolation'),
-        planId: z.string().optional().describe('Optional planId to bind in the panel'),
-        tab: z
-          .enum(['models', 'swarm', 'plan', 'workers'])
-          .optional()
-          .describe('Optional initial tab (models or swarm)'),
-      },
-      _meta: {
-        ui: { resourceUri: APP_URI },
-        'com.google.antigravity/ui': {
-          entrypoints: [
-            { type: 'global', title: 'Codex Swarm' },
-          ],
-        },
-      },
-    },
-    async (args = {}, extra) => {
-      const cid = extractConversationId(args, extra);
-      const { activePlan, boundConversationId, requestedPlanMissing } = resolveScopedPlan({
-        planId: args.planId,
-        conversationId: cid,
-      });
-      const effectiveCid = boundConversationId || cid || '';
-      const eff = store.getEffectiveSettings(effectiveCid);
-      const settings = eff.settings;
-      const catalog = getCatalog(settings.showHiddenModels);
-
-      const requestedTab = args.tab;
-      const tab = requestedTab === 'models' ? 'models' : 'swarm';
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `Codex Swarm panel bound (tab=${tab}, approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, locale=${settings.locale}${eff.overrideActive ? ', scope=conversation_override' : ''}${boundConversationId ? `, conversation=${boundConversationId}` : ''}${activePlan ? `, activePlan=${activePlan.id} [${activePlan.status}]` : ', activePlan=none'}).`,
-          },
-        ],
-        structuredContent: {
-          conversationId: boundConversationId,
-          planId: activePlan?.id || null,
-          requestedPlanMissing: Boolean(requestedPlanMissing),
-          tab,
-          explicitTab: requestedTab || null,
-          defaultApprovalMode: settings.defaultApprovalMode,
-          modelSelectionMode: settings.modelSelectionMode,
-          defaultCodexModel: settings.defaultCodexModel,
-          defaultCodexEffort: settings.defaultCodexEffort,
-          locale: settings.locale,
-          overrideActive: eff.overrideActive,
-          overriddenKeys: eff.overriddenKeys,
-          visibleCodexModels: catalog.counts?.visible ?? 0,
-        },
-      };
-    },
-  );
-
-  // 2. List local Codex models (single unified group sorted newest-to-oldest)
+  // 1. List local Codex models (single unified group sorted newest-to-oldest)
   server.registerTool(
     'codex_list_models',
     {
@@ -1230,7 +1015,7 @@ export function createCodexSwarmServer({
           globalPatch.autoReclaimEnabled = Boolean(args.autoReclaimEnabled);
         }
         if (args.reclaimTtlHours !== undefined) {
-          globalPatch.reclaimTtlHours = normalizeReclaimTtlHours(args.reclaimTtlHours, 4);
+          globalPatch.reclaimTtlHours = normalizeReclaimTtlHours(args.reclaimTtlHours, 168);
         }
         if (args.reclaimSkipDirtyWorktrees !== undefined) {
           globalPatch.reclaimSkipDirtyWorktrees = Boolean(args.reclaimSkipDirtyWorktrees);
@@ -1522,7 +1307,7 @@ export function createCodexSwarmServer({
         patch.autoReclaimEnabled = Boolean(args.autoReclaimEnabled);
       }
       if (args.reclaimTtlHours !== undefined) {
-        patch.reclaimTtlHours = normalizeReclaimTtlHours(args.reclaimTtlHours, 4);
+        patch.reclaimTtlHours = normalizeReclaimTtlHours(args.reclaimTtlHours, 168);
       }
       if (args.reclaimSkipDirtyWorktrees !== undefined) {
         patch.reclaimSkipDirtyWorktrees = Boolean(args.reclaimSkipDirtyWorktrees);
@@ -1797,7 +1582,7 @@ export function createCodexSwarmServer({
       const nextStepNote =
         plan.status === 'awaiting_approval'
           ? '\n\nSTOP HERE AND END YOUR TURN NOW. Do NOT call `ask_question`, `codex_plan_approve`, `codex_swarm_run`, or any other tool. Wait for the user to click Approve or Reject directly on the inline roster card.'
-          : '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}` + `open_codex_swarm_panel{conversationId, planId, tab: "swarm"}`.';
+          : '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}` and surface the right-side workbench link `[Open Codex Swarm](sidecar://codex-swarm/codex_swarm_board/?auto_open=false)`.';
 
       return {
         content: [{ type: 'text', text: md + warningsNote + nextStepNote }],
@@ -2531,17 +2316,17 @@ export function createCodexSwarmServer({
     },
   );
 
-  // 12. App-only state loader for MCP App UI (strict per-conversation isolation & dual-surface protocol)
+  // 12. App-only state loader for Sidecar aux_pane UI (strict per-conversation isolation)
   server.registerTool(
     'app_get_dashboard_state',
     {
       title: 'Load Dashboard State',
       description:
-        'Internal app-only tool returning single-group models, effective/global settings, and strictly surface-scoped dashboard state (never leaks other conversations in aux_pane).',
+        'Internal app-only tool returning single-group models, effective/global settings, and strictly conversation-scoped aux_pane dashboard state (never leaks other conversations).',
       inputSchema: {
         conversationId: z.string().optional(),
         planId: z.string().optional(),
-        surface: z.enum(['global', 'aux_pane']).optional(),
+        surface: z.enum(['aux_pane']).optional(),
       },
       _meta: {
         ui: { visibility: ['app'] },

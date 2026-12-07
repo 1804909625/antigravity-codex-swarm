@@ -399,7 +399,7 @@ export class CodexResourceReclaimer {
     this.isRunning = true;
     const nowMs = this.nowFn();
     const nowIso = new Date(nowMs).toISOString();
-    const ttlHours = normalizeReclaimTtlHours(settings.reclaimTtlHours, 4);
+    const ttlHours = normalizeReclaimTtlHours(settings.reclaimTtlHours, 168);
     const workerCutoffMs = nowMs - ttlHours * 3600 * 1000;
     const planCutoffMs = nowMs - Math.max(ttlHours, 24) * 3600 * 1000;
     const isDirtyOnlyMode = Boolean(dirtyWorktreesOnly) && !forceAllFinished;

@@ -222,14 +222,14 @@ test('v2.6.1 Chrome Visual/Contrast/Overflow Matrix: 320/420/920 Ã— dark/light Ã
   const themes = ['dark', 'light'];
   const locales = ['zh-CN', 'en'];
 
-  // Part A: ui/app.html across Global Console, Global Detail, aux_pane (running/bound/feed/graph/settings)
+  // Part A: ui/app.html across aux_pane (unbound cold-open + bound running/feed/graph/settings)
   for (const width of widths) {
     for (const theme of themes) {
       for (const locale of locales) {
         const tag = `app ${width}px ${theme} ${locale}`;
-        const makeDashBase = (surface) => ({
-          surface,
-          boundConversationId: surface === 'aux_pane' ? activePlanFixture.conversationId : null,
+        const makeDashBase = () => ({
+          surface: 'aux_pane',
+          boundConversationId: activePlanFixture.conversationId,
           unboundSession: false,
           settings: {
             locale,
@@ -258,64 +258,16 @@ test('v2.6.1 Chrome Visual/Contrast/Overflow Matrix: 320/420/920 Ã— dark/light Ã
             agentAllowedModels: ['gpt-5.3-codex'],
             agentModelEfforts: {},
           },
-          overrideActive: surface === 'aux_pane',
-          overriddenKeys: surface === 'aux_pane' ? ['defaultApprovalMode'] : [],
+          overrideActive: true,
+          overriddenKeys: ['defaultApprovalMode'],
           catalog: modelsCatalog,
           codexStatus: realisticCodexStatus,
           reclaimStats: { dirtyWorktrees: 1, reclaimableWorktrees: 2, reclaimablePlans: 1 },
           recentPlans: recentPlansFixture,
-          conversationPlans: surface === 'aux_pane' ? recentPlansFixture : [],
+          conversationPlans: recentPlansFixture,
         });
 
-        // 1. Global Console + Global Detail
-        const globalHost = await openApp({
-          htmlPath: appHtmlPath,
-          browser,
-          viewport: { width, height: 860 },
-          theme,
-          locale,
-          hostCapabilities: { serverTools: {} },
-          onTool: async (name, args) => {
-            assert.equal(name, 'app_get_dashboard_state');
-            const base = makeDashBase('global');
-            if (args.planId) {
-              return snapshot({ ...base, activePlan: activePlanFixture, workerStates: workerStatesFixture });
-            }
-            return snapshot({ ...base, activePlan: null, workerStates: [] });
-          },
-        });
-        try {
-          const { frame } = globalHost;
-          await frame.locator('#global-console').waitFor({ state: 'visible' });
-          await injectAuditHelpers(frame);
-
-          // Verify realistic 5h + 7d quota pill rendered visibly
-          const quotaVisible = await frame.locator('#home-quota-pill').isVisible();
-          assert.equal(quotaVisible, true, `${tag}: realistic 5h+7d #home-quota-pill must be visible`);
-
-          // Global Console overflow + duplicate IDs + #btn-open-settings inside viewport
-          const gcLayout = await frame.evaluate(() => window.__auditLayout());
-          assert.deepEqual(gcLayout.duplicateIds, [], `${tag} (Global Console): duplicate DOM IDs`);
-          assert.ok(gcLayout.scrollWidth <= gcLayout.clientWidth,
-            `${tag} (Global Console): horizontal overflow scrollWidth=${gcLayout.scrollWidth} > clientWidth=${gcLayout.clientWidth}`);
-          const settingsBox = await frame.locator('#btn-open-settings').boundingBox();
-          assert.ok(settingsBox && settingsBox.width > 0, `${tag}: #btn-open-settings must be visible`);
-          assert.ok(settingsBox.x + settingsBox.width <= width + 0.5,
-            `${tag} (Global Console): #btn-open-settings right edge ${(settingsBox.x + settingsBox.width).toFixed(1)} > viewport ${width}`);
-
-          // Drill into Global Detail & verify zero overflow
-          await frame.locator(`button[data-open-detail="${activePlanFixture.id}"]`).click();
-          await frame.locator('#global-detail-bar').waitFor({ state: 'visible' });
-          const gdLayout = await frame.evaluate(() => window.__auditLayout());
-          assert.deepEqual(gdLayout.duplicateIds, [], `${tag} (Global Detail): duplicate DOM IDs`);
-          assert.ok(gdLayout.scrollWidth <= gdLayout.clientWidth,
-            `${tag} (Global Detail): horizontal overflow scrollWidth=${gdLayout.scrollWidth} > clientWidth=${gdLayout.clientWidth}`);
-          assert.deepEqual(globalHost.errors, [], `${tag} (Global): page errors`);
-        } finally {
-          await globalHost.close();
-        }
-
-        // 2. aux_pane bound: Overview + Feed (failed text contrast) + Graph (tooltip clamping) + Settings (scope bar overflow + .model-row contrast)
+        // 1. aux_pane bound: Quota pill + Overview + Feed (failed text contrast) + Graph (tooltip clamping) + Settings (scope bar overflow + .model-row contrast)
         const auxHost = await openApp({
           htmlPath: appHtmlPath,
           browser,
@@ -325,7 +277,7 @@ test('v2.6.1 Chrome Visual/Contrast/Overflow Matrix: 320/420/920 Ã— dark/light Ã
           hostCapabilities: { serverTools: {}, message: { text: {} } },
           toolResult: { structuredContent: { conversationId: activePlanFixture.conversationId, planId: activePlanFixture.id } },
           onTool: async () => snapshot({
-            ...makeDashBase('aux_pane'),
+            ...makeDashBase(),
             activePlan: activePlanFixture,
             workerStates: workerStatesFixture,
           }),
@@ -334,6 +286,11 @@ test('v2.6.1 Chrome Visual/Contrast/Overflow Matrix: 320/420/920 Ã— dark/light Ã
           const { frame } = auxHost;
           await frame.getByText(activePlanFixture.goal, { exact: true }).waitFor();
           await injectAuditHelpers(frame);
+
+          // Verify realistic 5h + 7d quota pill rendered visibly and removed global console DOM is absent
+          assert.equal(await frame.locator('#home-quota-pill').isVisible(), true, `${tag}: realistic 5h+7d #home-quota-pill must be visible`);
+          assert.equal(await frame.locator('#global-console').count(), 0, `${tag}: #global-console must not exist`);
+          assert.equal(await frame.locator('#global-detail-bar').count(), 0, `${tag}: #global-detail-bar must not exist`);
 
           // aux_pane Overview overflow & settings button right edge
           const auxLayout = await frame.evaluate(() => window.__auditLayout());

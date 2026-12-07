@@ -929,12 +929,11 @@ function buildRichTimelineFixture({ locale = 'zh-CN', extraTurn = false } = {}) 
     },
   ];
 
-  const makePayload = ({ surface = 'aux_pane', requestedPlanId = planT2.id } = {}) => {
+  const makePayload = ({ requestedPlanId = planT2.id } = {}) => {
     const pickT1 = requestedPlanId === planT1.id;
-    const isGlobalConsole = surface === 'global' && !requestedPlanId;
     return {
-      surface,
-      boundConversationId: surface === 'aux_pane' ? planT2.conversationId : null,
+      surface: 'aux_pane',
+      boundConversationId: planT2.conversationId,
       unboundSession: false,
       settings: { locale, defaultApprovalMode: 'confirm', modelSelectionMode: 'global_fixed', defaultCodexModel: 'gpt-5.3-codex', defaultCodexEffort: 'high' },
       effectiveSettings: { locale, defaultApprovalMode: 'confirm', modelSelectionMode: 'global_fixed', defaultCodexModel: 'gpt-5.3-codex', defaultCodexEffort: 'high' },
@@ -943,10 +942,10 @@ function buildRichTimelineFixture({ locale = 'zh-CN', extraTurn = false } = {}) 
       overriddenKeys: [],
       catalog: modelsCatalog,
       codexStatus: realisticQuotaStatus,
-      conversationPlans: surface === 'aux_pane' ? convPlans : [],
+      conversationPlans: convPlans,
       recentPlans: convPlans,
-      activePlan: isGlobalConsole ? null : pickT1 ? planT1 : planT2,
-      workerStates: isGlobalConsole ? [] : pickT1 ? workerStatesT1 : workerStatesT2,
+      activePlan: pickT1 ? planT1 : planT2,
+      workerStates: pickT1 ? workerStatesT1 : workerStatesT2,
     };
   };
 
@@ -1300,39 +1299,6 @@ test('v2.6.1 Timeline Chrome E2E: chronological timeline, cmd expand/collapse, u
   // Run full suite in BOTH MCP App AND Sidecar window.sidecar modes!
   await runSurfaceSuite('mcp');
   await runSurfaceSuite('sidecar');
-
-  // (f) Opening plan detail from Global Console (data-open-detail) -> auto-scrolls Feed to bottom
-  const fxGlobal = buildRichTimelineFixture({ locale: 'zh-CN' });
-  const globalHost = await openApp({
-    htmlPath: appHtmlPath,
-    browser,
-    viewport: { width: 420, height: 640 },
-    locale: 'zh-CN',
-    theme: 'dark',
-    hostCapabilities: { serverTools: {} },
-    onTool: async (name, args) => {
-      if (name === 'app_refresh_codex_status') return snapshot({ codexStatus: realisticQuotaStatus });
-      assert.equal(name, 'app_get_dashboard_state');
-      return snapshot(fxGlobal.makePayload({ surface: 'global', requestedPlanId: args.planId || null }));
-    },
-  });
-  try {
-    const { frame } = globalHost;
-    await frame.locator('#global-console').waitFor({ state: 'visible' });
-    await frame.locator('button[data-open-detail="plan-t2"]').click();
-    await frame.locator('#global-detail-bar').waitFor({ state: 'visible' });
-    await frame.locator('[data-subview="feed"]').click();
-    await waitFeedScrolledToBottom(frame, 'global-detail: (f1) open plan detail -> enter feed');
-
-    // Switching #global-plan-select while in Feed also auto-scrolls to bottom
-    await frame.locator('#global-plan-select').selectOption('plan-t1');
-    await frame.locator('#board-stream', { hasText: 'HISTORICAL_PLAN_T1_BOTTOM_MARKER' }).waitFor();
-    await waitFeedScrolledToBottom(frame, 'global-detail: (f2) switch #global-plan-select while in feed');
-
-    assert.deepEqual(globalHost.errors, [], 'global-detail: zero pageerrors');
-  } finally {
-    await globalHost.close();
-  }
 });
 
 // ============================================================================

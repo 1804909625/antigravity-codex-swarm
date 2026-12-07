@@ -1302,7 +1302,7 @@ function partitionEventsByTurns(events, turns, hasActiveRunningTurn) {
 /**
  * Build structured turn view-models for a worker to render in the Authentic Native Conversation Window.
  */
-export function buildWorkerTurnsViewModel(plan, worker, st, locale, options = {}) {
+export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
   const effStatus = st?.status || (plan?.status === 'launched' ? 'pending' : plan?.status || 'pending');
   const isRunning = effStatus === 'running';
   const isStopping = effStatus === 'stopping';
@@ -1311,14 +1311,10 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale, options = {}
   const events = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
   const files = Array.isArray(st?.changedFiles) ? st.changedFiles : [];
   const buckets = partitionEventsByTurns(events, turns, hasActiveTurn);
-  const isGlobalView = Boolean(options?.isGlobalView);
   const hasResumableThread = Boolean(st?.threadId && !st?.sessionReclaimedAt);
   const buildInterruptedBanner = (shortTid) => {
-    if (!isGlobalView && hasResumableThread) {
+    if (hasResumableThread) {
       return t(locale, 'feedInterruptedHint', { tid: shortTid });
-    }
-    if (isGlobalView && hasResumableThread) {
-      return t(locale, 'feedInterruptedHintGlobal', { tid: shortTid });
     }
     if (st?.sessionReclaimedAt) {
       return t(locale, 'feedInterruptedHintReclaimed');

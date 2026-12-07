@@ -254,18 +254,24 @@ test('v2.6.1 A1: sidecar manifest, shared plugin dataDir, bridge HTML/whitelist,
   }
   assert.equal(rejected, true, 'Sidecar bridge must reject non-whitelisted tools like codex_plan_create');
 
-  // open_codex_swarm_panel entrypoints must contain ONLY global (no duplicate aux_pane)
-  const { client, call, data: stdioData } = await stdioFixture(t);
+  // Left-sidebar open_codex_swarm_panel & global entrypoints must be completely removed
+  const { client, call, raw, data: stdioData } = await stdioFixture(t);
   const { tools } = await client.listTools();
-  const panelTool = tools.find(tool => tool.name === 'open_codex_swarm_panel');
-  assert.ok(panelTool, 'open_codex_swarm_panel must remain registered');
-  assert.equal(panelTool._meta?.ui?.resourceUri, 'ui://codex-swarm/app.html');
-  const entrypoints = panelTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
-  assert.deepEqual(
-    entrypoints.map(e => e.type),
-    ['global'],
-    `open_codex_swarm_panel entrypoints must contain ONLY global, got: ${JSON.stringify(entrypoints)}`,
+  assert.equal(
+    tools.find(tool => tool.name === 'open_codex_swarm_panel'),
+    undefined,
+    'open_codex_swarm_panel must not be registered (right-side Sidecar aux_pane only)',
   );
+  const toolsWithEntrypoints = tools.filter(
+    tool => Array.isArray(tool._meta?.['com.google.antigravity/ui']?.entrypoints) && tool._meta['com.google.antigravity/ui'].entrypoints.length > 0,
+  );
+  assert.deepEqual(
+    toolsWithEntrypoints.map(tool => tool.name),
+    [],
+    `No MCP tool may expose global/panel entrypoints, got: ${JSON.stringify(toolsWithEntrypoints.map(t => t.name))}`,
+  );
+  const rejectedGlobal = await raw('app_get_dashboard_state', { surface: 'global' });
+  assert.equal(rejectedGlobal.isError, true, 'app_get_dashboard_state must reject removed surface="global"');
 
   // hooks.json includes SessionStart + hooks/sync-approval.mjs records last-active-conversation.json
   const hooksJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'hooks.json'), 'utf8'));
@@ -366,12 +372,11 @@ test('v2.6.1 A2: executed-turn filtering, resumable/archived metadata & stale un
   assert.equal(sum1.hasResumableThread, false);
   assert.equal(sum1.memoryState, 'archived');
 
-  // Check global dashboard filters out dead historical unlaunched drafts
-  const globalDash = await call('app_get_dashboard_state', { surface: 'global' });
-  const globalIds = new Set(globalDash.recentPlans.map(p => p.id));
-  assert.equal(globalIds.has(draftCancel.id), false, 'global console must filter out dead cancelled 0/N draft');
-  assert.equal(globalIds.has(draftRevise.id), false, 'global console must filter out dead revision_requested 0/N draft');
-  assert.equal(globalIds.has(exec2.id), true);
+  // Check aux_pane recentPlans also excludes dead historical unlaunched drafts
+  const auxIds = new Set(aux.recentPlans.map(p => p.id));
+  assert.equal(auxIds.has(draftCancel.id), false, 'aux_pane must filter out dead cancelled 0/N draft');
+  assert.equal(auxIds.has(draftRevise.id), false, 'aux_pane must filter out dead revision_requested 0/N draft');
+  assert.equal(auxIds.has(exec2.id), true);
 
   // 3. Stale unlaunched draft reclaim TTL + fresh & protectPlanId guards
   const temp = makeTempDir(t, '.v261-draft-reclaim-');

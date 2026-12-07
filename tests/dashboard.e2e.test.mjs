@@ -6,10 +6,16 @@ import { openApp } from './helpers/browser-host.mjs';
 const htmlPath = path.resolve(process.env.SWARM_E2E_UI_DIR || 'ui', 'app.html');
 const worker = { name: 'tester', role: 'tester', model: 'local', reasoningEffort: 'high', task: 'Verify UI', workspace: 'branch' };
 function dashboard(id = 'A') {
+  const plans = ['A', 'B'].map(pid => ({
+    id: pid, conversationId: 'conv-main', swarmTitle: pid, status: 'launched', executed: true, workerCount: 1, completedCount: 1,
+  }));
   return {
+    surface: 'aux_pane',
+    boundConversationId: 'conv-main',
     settings: { locale: 'en' }, catalog: { groups: [], allModels: [] },
-    recentPlans: ['A', 'B'].map(id => ({ id, swarmTitle: id, workerCount: 1, completedCount: 1 })),
-    activePlan: { id, swarmTitle: id, goal: 'Goal ' + id, status: 'launched', workers: [worker] },
+    conversationPlans: plans,
+    recentPlans: plans,
+    activePlan: { id, conversationId: 'conv-main', swarmTitle: id, goal: 'Goal ' + id, status: 'launched', workers: [worker] },
     workerStates: [{ workerName: worker.name, status: 'completed', threadId: 'local-thread',
       lastMessage: 'Report ready', turns: [{ turnIndex: 1, response: 'Report ready' }],
       recentEvents: [{ type: 'turn.completed', text: 'Turn completed' }] }],
@@ -22,17 +28,6 @@ async function mount(t, onTool, hostCapabilities, onRequest) {
     assert.deepEqual(host.errors, [], 'unhandled errors in browser');
   });
   await host.frame.getByText('Goal A', { exact: true }).waitFor();
-  return host;
-}
-async function mountGlobalDetail(t, onTool, planId = 'A', onRequest) {
-  const host = await openApp({ htmlPath, onTool, hostCapabilities: { serverTools: {} }, onRequest });
-  t.after(async () => {
-    await host.close();
-    assert.deepEqual(host.errors, [], 'unhandled errors in browser');
-  });
-  await host.frame.locator('#global-console').waitFor({ state: 'visible' });
-  await host.frame.locator(`button[data-open-detail="${planId}"]`).click();
-  await host.frame.getByText('Goal ' + planId, { exact: true }).waitFor();
   return host;
 }
 const snapshot = structuredContent => ({ structuredContent });
@@ -100,22 +95,20 @@ test('confirming IME text with Enter does not submit a partial follow-up', async
   assert.equal(calls.filter(c => c.name === 'codex_worker_send').length, 0);
 });
 
-test('late dashboard response cannot undo a more recent global plan selection', { timeout: 15000 }, async t => {
+test('late dashboard response cannot undo a more recent session turn selection', { timeout: 15000 }, async t => {
   const slow = Promise.withResolvers();
   const requested = Promise.withResolvers();
   let sawB = false;
-  const { frame } = await mountGlobalDetail(t, async (name, args) => {
+  const { frame } = await mount(t, async (name, args) => {
     assert.equal(name, 'app_get_dashboard_state');
-    if (!args.planId) {
-      return snapshot({ ...dashboard('A'), surface: 'global', activePlan: null, workerStates: [] });
-    }
-    if (args.planId === 'B') { sawB = true; requested.resolve(); await slow.promise; }
-    const sc = { ...dashboard(args.planId), surface: 'global' };
-    if (args.planId === 'A' && sawB) sc.activePlan.goal = 'New A';
+    const targetId = args.planId || 'A';
+    if (targetId === 'B') { sawB = true; requested.resolve(); await slow.promise; }
+    const sc = dashboard(targetId);
+    if (targetId === 'A' && sawB) sc.activePlan.goal = 'New A';
     return snapshot(sc);
   });
   try {
-    const picker = frame.locator('#global-plan-select');
+    const picker = frame.locator('#conv-plan-select');
     await picker.selectOption('B');
     await requested.promise;
     await picker.selectOption('A');
@@ -179,17 +172,14 @@ test('settings keep the global effort separate from the allowed pool and per-mod
 });
 
 test('P1-4: explicit plan selection remains pinned across dashboard refreshes', async t => {
-  const { frame, calls } = await mountGlobalDetail(t, async (name, args) => {
+  const { frame, calls } = await mount(t, async (name, args) => {
     if (name === 'app_refresh_codex_status') {
       return snapshot({ codexStatus: { source: 'local_cache', account: { loggedIn: false } } });
     }
     assert.equal(name, 'app_get_dashboard_state');
-    if (!args.planId) {
-      return snapshot({ ...dashboard('A'), surface: 'global', activePlan: null, workerStates: [] });
-    }
-    return snapshot({ ...dashboard(args.planId), surface: 'global' });
+    return snapshot(dashboard(args.planId || 'A'));
   });
-  const picker = frame.locator('#global-plan-select');
+  const picker = frame.locator('#conv-plan-select');
   await picker.selectOption('B');
   await frame.getByText('Goal B', { exact: true }).waitFor();
   const beforeCount = calls.filter(c => c.name === 'app_get_dashboard_state').length;
@@ -437,65 +427,7 @@ test('stopping UI: topbar renders active/stopping status (not Ready) and disable
   assert.equal(calls.filter(c => c.name === 'codex_worker_send').length, 0);
 });
 
-test('Global View falls back to recentPlans[0] when selected plan is reclaimed, while scoped aux_pane stays locked', async t => {
-  // Part 1: Global View (isGlobalView = true) falls back to fallbackPlan when selected plan is missing
-  let reclaimedB = false;
-  let allMissing = false;
-  const { frame, calls } = await mountGlobalDetail(t, async (name, args) => {
-    if (name === 'app_refresh_codex_status') {
-      return snapshot({ codexStatus: { source: 'local_cache', account: { loggedIn: false } } });
-    }
-    assert.equal(name, 'app_get_dashboard_state');
-    if (!args.planId) {
-      return snapshot({ ...dashboard('A'), surface: 'global', activePlan: null, workerStates: [] });
-    }
-    if (allMissing) {
-      return snapshot({
-        surface: 'global',
-        settings: { locale: 'en' },
-        catalog: { groups: [], allModels: [] },
-        requestedPlanMissing: true,
-        activePlan: null,
-        workerStates: [],
-        recentPlans: [{ id: 'GHOST', swarmTitle: 'GHOST', workerCount: 1, completedCount: 0 }],
-      });
-    }
-    if (reclaimedB && args.planId === 'B') {
-      return snapshot({
-        surface: 'global',
-        settings: { locale: 'en' },
-        catalog: { groups: [], allModels: [] },
-        requestedPlanMissing: true,
-        activePlan: null,
-        workerStates: [],
-        recentPlans: [{ id: 'A', swarmTitle: 'A', workerCount: 1, completedCount: 1 }],
-      });
-    }
-    return snapshot({ ...dashboard(args.planId), surface: 'global' });
-  });
-
-  const picker = frame.locator('#global-plan-select');
-  await picker.selectOption('B');
-  await frame.getByText('Goal B', { exact: true }).waitFor();
-
-  reclaimedB = true;
-  await frame.locator('#btn-refresh').click();
-  await frame.getByText('Goal A', { exact: true }).waitFor();
-  assert.equal(await picker.inputValue(), 'A', 'Global View must switch picker to fallback plan A');
-
-  const dashPlanIds = calls.filter(c => c.name === 'app_get_dashboard_state').map(c => c.arguments.planId);
-  assert.equal(dashPlanIds.at(-1), 'A', 'Global View must reload fallback plan A after B is missing');
-
-  // Loop guard: if fallback plan also returns requestedPlanMissing, stop without infinite recursion
-  const beforeLoopGuardCount = calls.filter(c => c.name === 'app_get_dashboard_state').length;
-  allMissing = true;
-  await frame.locator('#btn-refresh').click();
-  await frame.locator('#home-empty').waitFor({ state: 'visible' });
-  await new Promise(r => setTimeout(r, 250));
-  const afterLoopGuardDelta = calls.filter(c => c.name === 'app_get_dashboard_state').length - beforeLoopGuardCount;
-  assert.ok(afterLoopGuardDelta <= 3, `Global View fallback must stop on missing fallback (got ${afterLoopGuardDelta} calls)`);
-
-  // Part 2: Scoped aux_pane view (!isGlobalView) stays locked when requestedPlanMissing is true
+test('scoped aux_pane stays locked when selected plan is reclaimed and contains no global console DOM', async t => {
   const scopedHost = await openApp({
     htmlPath,
     hostCapabilities: { serverTools: {}, message: { text: {} } },
@@ -503,13 +435,15 @@ test('Global View falls back to recentPlans[0] when selected plan is reclaimed, 
     onTool: async name => {
       assert.equal(name, 'app_get_dashboard_state');
       return snapshot({
+        surface: 'aux_pane',
         settings: { locale: 'en' },
         catalog: { groups: [], allModels: [] },
         boundConversationId: 'conv-scoped',
         requestedPlanMissing: true,
         activePlan: null,
         workerStates: [],
-        recentPlans: [{ id: 'A', swarmTitle: 'A', workerCount: 1, completedCount: 1 }],
+        conversationPlans: [{ id: 'A', swarmTitle: 'A', status: 'launched', executed: true, workerCount: 1, completedCount: 1 }],
+        recentPlans: [{ id: 'A', swarmTitle: 'A', status: 'launched', executed: true, workerCount: 1, completedCount: 1 }],
       });
     },
   });
@@ -531,5 +465,7 @@ test('Global View falls back to recentPlans[0] when selected plan is reclaimed, 
     'scoped aux_pane must NOT switch to fallback plan A when requestedPlanMissing is true',
   );
   assert.equal(await scopedHost.frame.getByText('Goal A', { exact: true }).count(), 0);
-  assert.equal(await scopedHost.frame.locator('#global-picker-bar').isVisible(), false);
+  assert.equal(await scopedHost.frame.locator('#global-console').count(), 0);
+  assert.equal(await scopedHost.frame.locator('#global-detail-bar').count(), 0);
+  assert.equal(await scopedHost.frame.locator('#global-picker-bar').count(), 0);
 });

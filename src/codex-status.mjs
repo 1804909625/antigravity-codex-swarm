@@ -724,7 +724,7 @@ export function queryLiveCodexAppServer({
           jsonrpc: '2.0',
           id: 1,
           method: 'initialize',
-          params: { clientInfo: { name: 'codex-swarm', version: '2.6.1' } },
+          params: { clientInfo: { name: 'codex-swarm', version: '2.7.0' } },
         }) + '\n',
       );
     } catch (err) {

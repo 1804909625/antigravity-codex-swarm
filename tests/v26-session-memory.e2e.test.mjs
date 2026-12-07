@@ -268,8 +268,8 @@ test('v2.6 store: safe conversation filenames, sparse Object.hasOwn overrides, c
   assert.deepEqual(recovered.settingsOverride, {});
 });
 
-test('v2.6 stdio: multi-session isolation, single-session multi-turn switching, global console vs cold-open unbound aux_pane', async t => {
-  const { call, wait, repoA, repoB } = await stdioFixture(t);
+test('v2.6 stdio: multi-session isolation, single-session multi-turn switching, cold-open unbound aux_pane & global rejection', async t => {
+  const { call, raw, wait, repoA, repoB } = await stdioFixture(t);
 
   // Override Session A policy independently of Session B
   await call('codex_set_settings', {
@@ -382,31 +382,19 @@ test('v2.6 stdio: multi-session isolation, single-session multi-turn switching, 
   assert.equal(availBeta.planCount, 1);
   assert.equal(availBeta.overrideActive, false);
 
-  // 4. Global surface landing (no planId) returns Global Console (activePlan: null) + enriched workersSummary + globalSessions
-  const globalConsole = await call('app_get_dashboard_state', { surface: 'global' });
-  assert.equal(globalConsole.surface, 'global');
-  assert.equal(globalConsole.boundConversationId, null);
-  assert.equal(globalConsole.unboundSession, false);
-  assert.equal(globalConsole.activePlan, null, 'Global Console landing must not auto-select a single plan');
-  assert.deepEqual(globalConsole.workerStates, []);
-  assert.equal(globalConsole.overrideActive, false);
-  assert.equal(globalConsole.effectiveSettings.defaultCodexModel, 'fixture-a', 'Global Console must show global defaults');
-  const gPlanA1 = globalConsole.recentPlans.find(p => p.id === planA1.id);
-  assert.ok(gPlanA1, 'Global Console recentPlans must include cross-session plans');
-  assert.equal(gPlanA1.conversationId, 'conv-alpha');
-  assert.equal(gPlanA1.cwd, repoA);
-  assert.ok(Array.isArray(gPlanA1.workersSummary) && gPlanA1.workersSummary.length === 1);
-  assert.equal(gPlanA1.workersSummary[0].name, 'builder');
-  assert.equal(gPlanA1.workersSummary[0].status, 'completed');
-  assert.ok(Array.isArray(globalConsole.globalSessions) && globalConsole.globalSessions.length >= 2);
+  // 4. Removed global surface must be rejected; aux_pane explicit planId lookup & missing plan still behave strictly
+  const globalRejected = await raw('app_get_dashboard_state', { surface: 'global' });
+  assert.equal(globalRejected.isError, true, 'surface="global" must be rejected after left-sidebar removal');
 
-  // Global drill-down with explicit planId resolves strictly
-  const globalDetail = await call('app_get_dashboard_state', { surface: 'global', planId: planB1.id });
-  assert.equal(globalDetail.activePlan.id, planB1.id);
-  assert.equal(globalDetail.workerStates.length, 1);
-  const globalMissing = await call('app_get_dashboard_state', { surface: 'global', planId: 'plan-nonexistent' });
-  assert.equal(globalMissing.requestedPlanMissing, true);
-  assert.equal(globalMissing.activePlan, null);
+  const auxByPlan = await call('app_get_dashboard_state', { surface: 'aux_pane', planId: planB1.id });
+  assert.equal(auxByPlan.surface, 'aux_pane');
+  assert.equal(auxByPlan.activePlan.id, planB1.id);
+  assert.equal(auxByPlan.workerStates.length, 1);
+  assert.equal(auxByPlan.globalSessions, undefined, 'globalSessions must not be returned');
+
+  const auxMissing = await call('app_get_dashboard_state', { surface: 'aux_pane', conversationId: 'conv-alpha', planId: 'plan-nonexistent' });
+  assert.equal(auxMissing.requestedPlanMissing, true);
+  assert.equal(auxMissing.activePlan, null);
 });
 
 test('v2.6 stdio: conversation-level settings override (including empty agentAllowedModels), global key routing & reset', async t => {

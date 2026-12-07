@@ -3,7 +3,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { openApp } from './helpers/browser-host.mjs';
 
-async function mount(t) {
+async function mount(t, { expand = true } = {}) {
   const sc = {
     settings: { locale: 'en' }, catalog: { groups: [], allModels: [] },
     activePlan: { id: 'protected', swarmTitle: 'Protected plan', status: 'launched', workers: [] },
@@ -20,9 +20,32 @@ async function mount(t) {
   t.after(async () => { await host.close(); assert.deepEqual(host.errors, []); });
   const { frame } = host;
   await frame.locator('#btn-open-settings').click();
-  await frame.locator('#rc-btn-dirty', { hasText: 'Force Clean Unmerged (1)' }).waitFor();
+  await frame.locator('#btn-toggle-reclaim').waitFor({ state: 'visible' });
+  assert.equal(await frame.locator('#btn-toggle-reclaim').getAttribute('aria-expanded'), 'false', 'reclaim section must be collapsed by default');
+  assert.equal(await frame.locator('#reclaim-body-acc').evaluate(el => el.inert), true, 'collapsed reclaim body must be inert');
+  await frame.locator('#rc-header-dirty-badge', { hasText: '1 unmerged' }).waitFor({ state: 'visible' });
+  if (expand) {
+    await frame.locator('#btn-toggle-reclaim').click();
+    assert.equal(await frame.locator('#btn-toggle-reclaim').getAttribute('aria-expanded'), 'true');
+    assert.equal(await frame.locator('#reclaim-body-acc').evaluate(el => el.inert), false);
+    await frame.locator('#rc-btn-dirty', { hasText: 'Force Clean Unmerged (1)' }).waitFor({ state: 'visible' });
+  }
   return { frame, reclaims: () => host.calls.filter(c => c.name === 'codex_reclaim_resources') };
 }
+
+test('reclaim section starts collapsed with 7d default and collapsing revokes armed confirmation', async t => {
+  const { frame, reclaims } = await mount(t, { expand: false });
+  // Expand, verify 7d default is active, arm dirty clean, then collapse -> confirmation must be revoked & inert
+  await frame.locator('#btn-toggle-reclaim').click();
+  assert.equal(await frame.locator('#btn-rc-ttl-168').evaluate(el => el.classList.contains('active-iris')), true, '7d (168h) retention must be active by default');
+  await frame.locator('#rc-btn-dirty').click();
+  await frame.locator('#rc-do-dirty').waitFor({ state: 'visible' });
+  await frame.locator('#btn-toggle-reclaim').click();
+  assert.equal(await frame.locator('#btn-toggle-reclaim').getAttribute('aria-expanded'), 'false');
+  assert.equal(await frame.locator('#reclaim-body-acc').evaluate(el => el.inert), true);
+  assert.equal(await frame.locator('#rc-do-dirty').count(), 0, 'collapsing must revoke armed confirmation');
+  assert.deepEqual(reclaims(), []);
+});
 
 test('cancelling force-clean revokes the hidden confirmation, including keyboard activation', async t => {
   const { frame, reclaims } = await mount(t);

@@ -7,10 +7,10 @@ import {
 
 export const RECLAIM_TTL_OPTIONS = Object.freeze([1, 4, 24, 168]);
 
-export function normalizeReclaimTtlHours(raw, fallback = 4) {
+export function normalizeReclaimTtlHours(raw, fallback = 168) {
   const num = Number(raw);
   if (RECLAIM_TTL_OPTIONS.includes(num)) return num;
-  return RECLAIM_TTL_OPTIONS.includes(fallback) ? fallback : 4;
+  return RECLAIM_TTL_OPTIONS.includes(fallback) ? fallback : 168;
 }
 
 export const DEFAULT_SETTINGS = Object.freeze({
@@ -22,7 +22,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   agentAllowedModels: [], // empty = all visible models; non-empty = explicit slug[] whitelist for agent_auto
   agentModelEfforts: {}, // slug -> 'auto' (by task difficulty) | concrete effort (hard-locked for that model in agent_auto)
   autoReclaimEnabled: true, // periodic & cold-start cleanup of finished Codex sessions & clean worktrees
-  reclaimTtlHours: 4, // 1 | 4 | 24 | 168
+  reclaimTtlHours: 168, // 1 | 4 | 24 | 168 (7d archive-first default)
   reclaimSkipDirtyWorktrees: true, // protect worktrees with uncommitted changes or unmerged commits during auto-reclaim
   locale: 'zh-CN', // 'zh-CN' | 'en'
   permissionProfile: 'turbo',

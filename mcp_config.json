@@ -34,9 +34,6 @@
         },
         "codex_reclaim_resources": {
           "eager": true
-        },
-        "open_codex_swarm_panel": {
-          "eager": true
         }
       }
     }

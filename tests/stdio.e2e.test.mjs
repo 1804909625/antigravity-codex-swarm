@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { openApp } from './helpers/browser-host.mjs';
+import { openApp, openSidecarApp } from './helpers/browser-host.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(process.env.SWARM_E2E_ROOT || path.join(here, '..'));
@@ -102,13 +102,20 @@ test('stdio: discovery, inline/panel resources, settings and both routing polici
   const { tools } = await client.listTools();
   for (const name of Object.keys(manifest.tools)) assert.ok(tools.some(tool => tool.name === name), name);
   const { resources } = await client.listResources();
-  for (const [name, file] of [['codex_plan_create', 'approval-card.html'], ['open_codex_swarm_panel', 'app.html']]) {
-    const uri = 'ui://codex-swarm/' + file;
-    assert.equal(tools.find(tool => tool.name === name)._meta.ui.resourceUri, uri);
+  assert.equal(tools.some(tool => tool.name === 'open_codex_swarm_panel'), false, 'open_codex_swarm_panel must be removed');
+  assert.equal(
+    tools.some(tool => Array.isArray(tool._meta?.['com.google.antigravity/ui']?.entrypoints)),
+    false,
+    'no MCP tool may expose a left-sidebar global entrypoint',
+  );
+  assert.equal(resources.some(resource => resource.uri === 'ui://codex-swarm/app.html'), false, 'app.html is served by Sidecar, not MCP resource');
+  {
+    const uri = 'ui://codex-swarm/approval-card.html';
+    assert.equal(tools.find(tool => tool.name === 'codex_plan_create')._meta.ui.resourceUri, uri);
     assert.ok(resources.some(resource => resource.uri === uri));
     const { contents } = await client.readResource({ uri });
     assert.equal(contents[0].mimeType, 'text/html;profile=mcp-app');
-    assert.equal(contents[0].text, fs.readFileSync(path.join(root, 'ui', file), 'utf8'));
+    assert.equal(contents[0].text, fs.readFileSync(path.join(root, 'ui', 'approval-card.html'), 'utf8'));
   }
   assert.equal((await call('codex_get_settings')).settings.defaultApprovalMode, 'confirm');
   const { codexStatus } = await call('app_refresh_codex_status');
@@ -172,7 +179,7 @@ test('stdio: confirm, manual override, locked roster, real SDK start/resume/stop
   const resume = calls()[1];
   assert.equal(resume.prompt, 'Explain result');
   assert.equal(resume.args[resume.args.indexOf('resume') + 1], thread);
-  assert.equal((await call('open_codex_swarm_panel', { conversationId: 'room-A', tab: 'swarm' })).planId, id);
+  assert.equal((await call('codex_worker_status', { conversationId: 'room-A' })).plan.id, id);
   assert.equal((await call('codex_worker_status', { conversationId: 'room-B' })).plan, null);
   const state = await call('app_get_dashboard_state', { conversationId: 'room-A' });
   assert.equal(state.workerStates[0].turns[1].resumed, true);
@@ -240,7 +247,12 @@ test('browser + stdio: card approval starts the real SDK, then panel Ctrl+Enter 
     assert.deepEqual(card.calls.filter(c => c.name === 'codex_plan_approve').map(c => c.arguments),
       [{ planId: roster.id, decision: 'approve', actor: 'user', launch: true, expectedUpdatedAt: roster.updatedAt }]);
     assert.equal((await wait(roster.id)).status, 'completed');
-    const { app: panel } = await mountResult('open_codex_swarm_panel', { conversationId: cid, planId: roster.id, tab: 'swarm' });
+    const panel = await openSidecarApp({
+      htmlPath: path.resolve(process.env.SWARM_E2E_UI_DIR || path.join(root, 'ui'), 'app.html'),
+      conversationId: cid,
+      onTool: raw,
+    });
+    apps.push(panel);
     await panel.frame.getByText('Validate UI to worker', { exact: true }).waitFor();
     await panel.frame.locator('[data-subview="feed"]').click();
     await panel.frame.locator('[data-bf="reviewer"]').click();

@@ -31,134 +31,17 @@ const codexQuotaFixture = {
   },
 };
 
-test('v2.6 UI (global): lands on Global Console with quota/plans/policy, inline accordion, emergency stop, drill-down & back', async t => {
-  const recentPlans = [
-    {
-      id: 'plan-running',
-      conversationId: 'conv-ops-001',
-      swarmTitle: 'Active Build',
-      goal: 'Build release artifacts',
-      cwd: 'C:\\repo\\release',
-      status: 'launched',
-      workerCount: 2,
-      completedCount: 1,
-      runningCount: 1,
-      stoppingCount: 0,
-      failedCount: 0,
-      updatedAt: '2026-12-07T04:50:00.000Z',
-      workersSummary: [
-        {
-          name: 'builder',
-          role: 'author',
-          model: 'gpt-a',
-          modelDisplayName: 'GPT A',
-          status: 'running',
-          durationMs: 12000,
-          currentActivity: 'Running: npm run build',
-          error: '',
-          changedFilesCount: 2,
-        },
-        {
-          name: 'checker',
-          role: 'verifier',
-          model: 'gpt-b',
-          modelDisplayName: 'GPT B',
-          status: 'completed',
-          durationMs: 4200,
-          currentActivity: '',
-          error: '',
-          changedFilesCount: 0,
-        },
-      ],
-    },
-    {
-      id: 'plan-alpha',
-      conversationId: 'conv-alpha-9988',
-      swarmTitle: 'Auth Audit',
-      goal: 'Audit JWT middleware',
-      cwd: 'C:\\repo\\auth-service',
-      status: 'launched',
-      workerCount: 2,
-      completedCount: 1,
-      runningCount: 0,
-      stoppingCount: 0,
-      failedCount: 1,
-      updatedAt: '2026-12-07T04:40:00.000Z',
-      workersSummary: [
-        {
-          name: 'auditor',
-          role: 'auditor',
-          model: 'gpt-a',
-          modelDisplayName: 'GPT A',
-          status: 'completed',
-          durationMs: 5400,
-          currentActivity: '',
-          error: '',
-          changedFilesCount: 1,
-        },
-        {
-          name: 'scanner',
-          role: 'verifier',
-          model: 'gpt-b',
-          modelDisplayName: 'GPT B',
-          status: 'failed',
-          durationMs: 2100,
-          currentActivity: '',
-          error: 'Signature mismatch on fixture token',
-          changedFilesCount: 0,
-        },
-      ],
-    },
-  ];
-
-  const alphaDetailPlan = {
-    id: 'plan-alpha',
-    conversationId: 'conv-alpha-9988',
-    swarmTitle: 'Auth Audit',
-    goal: 'Audit JWT middleware',
-    cwd: 'C:\\repo\\auth-service',
-    status: 'launched',
-    workers: [
-      { name: 'auditor', role: 'auditor', model: 'gpt-a', reasoningEffort: 'high', workspace: 'inherit', task: 'Audit JWT' },
-      { name: 'scanner', role: 'verifier', model: 'gpt-b', reasoningEffort: 'medium', workspace: 'inherit', task: 'Scan tokens' },
-    ],
-  };
-
-  const alphaWorkerStates = [
-    {
-      workerName: 'auditor',
-      status: 'completed',
-      threadId: 'thr-auditor',
-      lastMessage: 'JWT claims verified',
-      turns: [{ turnIndex: 1, response: 'JWT claims verified' }],
-      recentEvents: [{ type: 'turn.completed', text: 'Turn completed' }],
-    },
-    {
-      workerName: 'scanner',
-      status: 'failed',
-      threadId: 'thr-scanner',
-      error: 'Signature mismatch on fixture token',
-      turns: [{ turnIndex: 1, status: 'failed', error: 'Signature mismatch on fixture token' }],
-      recentEvents: [{ type: 'turn.failed', text: 'Turn failed: Signature mismatch on fixture token' }],
-    },
-  ];
-
+test('v2.7 UI (aux_pane-only): removes left-sidebar Global Console DOM, always requests aux_pane, and opens Settings cleanly', async t => {
   const host = await openApp({
     htmlPath,
     locale: 'zh-CN',
     hostCapabilities: { serverTools: {} },
-    onTool: async (name, args) => {
-      if (name === 'codex_worker_stop') {
-        // Flip running plan to cancelled on next refresh so polling halts
-        recentPlans[0].runningCount = 0;
-        recentPlans[0].workersSummary[0].status = 'cancelled';
-        return snapshot({ stopped: [{ workerName: 'builder', wasRunning: true }] });
-      }
+    onTool: async name => {
       assert.equal(name, 'app_get_dashboard_state');
-      const base = {
-        surface: 'global',
+      return snapshot({
+        surface: 'aux_pane',
         boundConversationId: null,
-        unboundSession: false,
+        unboundSession: true,
         settings: { locale: 'zh-CN', defaultApprovalMode: 'confirm', modelSelectionMode: 'global_fixed', defaultCodexModel: 'gpt-a', defaultCodexEffort: 'high' },
         effectiveSettings: { locale: 'zh-CN', defaultApprovalMode: 'confirm', modelSelectionMode: 'global_fixed', defaultCodexModel: 'gpt-a', defaultCodexEffort: 'high' },
         globalSettings: { locale: 'zh-CN', defaultApprovalMode: 'confirm', modelSelectionMode: 'global_fixed', defaultCodexModel: 'gpt-a', defaultCodexEffort: 'high' },
@@ -167,34 +50,30 @@ test('v2.6 UI (global): lands on Global Console with quota/plans/policy, inline 
         catalog: modelsCatalog,
         codexStatus: codexQuotaFixture,
         reclaimStats: { dirtyWorktrees: 0, reclaimableWorktrees: 1 },
-        recentPlans,
+        recentPlans: [],
         conversationPlans: [],
-      };
-      if (args.planId === 'plan-alpha') {
-        return snapshot({ ...base, activePlan: alphaDetailPlan, workerStates: alphaWorkerStates });
-      }
-      return snapshot({ ...base, activePlan: null, workerStates: [] });
+        availableSessions: [],
+        activePlan: null,
+        workerStates: [],
+      });
     },
   });
   t.after(async () => {
     await host.close();
-    assert.deepEqual(host.errors, [], 'unhandled errors in global console browser');
+    assert.deepEqual(host.errors, [], 'unhandled errors in aux_pane-only browser');
   });
 
   const { frame, calls } = host;
 
-  // 1. Default landing is Global Console (NOT single-session detail view)
-  await frame.locator('#global-console').waitFor({ state: 'visible' });
-  assert.equal(await frame.locator('#home-board').isVisible(), false, 'Global landing must NOT open single-session detail');
-  assert.equal(await frame.locator('#global-detail-bar').isVisible(), false);
+  // 1. Cold open always operates in aux_pane mode and NEVER includes removed left-sidebar DOM
+  await frame.locator('#aux-unbound-card').waitFor({ state: 'visible' });
+  for (const removedSel of ['#global-console', '#global-detail-bar', '#global-picker-bar', '#btn-back-global-console', '#btn-console-locale']) {
+    assert.equal(await frame.locator(removedSel).count(), 0, `${removedSel} must be completely removed from ui/app.html`);
+  }
   const firstDashCall = calls.find(c => c.name === 'app_get_dashboard_state');
-  assert.deepEqual(firstDashCall.arguments, { surface: 'global' }, 'Console landing must pass surface: global without planId');
+  assert.deepEqual(firstDashCall.arguments, { surface: 'aux_pane' }, 'Landing must always request surface: aux_pane');
 
-  // Verify all 3 console blocks are visible directly AND zero duplicate IDs exist in DOM
-  assert.equal(await frame.locator('#card-codex-status').isVisible(), true, 'Codex quota card must be visible on Global Console');
-  assert.equal(await frame.locator('#global-console-plans').isVisible(), true, 'Cross-session plans list must be visible');
-  assert.equal(await frame.locator('#card-policy-approval').isVisible(), true, 'Global policy card must be visible on Console');
-  assert.equal(await frame.locator('#card-reclaim').isVisible(), true, 'Global reclaim card must be visible on Console');
+  // 2. Zero duplicate DOM IDs and Settings cards remain directly accessible in Settings screen
   const duplicateIds = await frame.evaluate(() => {
     const seen = new Set();
     const dupes = [];
@@ -206,71 +85,14 @@ test('v2.6 UI (global): lands on Global Console with quota/plans/policy, inline 
   });
   assert.deepEqual(duplicateIds, [], 'DOM must never contain duplicate element IDs');
 
-  // 2. Emergency stop button appears on running plan and requires two-step inline confirmation (v2.6.1 P1-3)
-  const stopBtn = frame.locator('button[data-stop-plan="plan-running"]');
-  assert.equal(await stopBtn.isVisible(), true);
-  assert.equal(await frame.locator('button[data-stop-plan="plan-alpha"]').count(), 0);
-  await stopBtn.click();
-  await frame.locator('.gc-stop-confirm[data-stop-confirm-plan="plan-running"]').waitFor({ state: 'visible' });
-  assert.deepEqual(
-    calls.filter(c => c.name === 'codex_worker_stop'),
-    [],
-    'single click on Global Console Stop must arm confirmation without calling codex_worker_stop',
-  );
-  await frame.locator('button[data-stop-plan-confirm="plan-running"]').click();
-  await frame.locator('button[data-stop-plan="plan-running"]').waitFor({ state: 'detached' });
-  assert.deepEqual(
-    calls.filter(c => c.name === 'codex_worker_stop').map(c => c.arguments),
-    [{ planId: 'plan-running' }],
-  );
-  assert.equal(await frame.locator('#global-console').isVisible(), true, 'Emergency stop must keep user on Global Console');
-
-  // 3. Clicking a plan row expands inline worker one-line accordion WITHOUT extra dashboard fetch
-  const dashCountBeforeToggle = calls.filter(c => c.name === 'app_get_dashboard_state').length;
-  const alphaRow = frame.locator('[data-toggle-global-plan="plan-alpha"]');
-  await alphaRow.click();
-  const openAcc = frame.locator('#global-console-plans .gc-workers-acc.is-open');
-  await openAcc.waitFor({ state: 'visible' });
-  const workerLines = openAcc.locator('.gc-worker-line');
-  assert.equal(await workerLines.count(), 2, 'inline accordion must render one line per worker in workersSummary');
-  const accText = await openAcc.textContent();
-  assert.ok(accText.includes('auditor') && accText.includes('scanner'));
-  assert.ok(accText.includes('Signature mismatch on fixture token'), 'inline accordion must surface worker error snippet');
-  assert.equal(
-    calls.filter(c => c.name === 'app_get_dashboard_state').length,
-    dashCountBeforeToggle,
-    'toggling inline accordion must NOT trigger extra full-log dashboard fetches',
-  );
-
-  // 4. Clicking "查看详情 ›" drills into detail view with "← 返回全局控制台", session badge & cwd
-  const detailBtn = frame.locator('button[data-open-detail="plan-alpha"]');
-  assert.ok((await detailBtn.textContent()).includes('查看详情'));
-  await detailBtn.click();
-
-  await frame.locator('#global-detail-bar').waitFor({ state: 'visible' });
-  await frame.locator('#home-board').waitFor({ state: 'visible' });
-  assert.equal(await frame.locator('#global-console').isVisible(), false);
-  const backBtn = frame.locator('#btn-back-global-console');
-  assert.ok((await backBtn.textContent()).includes('返回全局控制台'));
-  assert.ok((await frame.locator('#global-detail-session-badge').getAttribute('title')).includes('conv-alpha-9988'));
-  assert.equal((await frame.locator('#global-detail-cwd').textContent()).trim(), 'C:\\repo\\auth-service');
-  await frame.getByText('Audit JWT middleware', { exact: true }).waitFor();
-
-  const detailDashCall = calls.filter(c => c.name === 'app_get_dashboard_state').at(-1);
-  assert.deepEqual(detailDashCall.arguments, { surface: 'global', planId: 'plan-alpha' });
-
-  // 5. Clicking "← 返回全局控制台" returns cleanly to Global Console without planId
-  const beforeBackCalls = calls.filter(c => c.name === 'app_get_dashboard_state').length;
-  await backBtn.click();
-  await frame.locator('#global-console').waitFor({ state: 'visible' });
-  for (let i = 0; i < 50 && calls.filter(c => c.name === 'app_get_dashboard_state').length <= beforeBackCalls; i++) {
-    await new Promise(r => setTimeout(r, 20));
-  }
-  assert.equal(await frame.locator('#home-board').isVisible(), false);
-  assert.equal(await frame.locator('#global-detail-bar').isVisible(), false);
-  assert.equal(await frame.locator('#card-codex-status').isVisible(), true);
-  const backDashCall = calls.filter(c => c.name === 'app_get_dashboard_state').at(-1);
-  assert.deepEqual(backDashCall.arguments, { surface: 'global' });
+  await frame.locator('#btn-open-settings').click();
+  assert.equal(await frame.locator('#card-codex-status').isVisible(), true, 'Codex quota card must be visible in Settings');
+  assert.equal(await frame.locator('#card-policy-approval').isVisible(), true, 'Global policy card must be visible in Settings');
+  assert.equal(await frame.locator('#card-reclaim').isVisible(), true, 'Collapsed advanced reclaim header must be visible in Settings');
+  assert.equal(await frame.locator('#btn-toggle-reclaim').getAttribute('aria-expanded'), 'false', 'Advanced reclaim drawer must stay collapsed by default');
+  assert.equal(await frame.locator('#reclaim-body-acc').evaluate(el => el.inert), true, 'Collapsed reclaim drawer must be inert');
+  await frame.locator('#btn-back-home').click();
+  await frame.locator('#aux-unbound-card').waitFor({ state: 'visible' });
 });
 
 test('v2.6 UI (aux_pane): multi-turn history switcher (#conv-plan-bar) hides #global-picker-bar, switches to Turn 1 & sends follow-up', async t => {
@@ -360,11 +182,11 @@ test('v2.6 UI (aux_pane): multi-turn history switcher (#conv-plan-bar) hides #gl
   const { frame, calls } = host;
   await frame.getByText('Add unit tests (Turn 2)', { exact: true }).waitFor();
 
-  // #conv-plan-bar must be visible with "共 2 轮" while #global-picker-bar stays strictly hidden
+  // #conv-plan-bar must be visible with "共 2 轮" while removed #global-picker-bar does not exist
   await frame.locator('#conv-plan-bar').waitFor({ state: 'visible' });
   const convLabel = await frame.locator('#lbl-conv-plan-picker').textContent();
   assert.ok(convLabel.includes('共 2 轮'), `expected Chinese multi-turn label "共 2 轮", got: ${convLabel}`);
-  assert.equal(await frame.locator('#global-picker-bar').isVisible(), false, '#global-picker-bar must stay hidden in aux_pane');
+  assert.equal(await frame.locator('#global-picker-bar').count(), 0, '#global-picker-bar must not exist in aux_pane-only UI');
 
   // Switch to Turn 1 via #conv-plan-select
   await frame.locator('#conv-plan-select').selectOption('turn-1');
@@ -469,7 +291,7 @@ test('v2.6 UI (aux_pane): cold-open unbound state shows guidance card without au
   // Cold-open must show #aux-unbound-card and must NOT auto-select or auto-bind any session
   await frame.locator('#aux-unbound-card').waitFor({ state: 'visible' });
   assert.equal(await frame.locator('#home-board').isVisible(), false, 'unbound aux_pane must not show workbench');
-  assert.equal(await frame.locator('#global-console').isVisible(), false, 'aux_pane must never render global console');
+  assert.equal(await frame.locator('#global-console').count(), 0, 'global console must not exist in aux_pane-only UI');
   await new Promise(r => setTimeout(r, 150));
   const initialCalls = calls.filter(c => c.name === 'app_get_dashboard_state');
   assert.equal(initialCalls.length, 1, 'cold-open must not loop or auto-bind a session');
@@ -969,48 +791,14 @@ test('v2.6 P1-5 UI: explicit conversationId: null unbinds & clears planId; decla
   assert.deepEqual(lastAuxCall.arguments, { surface: 'aux_pane' },
     'explicit conversationId: null must unbind conversation and clear stale planId');
 
-  // 2. Declared global surface must NEVER flip into aux_pane when an incremental notification carries a conversationId
-  const globalHost = await openApp({
-    htmlPath,
-    locale: 'en',
-    hostCapabilities: { serverTools: {} },
-    onTool: async (name, args) => {
-      assert.equal(name, 'app_get_dashboard_state');
-      return snapshot({
-        surface: 'global',
-        boundConversationId: null,
-        unboundSession: false,
-        settings: { locale: 'en' },
-        effectiveSettings: { locale: 'en' },
-        globalSettings: { locale: 'en' },
-        overrideActive: false,
-        overriddenKeys: [],
-        catalog: modelsCatalog,
-        activePlan: null,
-        workerStates: [],
-        recentPlans: [],
-        conversationPlans: [],
-      });
-    },
-  });
-  t.after(async () => {
-    await globalHost.close();
-    assert.deepEqual(globalHost.errors, []);
-  });
-
-  await globalHost.frame.locator('#global-console').waitFor({ state: 'visible' });
-  await globalHost.notify('ui/notifications/host-context-changed', { surface: 'global' });
-  await globalHost.notify('ui/notifications/host-context-changed', { conversationId: 'conv-should-not-flip' });
-  await globalHost.notify('ui/notifications/tool-result', {
-    structuredContent: { conversationId: 'conv-should-not-flip' },
-    content: [],
-  });
-  await new Promise(r => setTimeout(r, 150));
-  assert.equal(await globalHost.frame.locator('#global-console').isVisible(), true);
+  // 2. Stale host notification carrying surface: "global" is ignored; workbench stays strictly in aux_pane and still binds conversationId
+  await auxHost.notify('ui/notifications/host-context-changed', { surface: 'global' });
+  await auxHost.notify('ui/notifications/host-context-changed', { conversationId: 'conv-bound' });
+  await auxHost.frame.getByText('Bound Goal', { exact: true }).waitFor();
   assert.equal(
-    globalHost.calls.filter(c => c.name === 'app_get_dashboard_state').every(c => c.arguments.surface === 'global'),
+    auxHost.calls.filter(c => c.name === 'app_get_dashboard_state').every(c => c.arguments.surface === 'aux_pane'),
     true,
-    'declared global surface must remain global and never flip to aux_pane',
+    'workbench must always send surface="aux_pane" even if a legacy host emits surface="global"',
   );
 });
 

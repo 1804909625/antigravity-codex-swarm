@@ -89,10 +89,15 @@ export const DICTIONARIES = {
     pickAgentEffortTitle: '设置 {model} 的推理等级：{effort}',
     modelsLoading: '正在读取本机 Codex 模型列表...',
     modelsEmpty: '未检测到 ~/.codex/models_cache.json 模型缓存。',
-    // Settings: History & Reclaim
-    reclaimCardTitle: '历史与回收',
+    // Settings: Advanced · History Archive & Worktree Cleanup
+    reclaimCardTitle: '高级 · 历史归档与工作树清理',
+    reclaimCollapsedHint:
+      '历史轮次默认归档保留（7 天）；展开调整自动清理策略或处理未合并工作树',
+    reclaimHeaderDirty: '未合并 {count}',
+    reclaimToggleExpand: '展开',
+    reclaimToggleCollapse: '收起',
     reclaimDesc:
-      '默认开启（保留 4 小时），冷启动补扫 + 每 15 分钟巡检；仅操作本插件登记的 UUID，绝不碰个人会话',
+      '默认开启（保留 7 天，历史优先归档），冷启动补扫 + 每 15 分钟巡检；仅操作本插件登记的 UUID，绝不碰个人会话',
     reclaimStatSessions: '待回收会话：{count}',
     reclaimStatWorktrees: '待清理工作树：{count}',
     reclaimStatDirty: '未合并改动/提交工作树：{count}（受保护）',
@@ -131,7 +136,7 @@ export const DICTIONARIES = {
       '回收完成：会话 {sessions} · 工作树 {worktrees}（已保护 {dirty} 个未合并工作树）',
     toastReclaimNothing: '当前无可回收的已结束资源',
     toastReclaimFailed: '回收失败：{error}',
-    // Monitor Shell & Global Picker
+    // Monitor Shell & Aux Pane Multi-turn / Unbound State
     homeLoadingTitle: '正在加载 Codex Swarm 状态…',
     homeLoadingHint: '正在同步当前会话的轮次与子代理运行状态。',
     homeLoadErrorTitle: '加载监控状态失败',
@@ -139,45 +144,7 @@ export const DICTIONARIES = {
     workersEmptyTitle: '当前会话暂无 /codex-swarm 子代理',
     workersEmptyHint:
       '在左侧主对话输入 /codex-swarm 任务描述后，此处将实时呈现蜂群总览、独立会话窗口与星团关系图。',
-    globalEmptyTitle: '暂无历史 /codex-swarm 任务记录',
-    globalEmptyHint:
-      '在任意对话中执行 /codex-swarm 后，这里将汇聚所有会话的活跃与最近任务总览。',
-    globalPlanPickerLabel: '任务切换',
-    globalPlanPickerCount: '最近 {count} 次',
-    // Global Console & Dual Surface (v2.6.0)
-    globalConsoleTitle: 'Codex Swarm · 全局控制台',
-    globalConsoleBadge: '全局控制台',
-    globalConsoleActiveCount: '{count} 运行中',
-    globalConsoleStoppingCount: '{count} 停止中',
-    globalConsolePlansTitle: '跨会话任务总览',
-    globalConsolePlansSub:
-      '汇总本机所有对话的活跃与历史蜂群；点击任意任务展开子代理单行摘要，或进入详情检视',
-    globalConsolePlansCount: '共 {count} 个任务',
-    globalConsolePlansCountOne: '共 {count} 个任务',
-    globalConsoleSessionsCount: '{sessions} 个会话 · {plans} 个任务',
-    globalConsoleSessionsCountSingleS: '{sessions} 个会话 · {plans} 个任务',
-    globalConsoleSessionsCountSingleP: '{sessions} 个会话 · {plans} 个任务',
-    globalConsoleSessionsCountSingleSP: '{sessions} 个会话 · {plans} 个任务',
-    globalConsolePolicyTitle: '全局默认策略与资源回收',
-    globalConsolePolicySub:
-      '此处修改将作为所有新会话的默认策略；单个对话可在右侧面板中单独覆盖',
-    globalOpenDetailBtn: '查看详情 ›',
-    globalEmergencyStopBtn: '停止',
-    globalEmergencyStopTitle: '紧急停止该任务下所有运行中的子代理',
-    gcStopConfirmPrompt: '停止「{title}」的 {count} 个子代理？',
-    gcStopConfirmPromptOne: '停止「{title}」的 {count} 个子代理？',
-    globalBackToConsole: '返回全局控制台',
-    globalSessionBadge: '会话 {id}',
-    globalUnboundTag: '未绑定会话',
-    globalPlanNoWorkers: '暂无子代理摘要（共 {count} 个成员）',
-    globalPlanCounts: '{done}/{total} 完成',
-    globalPlanRunningTag: '{count} 运行中',
-    globalPlanStoppingTag: '{count} 停止中',
-    globalPlanFailedTag: '{count} 失败',
-    globalDetailReadonlyHint:
-      '全局控制台详情视图仅支持检视与紧急停止；请在对应会话右侧面板中向 @{name} 追问',
-    globalDetailCwdTitle: '点击复制工作目录路径：{cwd}',
-    // Aux Pane Multi-turn & Unbound State (v2.6.0)
+    auxRunningTag: '{count} 运行中',
     convPlanPickerLabel: '本会话记忆 · 共 {count} 轮',
     convPlanPickerLabelOne: '本会话记忆 · 共 {count} 轮',
     convPlanPickerAria: '切换本会话历史轮次',
@@ -266,7 +233,6 @@ export const DICTIONARIES = {
     feedAllFooterHint: '当前为「全部」聚合实况（只读，禁止直接发消息）',
     feedOpenWindow: '打开窗口 ›',
     feedJumpFailed: '查看异常子代理 @{name} 并追问修复 ›',
-    feedJumpFailedReadonly: '查看失败详情 @{name} ›',
     feedJumpRunning: '进入运行中子代理 @{name} 窗口 ›',
     feedJumpWorker: '查看子代理 @{name} 会话窗口 ›',
     feedEmpty: '暂无流式事件记录，子代理启动后将在此实时汇聚。',
@@ -282,8 +248,6 @@ export const DICTIONARIES = {
     feedRunningHintThink: '正在思考 · 分析上下文并准备下一步操作…',
     feedInterruptedHint:
       '该子代理已中止。原 Codex 线程（{tid}）仍完整保留，在下方发送消息即可无缝续跑。',
-    feedInterruptedHintGlobal:
-      '该子代理已中止。原 Codex 线程（{tid}）仍完整保留；请打开对应会话的右侧面板发送消息续跑。',
     feedInterruptedHintReclaimed:
       '该子代理已中止，原 Codex 会话已被回收，暂无法直接续跑。',
     feedInterruptedHintNoThread:
@@ -552,10 +516,15 @@ export const DICTIONARIES = {
     pickAgentEffortTitle: 'Set reasoning effort for {model}: {effort}',
     modelsLoading: 'Loading local Codex models...',
     modelsEmpty: 'Local ~/.codex/models_cache.json not found.',
-    // Settings: History & Reclaim
-    reclaimCardTitle: 'History & Reclaim',
+    // Settings: Advanced · History Archive & Worktree Cleanup
+    reclaimCardTitle: 'Advanced · Archive & Worktree Cleanup',
+    reclaimCollapsedHint:
+      'History turns stay archived by default (7d); expand to adjust cleanup or unmerged worktrees',
+    reclaimHeaderDirty: '{count} unmerged',
+    reclaimToggleExpand: 'Expand',
+    reclaimToggleCollapse: 'Collapse',
     reclaimDesc:
-      'Enabled by default (4h retention), startup catch-up + 15m sweep; only deletes plugin-registered UUIDs',
+      'Enabled by default (7d archive-first retention), startup catch-up + 15m sweep; only deletes plugin-registered UUIDs',
     reclaimStatSessions: 'Sessions: {count}',
     reclaimStatWorktrees: 'Worktrees: {count}',
     reclaimStatDirty: 'Unmerged worktrees: {count} (protected)',
@@ -594,7 +563,7 @@ export const DICTIONARIES = {
       'Reclaimed: {sessions} sessions · {worktrees} worktrees (protected {dirty} unmerged)',
     toastReclaimNothing: 'No finished resources waiting for cleanup',
     toastReclaimFailed: 'Reclaim failed: {error}',
-    // Monitor Shell & Global Picker
+    // Monitor Shell & Aux Pane Multi-turn / Unbound State
     homeLoadingTitle: 'Loading Codex Swarm state…',
     homeLoadingHint: 'Syncing active turns and subagent status for this session.',
     homeLoadErrorTitle: 'Failed to load monitor state',
@@ -602,45 +571,7 @@ export const DICTIONARIES = {
     workersEmptyTitle: 'No /codex-swarm subagents in this conversation',
     workersEmptyHint:
       'Run /codex-swarm <task> in the main chat to monitor live threads, individual chat windows, and hive topology here.',
-    globalEmptyTitle: 'No /codex-swarm runs yet',
-    globalEmptyHint:
-      'Run /codex-swarm in any conversation to monitor live runs and recent missions across all sessions.',
-    globalPlanPickerLabel: 'Mission',
-    globalPlanPickerCount: 'Last {count}',
-    // Global Console & Dual Surface (v2.6.0)
-    globalConsoleTitle: 'Codex Swarm · Global Console',
-    globalConsoleBadge: 'Global Console',
-    globalConsoleActiveCount: '{count} running',
-    globalConsoleStoppingCount: '{count} stopping',
-    globalConsolePlansTitle: 'Cross-Session Missions',
-    globalConsolePlansSub:
-      'Active and recent swarms across all conversations; click a row for inline subagent summary or inspect details',
-    globalConsolePlansCount: '{count} missions',
-    globalConsolePlansCountOne: '{count} mission',
-    globalConsoleSessionsCount: '{sessions} sessions · {plans} missions',
-    globalConsoleSessionsCountSingleS: '{sessions} session · {plans} missions',
-    globalConsoleSessionsCountSingleP: '{sessions} sessions · {plans} mission',
-    globalConsoleSessionsCountSingleSP: '{sessions} session · {plans} mission',
-    globalConsolePolicyTitle: 'Global Default Policy & Reclaim',
-    globalConsolePolicySub:
-      'Applies as the default policy for all conversations; individual chats can override in their side pane',
-    globalOpenDetailBtn: 'Inspect ›',
-    globalEmergencyStopBtn: 'Stop',
-    globalEmergencyStopTitle: 'Emergency stop all running subagents in this mission',
-    gcStopConfirmPrompt: 'Stop {count} subagents in "{title}"?',
-    gcStopConfirmPromptOne: 'Stop {count} subagent in "{title}"?',
-    globalBackToConsole: 'Back to Console',
-    globalSessionBadge: 'Session {id}',
-    globalUnboundTag: 'Unbound',
-    globalPlanNoWorkers: 'No subagent summary yet ({count} members)',
-    globalPlanCounts: '{done}/{total} done',
-    globalPlanRunningTag: '{count} running',
-    globalPlanStoppingTag: '{count} stopping',
-    globalPlanFailedTag: '{count} failed',
-    globalDetailReadonlyHint:
-      'Global Console detail supports inspection & emergency stop only — send follow-ups to @{name} from its conversation side pane',
-    globalDetailCwdTitle: 'Click to copy working directory: {cwd}',
-    // Aux Pane Multi-turn & Unbound State (v2.6.0)
+    auxRunningTag: '{count} running',
     convPlanPickerLabel: 'Session Memory · {count} turns',
     convPlanPickerLabelOne: 'Session Memory · {count} turn',
     convPlanPickerAria: 'Switch session mission turn',
@@ -729,7 +660,6 @@ export const DICTIONARIES = {
     feedAllFooterHint: 'Aggregated "All" feed is read-only — select a subagent to chat',
     feedOpenWindow: 'Open ›',
     feedJumpFailed: 'Inspect failed @{name} & send follow-up ›',
-    feedJumpFailedReadonly: 'Inspect Failure @{name} ›',
     feedJumpRunning: 'Open running @{name} window ›',
     feedJumpWorker: 'Open @{name} chat window ›',
     feedEmpty: 'No streaming events yet. Events will appear here in real time.',
@@ -745,8 +675,6 @@ export const DICTIONARIES = {
     feedRunningHintThink: 'Thinking · analyzing context for next step…',
     feedInterruptedHint:
       'This subagent was stopped. Codex thread ({tid}) is preserved — send a message below to resume.',
-    feedInterruptedHintGlobal:
-      'This subagent was stopped. Codex thread ({tid}) is preserved — open the owning conversation side pane to resume.',
     feedInterruptedHintReclaimed:
       'This subagent was stopped and its Codex session was reclaimed, so it cannot be resumed.',
     feedInterruptedHintNoThread:
