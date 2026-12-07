@@ -650,10 +650,20 @@ export function resolveWorkerDraft(
           ? pickEffortForRole(modelEntry, { role, complexity, workerCount })
           : rawEff;
 
+      const hasExplicitServiceTier = Boolean(
+        draft.serviceTier !== undefined &&
+          draft.serviceTier !== null &&
+          String(draft.serviceTier).trim() !== '',
+      );
       const validated = validateCodexSelection(catalog, {
         model: modelEntry.slug,
         reasoningEffort: concreteEffort,
-        serviceTier: draft.serviceTier || mergedSettings.defaultCodexServiceTier,
+        serviceTier: hasExplicitServiceTier
+          ? draft.serviceTier
+          : resolveServiceTierSafe(
+              modelEntry,
+              mergedSettings.defaultCodexServiceTier || 'default',
+            ),
         allowAutoEffort: false,
       });
       if (!validated.ok) {
@@ -703,14 +713,23 @@ export function resolveWorkerDraft(
         (!roleOv.model || roleOvModelEntry?.slug === modelEntry.slug)
           ? roleOv.serviceTier
           : null;
+      const hasExplicitServiceTier = Boolean(
+        draft.serviceTier !== undefined &&
+          draft.serviceTier !== null &&
+          String(draft.serviceTier).trim() !== '',
+      );
 
       const validated = validateCodexSelection(catalog, {
         model: modelEntry.slug,
         reasoningEffort: concreteEffort,
-        serviceTier:
-          draft.serviceTier ||
-          matchedRoleServiceTier ||
-          mergedSettings.defaultCodexServiceTier,
+        serviceTier: hasExplicitServiceTier
+          ? draft.serviceTier
+          : resolveServiceTierSafe(
+              modelEntry,
+              matchedRoleServiceTier ||
+                mergedSettings.defaultCodexServiceTier ||
+                'default',
+            ),
         allowAutoEffort: false,
       });
       if (!validated.ok) {

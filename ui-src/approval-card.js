@@ -209,16 +209,19 @@ async function persistDraftNow() {
       // advance renderedUpdatedAt from a successful server write on the same awaiting_approval plan
       // so the next save/approve does not collide with an obsolete expectedUpdatedAt!
       if (isStaleDraftSave()) {
+        const savedPlan = res?.structuredContent?.plan;
         if (
           !res?.isError &&
-          res?.structuredContent?.plan &&
-          (!state.planId || res.structuredContent.plan.id === state.planId) &&
-          res.structuredContent.plan.status === 'awaiting_approval' &&
-          res.structuredContent.plan.updatedAt
+          savedPlan &&
+          (!state.planId || savedPlan.id === state.planId) &&
+          state.dashboard?.activePlan?.status === 'awaiting_approval' &&
+          savedPlan.status === 'awaiting_approval' &&
+          savedPlan.updatedAt &&
+          (!state.renderedUpdatedAt || savedPlan.updatedAt >= state.renderedUpdatedAt)
         ) {
-          state.renderedUpdatedAt = res.structuredContent.plan.updatedAt;
-          if (state.dashboard?.activePlan?.id === res.structuredContent.plan.id) {
-            state.dashboard.activePlan = res.structuredContent.plan;
+          state.renderedUpdatedAt = savedPlan.updatedAt;
+          if (state.dashboard.activePlan.id === savedPlan.id) {
+            state.dashboard.activePlan = savedPlan;
           }
         }
         ok = false;
@@ -277,28 +280,33 @@ async function persistDraftNow() {
       } else if (conflictOccurred) {
         state.queuedSave = false;
         const conflictMsg = t(getLocale(), 'cardRevisionConflict');
-        const conflictEditGen = state.draftEditGen;
         let syncedLatest = false;
         if (conflictServerPlan && state.dashboard) {
           state.dashboard.activePlan = conflictServerPlan;
-          if (state.draftEditGen === conflictEditGen) {
+          if (state.draftEditGen === myEditGen) {
             syncDraft(conflictServerPlan);
             syncedLatest = true;
           } else {
+            state.dirty = true;
             state.renderedUpdatedAt =
               conflictServerPlan.updatedAt || state.renderedUpdatedAt;
           }
+        } else if (state.draftEditGen !== myEditGen) {
+          state.dirty = true;
         }
         const refreshed = await refresh(state.planId, false, {
-          forceSyncDraft: true,
-          forceSyncDraftEditGen: conflictEditGen,
+          forceSyncDraft: state.draftEditGen === myEditGen,
+          forceSyncDraftEditGen: myEditGen,
+          advanceRenderedUpdatedAt: true,
         });
-        if (refreshed && state.draftEditGen === conflictEditGen) {
+        if (refreshed && state.draftEditGen === myEditGen) {
           syncedLatest = true;
         }
-        if (getMatchedPlan()?.status === 'awaiting_approval') {
-          if (syncedLatest && state.draftEditGen === conflictEditGen) {
+        if (!isStaleDraftSave() && getMatchedPlan()?.status === 'awaiting_approval') {
+          if (syncedLatest && state.draftEditGen === myEditGen) {
             state.dirty = false;
+          } else if (state.draftEditGen !== myEditGen) {
+            state.dirty = true;
           }
           state.syncStatus = 'error';
           state.syncError = conflictMsg;
@@ -538,9 +546,9 @@ async function refresh(planId = state.planId, isBackground = false, opts = {}) {
           state.draftEditGen === opts.forceSyncDraftEditGen);
       if (canForceSyncDraft || (!state.dirty && !state.saveInFlight && !state.debounceTimer)) {
         syncDraft(nextPlan);
-      } else if (nextPlan?.updatedAt) {
-        // V18 (UI-5): User typed new edits while conflict refresh was in flight — keep local draft
-        // intact and only advance renderedUpdatedAt so the next save targets the latest server revision!
+      } else if (opts.advanceRenderedUpdatedAt === true && nextPlan?.updatedAt) {
+        // Post-conflict explicit re-base when user typed new edits during conflict refresh:
+        // keep local draft intact and advance renderedUpdatedAt to the latest server revision.
         state.renderedUpdatedAt = nextPlan.updatedAt;
       }
       if (statusChanged && nextPlan?.status !== 'awaiting_approval') {
@@ -550,7 +558,12 @@ async function refresh(planId = state.planId, isBackground = false, opts = {}) {
 
     if (statusChanged) {
       render();
-    } else if (revisionChanged || localeChanged || opts.forceSyncDraft) {
+    } else if (
+      revisionChanged ||
+      localeChanged ||
+      opts.forceSyncDraft ||
+      opts.advanceRenderedUpdatedAt
+    ) {
       rerenderPreservingFocus();
     } else if (!isEditing) {
       render();
@@ -577,8 +590,8 @@ async function notifyHost(text) {
   const clean = String(text || '').trim();
   if (!clean) return false;
   try {
-    const caps = app.getHostCapabilities() || {};
-    if (!caps.message) return false;
+    const m = app.getHostCapabilities?.()?.message;
+    if (!m || m?.text === false) return false;
     const res = await app.sendMessage({
       role: 'user',
       content: [{ type: 'text', text: clean }],
@@ -591,7 +604,8 @@ async function notifyHost(text) {
 
 function canHostMessage() {
   try {
-    return Boolean(app.getHostCapabilities?.()?.message);
+    const m = app.getHostCapabilities?.()?.message;
+    return Boolean(m) && m?.text !== false;
   } catch {
     return false;
   }
@@ -660,6 +674,7 @@ function buildSettledFooterAndSub(plan, loc) {
         <span class="sync-note ${state.actionError ? 'error' : ''}">${escapeHtml(t(loc, 'readonlyFooterApprovedPendingLaunch'))}</span>
         <button type="button" id="btn-retry-launch" class="dala-pill-cta dala-trans" style="padding:5px 14px;" ${retryBusy ? 'disabled' : ''}>${escapeHtml(retryBusy ? t(loc, 'cardRetryingLaunchBtn') : t(loc, 'cardRetryLaunchBtn'))}</button>
       </div>
+      ${state.actionError ? `<div class="card-action-err">${escapeHtml(state.actionError)}</div>` : ''}
     `;
     return { headerSub: null, footerHtml };
   }
@@ -764,6 +779,7 @@ async function handleRetryLaunch() {
         launch: true,
       },
     });
+    if (state.planId && state.planId !== plan.id) return;
     if (res?.isError) {
       if (res?.structuredContent?.plan?.id === plan.id && state.dashboard) {
         state.dashboard.activePlan = res.structuredContent.plan;
@@ -775,6 +791,7 @@ async function handleRetryLaunch() {
     let updatedPlan = res?.structuredContent?.plan || null;
     if (!updatedPlan || updatedPlan.status !== 'launched') {
       const auth = await confirmAuthoritativePlanStatus(plan.id, ['launched']);
+      if (state.planId && state.planId !== plan.id) return;
       if (!auth.confirmed) {
         throw new Error('Launch status was not confirmed by server');
       }
@@ -784,6 +801,7 @@ async function handleRetryLaunch() {
         updatedAt: auth.updatedAt || plan.updatedAt,
       };
     }
+    if (state.planId && state.planId !== plan.id) return;
     cancelPendingPollsAndRefreshes();
     if (state.dashboard) state.dashboard.activePlan = updatedPlan;
     state.renderedUpdatedAt = updatedPlan.updatedAt || state.renderedUpdatedAt;
@@ -808,6 +826,7 @@ async function handleRetryLaunch() {
     state.notifyState = delivered ? 'sent' : 'failed';
     updateCardFooterNotifyDom();
   } catch (err) {
+    if (state.planId && state.planId !== plan.id) return;
     state.submitting = null;
     state.actionError = t(loc, 'cardActionError', { error: err?.message || String(err) });
     render();
@@ -1377,6 +1396,7 @@ function render() {
         <span class="sync-note ${state.actionError ? 'error' : ''}">${escapeHtml(t(loc, 'readonlyFooterApprovedPendingLaunch'))}</span>
         <button type="button" id="btn-retry-launch" class="dala-pill-cta dala-trans" style="padding:5px 14px;" ${retryBusy ? 'disabled' : ''}>${escapeHtml(retryBusy ? t(loc, 'cardRetryingLaunchBtn') : t(loc, 'cardRetryLaunchBtn'))}</button>
       </div>
+      ${state.actionError ? `<div class="card-action-err">${escapeHtml(state.actionError)}</div>` : ''}
     `;
   } else if (!editable) {
     tone = 'warn';

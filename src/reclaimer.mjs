@@ -35,6 +35,28 @@ export function isValidUuid(value) {
   return UUID_RE.test(String(value || '').trim());
 }
 
+function getUnreclaimedSessionIds(st) {
+  if (!st || typeof st !== 'object') return [];
+  const ids = [];
+  const seen = new Set();
+  const activeThreadId =
+    st.threadId && !st.sessionReclaimedAt ? String(st.threadId).trim() : '';
+  if (activeThreadId && isValidUuid(activeThreadId)) {
+    seen.add(activeThreadId);
+    ids.push(activeThreadId);
+  }
+  if (Array.isArray(st.retiredThreadIds)) {
+    for (const raw of st.retiredThreadIds) {
+      const clean = String(raw || '').trim();
+      if (clean && isValidUuid(clean) && !seen.has(clean)) {
+        seen.add(clean);
+        ids.push(clean);
+      }
+    }
+  }
+  return ids;
+}
+
 /**
  * Call native `codex delete --force <UUID>` serially (never scans ~/.codex/sessions).
  * Idempotent: treats ONLY explicit "not found / already deleted" responses (without
@@ -395,8 +417,9 @@ export class CodexResourceReclaimer {
           planHasFinishedWorkers = false;
           continue;
         }
-        if (st.threadId && isValidUuid(st.threadId) && !st.sessionReclaimedAt) {
-          reclaimableSessions++;
+        const unreclaimedSessions = getUnreclaimedSessionIds(st);
+        if (unreclaimedSessions.length > 0) {
+          reclaimableSessions += unreclaimedSessions.length;
         }
         if (st.worktreePath && !st.worktreeReclaimedAt) {
           const wt = inspectWorktreeState(st.worktreePath, {
@@ -460,6 +483,10 @@ export class CodexResourceReclaimer {
       dirtyWorktrees,
       reclaimablePlans,
       dirtyWorktreeDetails,
+      dirtyWorktreeDetailsTruncated: Math.max(
+        0,
+        dirtyWorktrees - dirtyWorktreeDetails.length,
+      ),
       scope: scope === 'conversation' ? 'conversation' : 'global',
       isReclaiming: this.isRunning,
       lastReclaimAt: persisted.lastReclaimAt,
@@ -508,6 +535,7 @@ export class CodexResourceReclaimer {
     forceAllFinished = false,
     forceDirtyWorktrees = false,
     dirtyWorktreesOnly = false,
+    confirmedDirtyTargets = null,
     planId = null,
     planIds = null,
     scopedPlanIds = null,
@@ -590,6 +618,21 @@ export class CodexResourceReclaimer {
     const workerCutoffMs = nowMs - ttlHours * 3600 * 1000;
     const planCutoffMs = nowMs - Math.max(ttlHours, 24) * 3600 * 1000;
     const isDirtyOnlyMode = Boolean(dirtyWorktreesOnly) && !forceAllFinished;
+    const confirmedDirtyTargetSet =
+      isDirtyOnlyMode && Array.isArray(confirmedDirtyTargets)
+        ? new Set(
+            confirmedDirtyTargets
+              .map((entry) => {
+                if (!entry || typeof entry !== 'object') return '';
+                const pid = String(entry.planId || '').trim();
+                const wName = String(entry.workerName || '').trim();
+                const rawPath = String(entry.worktreePath || '').trim();
+                if (!pid || !wName || !rawPath) return '';
+                return `${pid}\0${wName}\0${path.resolve(rawPath)}`;
+              })
+              .filter(Boolean),
+          )
+        : null;
     const skipDirty = forceDirtyWorktrees
       ? false
       : isAutoMode
@@ -753,6 +796,14 @@ export class CodexResourceReclaimer {
                   if (!wt.exists || !wt.dirty) {
                     return;
                   }
+                  if (confirmedDirtyTargetSet) {
+                    const targetKey = `${plan.id}\0${workerName}\0${path.resolve(fresh.worktreePath)}`;
+                    if (!confirmedDirtyTargetSet.has(targetKey)) {
+                      summary.skippedDirtyWorktrees++;
+                      planHasRemainingWorktree = true;
+                      return;
+                    }
+                  }
                   if (wt.state === 'unknown' && !forceDirtyWorktrees) {
                     summary.skippedDirtyWorktrees++;
                     planHasRemainingWorktree = true;
@@ -818,11 +869,7 @@ export class CodexResourceReclaimer {
                   (finishedMs > 0 && finishedMs <= freshWorkerCutoffMs);
                 if (!expired) {
                   summary.skippedNotExpired++;
-                  if (
-                    fresh.threadId &&
-                    isValidUuid(fresh.threadId) &&
-                    !fresh.sessionReclaimedAt
-                  ) {
+                  if (getUnreclaimedSessionIds(fresh).length > 0) {
                     planHasUnreclaimedSession = true;
                   }
                   if (fresh.worktreePath && !fresh.worktreeReclaimedAt) {
@@ -833,7 +880,7 @@ export class CodexResourceReclaimer {
 
                 let currentState = fresh;
 
-                // Step A: Reclaim registered Codex session UUID (strictly serial, under worker lock)
+                // Step A: Reclaim registered Codex session UUIDs (strictly serial, under worker lock)
                 if (
                   currentState.threadId &&
                   isValidUuid(currentState.threadId) &&
@@ -842,8 +889,17 @@ export class CodexResourceReclaimer {
                   const delRes = this.deleteSessionFn(currentState.threadId);
                   const attempts = Number(currentState.reclaimAttempts || 0) + 1;
                   if (delRes?.ok) {
+                    const cleanThreadId = String(currentState.threadId).trim();
+                    const remainingRetired = Array.isArray(currentState.retiredThreadIds)
+                      ? currentState.retiredThreadIds.filter(
+                          (id) => String(id || '').trim() !== cleanThreadId,
+                        )
+                      : null;
                     currentState = this.store.upsertWorkerState(plan.id, workerName, {
                       sessionReclaimedAt: lockNowIso,
+                      ...(remainingRetired !== null
+                        ? { retiredThreadIds: remainingRetired }
+                        : {}),
                       reclaimError: null,
                       reclaimAttempts: attempts,
                     });
@@ -858,6 +914,66 @@ export class CodexResourceReclaimer {
                     summary.failedSessions++;
                     summary.errors.push(`${plan.id}/${workerName} session: ${errMsg}`);
                     planHasUnreclaimedSession = true;
+                  }
+                }
+
+                if (
+                  Array.isArray(currentState.retiredThreadIds) &&
+                  currentState.retiredThreadIds.length > 0
+                ) {
+                  const activeUnreclaimedId =
+                    currentState.threadId && !currentState.sessionReclaimedAt
+                      ? String(currentState.threadId).trim()
+                      : '';
+                  let remainingRetired = [...currentState.retiredThreadIds];
+                  const processedRetired = new Set();
+                  let retiredChanged = false;
+                  let lastRetiredError = null;
+                  let retiredAttempts = Number(currentState.reclaimAttempts || 0);
+
+                  for (const rawId of [...remainingRetired]) {
+                    const cleanId = String(rawId || '').trim();
+                    if (!cleanId || !isValidUuid(cleanId)) {
+                      continue;
+                    }
+                    if (cleanId === activeUnreclaimedId) {
+                      continue;
+                    }
+                    if (processedRetired.has(cleanId)) {
+                      continue;
+                    }
+                    processedRetired.add(cleanId);
+                    const delRes = this.deleteSessionFn(cleanId);
+                    retiredAttempts += 1;
+                    if (delRes?.ok) {
+                      remainingRetired = remainingRetired.filter(
+                        (id) => String(id || '').trim() !== cleanId,
+                      );
+                      retiredChanged = true;
+                      summary.reclaimedSessions++;
+                      if (delRes.alreadyGone) summary.alreadyGoneSessions++;
+                    } else {
+                      const errMsg =
+                        delRes?.error || `Failed to delete retired Codex session ${cleanId}`;
+                      lastRetiredError = errMsg;
+                      summary.failedSessions++;
+                      summary.errors.push(
+                        `${plan.id}/${workerName} retired session ${cleanId}: ${errMsg}`,
+                      );
+                      planHasUnreclaimedSession = true;
+                    }
+                  }
+
+                  if (retiredChanged || lastRetiredError) {
+                    currentState = this.store.upsertWorkerState(plan.id, workerName, {
+                      retiredThreadIds: remainingRetired,
+                      reclaimAttempts: retiredAttempts,
+                      reclaimError: lastRetiredError
+                        ? lastRetiredError
+                        : planHasUnreclaimedSession
+                          ? currentState.reclaimError || null
+                          : null,
+                    });
                   }
                 }
 
@@ -1079,11 +1195,7 @@ export class CodexResourceReclaimer {
                       if (!isWorkerFinished(ws)) {
                         return;
                       }
-                      if (
-                        ws.threadId &&
-                        isValidUuid(ws.threadId) &&
-                        !ws.sessionReclaimedAt
-                      ) {
+                      if (getUnreclaimedSessionIds(ws).length > 0) {
                         return;
                       }
                       if (ws.worktreePath && !ws.worktreeReclaimedAt) {

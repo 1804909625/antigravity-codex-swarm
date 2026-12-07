@@ -548,6 +548,8 @@ export class PlanAutoWakeManager {
     maxAttempts = DEFAULT_AUTOWAKE_MAX_ATTEMPTS,
     maxArmedAgeMs = DEFAULT_AUTOWAKE_MAX_ARMED_AGE_MS,
     leaseMs,
+    deliveryLeaseMs = 15_000,
+    deliveryRenewIntervalMs = 5_000,
   } = {}) {
     this.store = store;
     this.watcher = watcher;
@@ -571,9 +573,19 @@ export class PlanAutoWakeManager {
         ? Number(maxArmedAgeMs)
         : DEFAULT_AUTOWAKE_MAX_ARMED_AGE_MS;
     this.leaseMs = leaseMs;
+    this.deliveryLeaseMs =
+      Number.isFinite(Number(deliveryLeaseMs)) && Number(deliveryLeaseMs) >= 1000
+        ? Number(deliveryLeaseMs)
+        : 15_000;
+    this.deliveryRenewIntervalMs =
+      Number.isFinite(Number(deliveryRenewIntervalMs)) &&
+      Number(deliveryRenewIntervalMs) >= 50
+        ? Number(deliveryRenewIntervalMs)
+        : 5_000;
 
     this.ownerId = `sidecar_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
     this.closed = false;
+    this.closePromise = null;
     this.hasPotentialArmedPlan = true;
     this.inFlightPlans = new Set();
     this.inFlightPromises = new Map();
@@ -796,6 +808,7 @@ export class PlanAutoWakeManager {
           notifiedWorkersPatch: pending.notifiedWorkersPatch,
           allSettled: pending.allSettled,
           deltaKey: pending.deltaKey,
+          ownerId: this.ownerId,
         });
         this.pendingAckByPlan.delete(planId);
       } catch {
@@ -908,7 +921,8 @@ export class PlanAutoWakeManager {
   #deliverWake(planId, expectedGen, cid) {
     if (this.closed || this.inFlightPlans.has(planId)) return Promise.resolve();
     this.inFlightPlans.add(planId);
-    const run = (async () => {
+    let run = null;
+    run = (async () => {
       let claimedLease = false;
       let activeDelta = null;
       try {
@@ -942,11 +956,16 @@ export class PlanAutoWakeManager {
         const delta = this.#collectPlanWakeDelta(preSendPlan, this.nowFn());
         if (!delta || delta.newlyChanged.length === 0) {
           if (delta?.allSettled) {
-            this.store.recordPlanAutoWakeAttempt(planId, expectedGen, {
-              ok: true,
-              allSettled: true,
-              nowMs: this.nowFn(),
-            });
+            try {
+              this.store.recordPlanAutoWakeAttempt(planId, expectedGen, {
+                ok: true,
+                allSettled: true,
+                nowMs: this.nowFn(),
+                ownerId: this.ownerId,
+              });
+            } catch {
+              // ignore transient lock error during no-op settlement disarm
+            }
           }
           return;
         }
@@ -959,16 +978,29 @@ export class PlanAutoWakeManager {
         }
         activeDelta = delta;
 
-        // V13: Acquire persisted cross-process delivery lease right before sendMessageFn
-        // so two Sidecar instances sharing dataDir never double-send the same wake!
+        // V13 + D7: Acquire persisted cross-process delivery lease in its own try/catch
+        // right before sendMessageFn so lock/claim errors NEVER enter send-failure handling
+        // and NEVER clear another Sidecar's active lease!
         if (typeof this.store.claimPlanAutoWakeDelivery === 'function') {
-          const claim = this.store.claimPlanAutoWakeDelivery(planId, expectedGen, {
-            ownerId: this.ownerId,
-            deltaKey: delta.deltaKey,
-            allSettled: delta.allSettled,
-            leaseMs: 15_000,
-            nowMs: this.nowFn(),
-          });
+          let claim;
+          try {
+            claim = this.store.claimPlanAutoWakeDelivery(planId, expectedGen, {
+              ownerId: this.ownerId,
+              deltaKey: delta.deltaKey,
+              allSettled: delta.allSettled,
+              notifiedWorkersPatch: delta.notifiedWorkersPatch,
+              leaseMs: this.deliveryLeaseMs,
+              nowMs: this.nowFn(),
+            });
+          } catch (claimErr) {
+            console.error(
+              `[codex-swarm-sidecar] auto-wake claim failed for ${planId} (will rescan): ${claimErr?.message || claimErr}`,
+            );
+            if (!this.closed) {
+              this.scheduleScan(500);
+            }
+            return;
+          }
           if (!claim?.claimed) {
             return;
           }
@@ -985,11 +1017,42 @@ export class PlanAutoWakeManager {
           },
         );
 
-        await this.sendMessageFn(
-          cid,
-          message,
-          projectId ? { projectId } : {},
-        );
+        let renewTimer = null;
+        if (
+          claimedLease &&
+          typeof this.store.renewPlanAutoWakeDelivery === 'function'
+        ) {
+          renewTimer = setInterval(() => {
+            try {
+              this.store.renewPlanAutoWakeDelivery?.(
+                planId,
+                expectedGen,
+                this.ownerId,
+                {
+                  leaseMs: this.deliveryLeaseMs,
+                  nowMs: this.nowFn(),
+                },
+              );
+            } catch {
+              // swallow transient lease renewal errors
+            }
+          }, this.deliveryRenewIntervalMs);
+          if (typeof renewTimer.unref === 'function') {
+            renewTimer.unref();
+          }
+        }
+        try {
+          await this.sendMessageFn(
+            cid,
+            message,
+            projectId ? { projectId } : {},
+          );
+        } finally {
+          if (renewTimer) {
+            clearInterval(renewTimer);
+            renewTimer = null;
+          }
+        }
         this.retryNotBefore.delete(planId);
         const prevTimer = this.retryTimers.get(planId);
         if (prevTimer) {
@@ -1008,6 +1071,7 @@ export class PlanAutoWakeManager {
             notifiedWorkersPatch: delta.notifiedWorkersPatch,
             allSettled: delta.allSettled,
             deltaKey: delta.deltaKey,
+            ownerId: this.ownerId,
           });
           this.pendingAckByPlan.delete(planId);
           claimedLease = false;
@@ -1045,6 +1109,7 @@ export class PlanAutoWakeManager {
             nowMs: this.nowFn(),
             allSettled: Boolean(activeDelta?.allSettled),
             deltaKey: activeDelta?.deltaKey || null,
+            ownerId: this.ownerId,
           });
           claimedLease = false;
           const attempts = updated?.autoWake?.attempts || 1;
@@ -1080,7 +1145,7 @@ export class PlanAutoWakeManager {
         }
       } finally {
         this.inFlightPlans.delete(planId);
-        if (this.inFlightPromises.get(planId) === run) {
+        if (run && this.inFlightPromises.get(planId) === run) {
           this.inFlightPromises.delete(planId);
         }
         if (this.rescanAfterFlight.delete(planId) && !this.closed) {
@@ -1088,51 +1153,74 @@ export class PlanAutoWakeManager {
         }
       }
     })();
-    this.inFlightPromises.set(planId, run);
+    if (this.inFlightPlans.has(planId)) {
+      this.inFlightPromises.set(planId, run);
+    }
     return run;
   }
 
-  async close({ drainTimeoutMs = 2500 } = {}) {
-    if (this.closed) return;
+  close({ drainTimeoutMs = 2500 } = {}) {
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
-    try {
-      this.unsubWatcher();
-    } catch {
-      // ignore
-    }
-    if (this.scanDebounceTimer) {
-      clearTimeout(this.scanDebounceTimer);
-      this.scanDebounceTimer = null;
-    }
-    if (this.scanIntervalTimer) {
-      clearInterval(this.scanIntervalTimer);
-      this.scanIntervalTimer = null;
-    }
-    for (const timer of this.retryTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.retryTimers.clear();
-    this.retryNotBefore.clear();
-    this.rescanAfterFlight.clear();
+    this.closePromise = (async () => {
+      const budgetMs = Math.max(100, Number(drainTimeoutMs) || 2500);
+      const deadlineMs = Date.now() + budgetMs;
+      try {
+        this.unsubWatcher();
+      } catch {
+        // ignore
+      }
+      if (this.scanDebounceTimer) {
+        clearTimeout(this.scanDebounceTimer);
+        this.scanDebounceTimer = null;
+      }
+      if (this.scanIntervalTimer) {
+        clearInterval(this.scanIntervalTimer);
+        this.scanIntervalTimer = null;
+      }
+      for (const timer of this.retryTimers.values()) {
+        clearTimeout(timer);
+      }
+      this.retryTimers.clear();
+      this.retryNotBefore.clear();
+      this.rescanAfterFlight.clear();
 
-    // V13 (E2E-6): Drain in-flight sendMessageFn + ledger persistence before Sidecar shutdown
-    // so clean close/restart never loses the ack and never duplicates a wake!
-    const inflight = [...this.inFlightPromises.values()];
-    if (inflight.length > 0) {
-      let drainTimer = null;
-      await Promise.race([
-        Promise.allSettled(inflight),
-        new Promise((resolve) => {
-          drainTimer = setTimeout(resolve, Math.max(100, Number(drainTimeoutMs) || 2500));
-        }),
-      ]);
-      if (drainTimer) clearTimeout(drainTimer);
-    }
-    if (this.pendingAckByPlan.size > 0) {
-      this.#flushPendingAcks(this.nowFn());
-    }
-    this.inFlightPlans.clear();
-    this.inFlightPromises.clear();
+      // V13 (E2E-6) + D17: Drain in-flight sendMessageFn + ledger persistence before Sidecar
+      // shutdown so clean close/restart never loses the ack and never duplicates a wake!
+      const inflight = [...this.inFlightPromises.values()];
+      if (inflight.length > 0) {
+        const remainingMs = Math.max(1, deadlineMs - Date.now());
+        let drainTimer = null;
+        await Promise.race([
+          Promise.allSettled(inflight),
+          new Promise((resolve) => {
+            drainTimer = setTimeout(resolve, remainingMs);
+          }),
+        ]);
+        if (drainTimer) clearTimeout(drainTimer);
+      }
+      if (this.pendingAckByPlan.size > 0) {
+        const maxFlushAttempts = 3;
+        for (
+          let attempt = 0;
+          attempt < maxFlushAttempts && this.pendingAckByPlan.size > 0;
+          attempt++
+        ) {
+          this.#flushPendingAcks(this.nowFn());
+          if (this.pendingAckByPlan.size === 0 || attempt + 1 >= maxFlushAttempts) {
+            break;
+          }
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) break;
+          await new Promise((resolve) =>
+            setTimeout(resolve, Math.min(60, remainingMs)),
+          );
+        }
+      }
+      this.inFlightPlans.clear();
+      this.inFlightPromises.clear();
+    })();
+    return this.closePromise;
   }
 }
 

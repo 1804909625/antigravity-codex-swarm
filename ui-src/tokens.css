@@ -4302,13 +4302,13 @@ body[data-theme="light"] .roster-select {
   gap: 10px;
   padding: 10px 14px;
   border-radius: var(--radius-md, 12px);
-  border: 1px solid color-mix(in srgb, var(--saffron) 42%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--saffron) 42%, var(--border-1));
   background: color-mix(in srgb, var(--saffron) 10%, var(--surface-2, var(--surface)));
   font-size: 12px;
   flex-wrap: wrap;
 }
 .autowake-banner.is-danger {
-  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border-1));
   background: color-mix(in srgb, var(--danger) 10%, var(--surface-2, var(--surface)));
 }
 .autowake-banner-copy {
@@ -4336,7 +4336,7 @@ body[data-theme="light"] .roster-select {
 .whitelist-warn-banner {
   padding: 8px 12px;
   border-radius: var(--radius-sm, 8px);
-  border: 1px solid color-mix(in srgb, var(--saffron) 42%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--saffron) 42%, var(--border-1));
   background: color-mix(in srgb, var(--saffron) 10%, var(--surface-2, var(--surface)));
   color: var(--fg);
   font-size: 11.5px;
@@ -4359,4 +4359,10 @@ body[data-theme="light"] .roster-select {
   color: var(--fg-2);
   max-height: 120px;
   overflow-y: auto;
+}
+.reclaim-dirty-truncated {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--saffron);
 }

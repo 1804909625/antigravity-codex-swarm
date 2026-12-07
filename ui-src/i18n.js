@@ -118,7 +118,7 @@ export const DICTIONARIES = {
     reclaimForceDirtyBtn: '强制清理未合并工作树 ({count})',
     reclaimConfirmSafeTitle: '确认一键立即回收？',
     reclaimConfirmSafeDesc:
-      '将永久删除 {sessions} 个本插件已完成会话与 {worktrees} 个已合并工作树；自动保护运行中任务及 {dirty} 个含未合并改动/提交的工作树。',
+      '将永久删除 {sessions} 个本插件已完成会话、{worktrees} 个已合并工作树与 {plans} 条可回收历史计划；自动保护运行中任务及 {dirty} 个含未合并改动/提交的工作树。',
     reclaimConfirmSafeBtn: '确认回收',
     reclaimConfirmDirtyTitle: '高风险二次确认：强制清理未合并工作树',
     reclaimConfirmDirtyDesc:
@@ -135,6 +135,7 @@ export const DICTIONARIES = {
     toastReclaimDoneDirtySkipped:
       '回收完成：会话 {sessions} · 工作树 {worktrees}（已保护 {dirty} 个未合并工作树）',
     toastReclaimNothing: '当前无可回收的已结束资源',
+    toastReclaimSkippedRunning: '未清理资源：已跳过 {running} 个正在运行中的任务',
     toastReclaimFailed: '回收失败：{error}',
     // Monitor Shell & Aux Pane Multi-turn / Unbound State
     homeLoadingTitle: '正在加载 Codex Swarm 状态…',
@@ -469,8 +470,10 @@ export const DICTIONARIES = {
     workerRetryLaunchTitle: '重新启动失败的子代理 @{name}',
     workerRetryingBtn: '启动中…',
     toastWorkerRetryStarted: '已重新启动 @{name}',
+    toastWorkerRetrySkipped: '@{name} 已在运行或已结束，未重复启动',
     toastWorkerRetryFailed: '重试启动失败：{error}',
     autoWakeBannerExhaustedTitle: '自动唤醒主对话失败（已重试 {attempts} 次）',
+    autoWakeBannerSuppressedTitle: '阶段进度自动唤醒已暂停（等待最终完成唤醒，或手动重试）',
     autoWakeBannerRetryingTitle: '自动唤醒投递异常，正在重试（第 {attempts} 次）',
     autoWakeBannerOfflineTitle: 'Sidecar 自动唤醒未就绪 · 完成通知可能无法自动回传',
     autoWakeRetryBtn: '重试唤醒',
@@ -481,9 +484,12 @@ export const DICTIONARIES = {
     modelsWhitelistFallbackWarn:
       '已配置的白名单模型（{slugs}）在本地模型缓存中已失效，当前临时回退为全部可见模型，请重新勾选保存。',
     reclaimScopeConversation: '清理范围：仅当前会话',
+    reclaimScopePlan: '清理范围：仅当前计划',
     reclaimScopeGlobal: '清理范围：全部会话（全局）',
     reclaimProtectedPlanNote: '受保护计划（保留历史）：{title}',
     reclaimDirtyListHeader: '将被强制删除的未合并工作树：',
+    reclaimDirtyTruncatedNotice:
+      '另有 +{extra} 个未合并工作树未展开（仅展示前 {shown} / {total} 个）；本次确认仅会删除上方已列出的 {shown} 个工作树。',
   },
   en: {
     brandTitle: 'Codex Swarm',
@@ -605,7 +611,7 @@ export const DICTIONARIES = {
     reclaimForceDirtyBtn: 'Force Clean Unmerged ({count})',
     reclaimConfirmSafeTitle: 'Confirm Reclaim Now?',
     reclaimConfirmSafeDesc:
-      'Permanently deletes {sessions} finished plugin session(s) and {worktrees} merged worktree(s); protects running tasks and {dirty} unmerged worktree(s).',
+      'Permanently deletes {sessions} finished plugin session(s), {worktrees} merged worktree(s), and {plans} reclaimable history plan(s); protects running tasks and {dirty} unmerged worktree(s).',
     reclaimConfirmSafeBtn: 'Confirm Reclaim',
     reclaimConfirmDirtyTitle: 'High-Risk Confirmation: Force Clean Unmerged Worktrees',
     reclaimConfirmDirtyDesc:
@@ -622,6 +628,7 @@ export const DICTIONARIES = {
     toastReclaimDoneDirtySkipped:
       'Reclaimed: {sessions} sessions · {worktrees} worktrees (protected {dirty} unmerged)',
     toastReclaimNothing: 'No finished resources waiting for cleanup',
+    toastReclaimSkippedRunning: 'Nothing cleaned: skipped {running} running task(s)',
     toastReclaimFailed: 'Reclaim failed: {error}',
     // Monitor Shell & Aux Pane Multi-turn / Unbound State
     homeLoadingTitle: 'Loading Codex Swarm state…',
@@ -958,8 +965,11 @@ export const DICTIONARIES = {
     workerRetryLaunchTitle: 'Retry launching failed worker @{name}',
     workerRetryingBtn: 'Retrying…',
     toastWorkerRetryStarted: 'Relaunched @{name}',
+    toastWorkerRetrySkipped: '@{name} is already running or settled — retry skipped',
     toastWorkerRetryFailed: 'Retry launch failed: {error}',
     autoWakeBannerExhaustedTitle: 'Auto-wake to coordinator failed ({attempts} retries exhausted)',
+    autoWakeBannerSuppressedTitle:
+      'Progress auto-wake paused (waiting for final settlement wake, or retry manually)',
     autoWakeBannerRetryingTitle: 'Auto-wake delivery error, retrying (attempt {attempts})',
     autoWakeBannerOfflineTitle: 'Sidecar auto-wake offline — completion notifications may not deliver automatically',
     autoWakeRetryBtn: 'Retry Wake',
@@ -970,9 +980,12 @@ export const DICTIONARIES = {
     modelsWhitelistFallbackWarn:
       'Configured allowed model(s) ({slugs}) are missing from local models_cache.json; temporarily falling back to all visible models. Please re-select and save.',
     reclaimScopeConversation: 'Scope: current conversation only',
+    reclaimScopePlan: 'Scope: current plan only',
     reclaimScopeGlobal: 'Scope: all conversations (global)',
     reclaimProtectedPlanNote: 'Protected plan (history kept): {title}',
     reclaimDirtyListHeader: 'Unmerged worktrees to be force-deleted:',
+    reclaimDirtyTruncatedNotice:
+      '+{extra} more unmerged worktree(s) not listed (showing {shown} of {total}); only the {shown} listed confirmed item(s) will be deleted in this action.',
   },
 };
 

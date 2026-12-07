@@ -710,10 +710,15 @@ function applySidecarConversationChange(nextCidRaw, { allowNull = true } = {}) {
   if (!nextCid) {
     state.settingsScope = 'global';
   }
+  sidecarRevConsecutive404 = 0;
+  sidecarRevUnsupported = false;
   state.switchingContext = true;
   clearTransientMonitorContext({ clearConversation: true });
   if (state.mounted) {
     loadState(true);
+    if (state.isSidecar) {
+      startSidecarLiveSync();
+    }
   }
   return true;
 }
@@ -873,8 +878,8 @@ async function pollSidecarRevOnce() {
       }
       return;
     }
-    if (!resp.ok) return;
     sidecarRevConsecutive404 = 0;
+    if (!resp.ok) return;
     let data = null;
     if (typeof resp.json === 'function') {
       data = await resp.json();
@@ -2363,7 +2368,7 @@ function bindEventsOnce() {
         ? sc.recentPlans
         : [];
     const convPlans = filterExecutedConvPlans(rawConvPlans, sc?.activePlan);
-    const latestId = convPlans[0]?.id || null;
+    const latestId = getLatestCreationTurnId(convPlans);
     bumpContextGeneration();
     state.selectedPlanId = picked;
     state.boundPlanId = picked;
@@ -3409,6 +3414,26 @@ function patchNewActivePlanBanner() {
   dom.newActivePlanBanner.hidden = false;
 }
 
+function sortConvPlansByCreationOrder(convPlans) {
+  if (!Array.isArray(convPlans) || convPlans.length === 0) return [];
+  return [...convPlans].reverse().sort((a, b) => {
+    const aTime = Date.parse(a.createdAt);
+    const bTime = Date.parse(b.createdAt);
+    if (Number.isFinite(aTime) && Number.isFinite(bTime)) {
+      return aTime - bTime || a.id.localeCompare(b.id);
+    }
+    return (Number.isFinite(aTime) ? aTime : 0) - (Number.isFinite(bTime) ? bTime : 0);
+  });
+}
+
+function getLatestCreationTurnId(convPlans) {
+  if (!Array.isArray(convPlans) || convPlans.length === 0) return null;
+  const creationOrder = sortConvPlansByCreationOrder(convPlans);
+  return creationOrder.length > 0
+    ? creationOrder[creationOrder.length - 1]?.id || null
+    : convPlans[0]?.id || null;
+}
+
 function patchConvPlanPicker() {
   if (!state.mounted || !state.dashboard) return;
   const loc = getLocale();
@@ -3437,17 +3462,10 @@ function patchConvPlanPicker() {
     planSummaryStatus(p, p.id === activePlan?.id ? activeMetrics : null);
 
   // Options are ordered by last activity, but editing an old round must preserve its creation-order turn number.
-  const creationOrder = [...convPlans].reverse().sort((a, b) => {
-    const aTime = Date.parse(a.createdAt);
-    const bTime = Date.parse(b.createdAt);
-    if (Number.isFinite(aTime) && Number.isFinite(bTime)) {
-      return aTime - bTime || a.id.localeCompare(b.id);
-    }
-    return (Number.isFinite(aTime) ? aTime : 0) - (Number.isFinite(bTime) ? bTime : 0);
-  });
+  const creationOrder = sortConvPlansByCreationOrder(convPlans);
   const turnById = new Map(creationOrder.map((plan, index) => [plan.id, index + 1]));
 
-  const latestTurnId = creationOrder.length > 0 ? creationOrder[creationOrder.length - 1]?.id : convPlans[0]?.id;
+  const latestTurnId = getLatestCreationTurnId(convPlans);
 
   const sig = convPlans
     .map((p) => {
@@ -3945,12 +3963,28 @@ function patchOverviewSubView(plan, workerStates) {
     const aw = state.dashboard?.autoWakeStatus || null;
     const awExhausted =
       plan.status === 'launched' && aw && aw.disarmedReason === 'max_retries_exceeded';
+    const awSuppressed =
+      plan.status === 'launched' && aw && aw.armed && Boolean(aw.suppressedDeltaKey);
     const awRetrying =
-      plan.status === 'launched' && aw && aw.armed && aw.attempts > 0 && Boolean(aw.lastError);
+      plan.status === 'launched' &&
+      aw &&
+      aw.armed &&
+      !awSuppressed &&
+      aw.attempts > 0 &&
+      Boolean(aw.lastError);
     const awOffline =
       plan.status === 'launched' && aw && aw.armed && aw.sidecarAlive === false;
-    const awSig = `${loc}|${plan.id}|${awExhausted ? 'ex' : awRetrying ? 're' : awOffline ? 'off' : 'ok'}|${aw?.attempts || 0}|${aw?.lastError || ''}|${state.autoWakeRetrying ? '1' : '0'}`;
-    if (!awExhausted && !awRetrying && !awOffline) {
+    const awStateKey = awExhausted
+      ? 'ex'
+      : awSuppressed
+        ? 'sup'
+        : awRetrying
+          ? 're'
+          : awOffline
+            ? 'off'
+            : 'ok';
+    const awSig = `${loc}|${plan.id}|${awStateKey}|${aw?.attempts || 0}|${aw?.lastError || ''}|${aw?.suppressedDeltaKey || ''}|${state.autoWakeRetrying ? '1' : '0'}`;
+    if (!awExhausted && !awSuppressed && !awRetrying && !awOffline) {
       dom.autoWakeBanner.hidden = true;
       dom.autoWakeBanner.dataset.sig = '';
       dom.autoWakeBanner.innerHTML = '';
@@ -3960,11 +3994,13 @@ function patchOverviewSubView(plan, workerStates) {
       dom.autoWakeBanner.className = `autowake-banner${awExhausted ? ' is-danger' : ''}`;
       const titleTxt = awExhausted
         ? t(loc, 'autoWakeBannerExhaustedTitle', { attempts: aw.attempts || 3 })
-        : awRetrying
-          ? t(loc, 'autoWakeBannerRetryingTitle', { attempts: aw.attempts || 1 })
-          : t(loc, 'autoWakeBannerOfflineTitle');
+        : awSuppressed
+          ? t(loc, 'autoWakeBannerSuppressedTitle')
+          : awRetrying
+            ? t(loc, 'autoWakeBannerRetryingTitle', { attempts: aw.attempts || 1 })
+            : t(loc, 'autoWakeBannerOfflineTitle');
       const detailTxt = aw?.lastError ? String(aw.lastError) : '';
-      const showRetryBtn = awExhausted || awRetrying;
+      const showRetryBtn = awExhausted || awSuppressed || awRetrying;
       dom.autoWakeBanner.innerHTML = `
         <div class="autowake-banner-copy">
           <div class="autowake-banner-title">${escapeHtml(titleTxt)}</div>
@@ -4812,25 +4848,49 @@ function patchFeedStreamOnly(animateBody = false, opts = {}) {
     const blocks = entries.map(({ w, st, tr }) =>
       renderNativeTurnHtml(plan, w, st, tr, isAll, loc),
     );
-    // V22: Capture focused feed control before innerHTML repaint so keyboard focus is preserved
+    // V22 + D30: Capture focused feed control (+ disambiguating match index) before innerHTML repaint
+    const escAttr = (v) =>
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(String(v))
+        : String(v).replace(/["\\]/g, '\\$&');
     const prevFocusEl =
       document.activeElement && dom.boardStream.contains(document.activeElement)
         ? document.activeElement
         : null;
-    const focusRestoreSelector = prevFocusEl
-      ? prevFocusEl.dataset?.toggleStep
-        ? `button[data-toggle-step="${typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(prevFocusEl.dataset.toggleStep) : prevFocusEl.dataset.toggleStep}"]`
-        : prevFocusEl.dataset?.toggleThought
-          ? `button[data-toggle-thought="${typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(prevFocusEl.dataset.toggleThought) : prevFocusEl.dataset.toggleThought}"]`
-          : prevFocusEl.dataset?.openFile
-            ? `button[data-open-file="${typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(prevFocusEl.dataset.openFile) : prevFocusEl.dataset.openFile}"]`
-            : null
-      : null;
+    let focusRestoreSelector = null;
+    let focusRestoreIndex = 0;
+    if (prevFocusEl && prevFocusEl.dataset) {
+      const ds = prevFocusEl.dataset;
+      if (ds.toggleStep) {
+        focusRestoreSelector = `button[data-toggle-step="${escAttr(ds.toggleStep)}"]`;
+      } else if (ds.copyStepCmd) {
+        focusRestoreSelector = `button[data-copy-step-cmd="${escAttr(ds.copyStepCmd)}"]`;
+      } else if (ds.copyStepOutput) {
+        focusRestoreSelector = `button[data-copy-step-output="${escAttr(ds.copyStepOutput)}"]`;
+      } else if (ds.toggleWorked) {
+        focusRestoreSelector = `button[data-toggle-worked="${escAttr(ds.toggleWorked)}"]`;
+      } else if (ds.toggleThought) {
+        focusRestoreSelector = `button[data-toggle-thought="${escAttr(ds.toggleThought)}"]`;
+      } else if (ds.openSingle) {
+        focusRestoreSelector = `button[data-open-single="${escAttr(ds.openSingle)}"]`;
+      } else if (ds.openFile) {
+        focusRestoreSelector = `button[data-open-file="${escAttr(ds.openFile)}"]`;
+      }
+      if (focusRestoreSelector) {
+        const prevMatches = dom.boardStream.querySelectorAll(focusRestoreSelector);
+        const idx = Array.prototype.indexOf.call(prevMatches, prevFocusEl);
+        focusRestoreIndex = idx >= 0 ? idx : 0;
+      }
+    }
     dom.boardStream.innerHTML = blocks.length
       ? blocks.join('<hr class="board-divider" />')
       : `<div class="tiny" style="text-align:center;padding:24px;">${escapeHtml(t(loc, 'feedEmpty'))}</div>`;
     if (focusRestoreSelector) {
-      dom.boardStream.querySelector(focusRestoreSelector)?.focus({ preventScroll: true });
+      const nextMatches = dom.boardStream.querySelectorAll(focusRestoreSelector);
+      const targetEl =
+        nextMatches[focusRestoreIndex] ||
+        (nextMatches.length > 0 ? nextMatches[nextMatches.length - 1] : null);
+      targetEl?.focus({ preventScroll: true });
     }
   } else {
     const rows = buildCompactLogEntries(workers, targetWorkers, workerStates);
@@ -4942,7 +5002,7 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
   const resumeInfo = resolveUiWorkerResumability(plan, activeWorker, activeSt);
   const isReclaimed = resumeInfo.reason === 'session_reclaimed';
   const isWorkdirRemoved = resumeInfo.reason === 'workdir_removed';
-  const isPolicyBlocked = resumeInfo.policyBlocked;
+  const isPolicyBlocked = resumeInfo.reason === 'policy_blocked';
   const canResumeInFeed = resumeInfo.resumable || isPolicyBlocked;
   const isSending = state.sendingFollowups.has(key);
   const hasThread = Boolean(activeSt?.threadId);
@@ -6214,15 +6274,43 @@ function patchModelsIncremental(animate = false) {
 
   const isAgentMode = s.modelSelectionMode === 'agent_auto';
   if (dom.modelsWhitelistWarn) {
-    const showWhitelistWarn =
-      isAgentMode &&
+    const catalogModels =
+      Array.isArray(state.dashboard?.catalog?.allModels) && state.dashboard.catalog.allModels.length > 0
+        ? state.dashboard.catalog.allModels
+        : Array.isArray(state.dashboard?.catalog?.models) && state.dashboard.catalog.models.length > 0
+          ? state.dashboard.catalog.models
+          : allGroups.flatMap((g) => (Array.isArray(g?.models) ? g.models : []));
+    const configuredSlugs = Array.isArray(s?.agentAllowedModels)
+      ? s.agentAllowedModels.map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
+    let staleSlugs = [];
+    let whitelistFallback = false;
+    if (catalogModels.length > 0) {
+      if (configuredSlugs.length > 0) {
+        const knownLower = new Set(
+          catalogModels
+            .map((m) => String(m?.slug || '').trim().toLowerCase())
+            .filter(Boolean),
+        );
+        const matched = configuredSlugs.filter((slug) => knownLower.has(slug.toLowerCase()));
+        if (matched.length === 0) {
+          whitelistFallback = true;
+          staleSlugs = configuredSlugs;
+        }
+      }
+    } else if (
       Boolean(state.dashboard?.agentAllowedWhitelistFallback) &&
       Array.isArray(state.dashboard?.agentAllowedStaleSlugs) &&
-      state.dashboard.agentAllowedStaleSlugs.length > 0;
+      state.dashboard.agentAllowedStaleSlugs.length > 0
+    ) {
+      whitelistFallback = true;
+      staleSlugs = state.dashboard.agentAllowedStaleSlugs;
+    }
+    const showWhitelistWarn = isAgentMode && whitelistFallback && staleSlugs.length > 0;
     dom.modelsWhitelistWarn.hidden = !showWhitelistWarn;
     if (showWhitelistWarn) {
       dom.modelsWhitelistWarn.textContent = t(loc, 'modelsWhitelistFallbackWarn', {
-        slugs: state.dashboard.agentAllowedStaleSlugs.join(', '),
+        slugs: staleSlugs.join(', '),
       });
     } else {
       dom.modelsWhitelistWarn.textContent = '';
@@ -6511,11 +6599,21 @@ function patchReclaimSettings() {
 
   const confirmGen = contextGen;
   const confirmCid = state.boundConversationId;
-  const isConvReclaimScope =
-    stats.scope === 'conversation' || Boolean(state.isSidecar || state.boundConversationId);
+  const rawStatsScope =
+    stats.scope === 'conversation' || stats.scope === 'plan' || stats.scope === 'global'
+      ? stats.scope
+      : null;
+  const reclaimScope = rawStatsScope || 'global';
+  const scopedPlanId =
+    reclaimScope === 'plan' ? stats.scopedPlanId || state.dashboard?.activePlan?.id || null : null;
+  const confirmScopeInfo = { scope: rawStatsScope, scopedPlanId };
   const scopeLabel = t(
     loc,
-    isConvReclaimScope ? 'reclaimScopeConversation' : 'reclaimScopeGlobal',
+    reclaimScope === 'conversation'
+      ? 'reclaimScopeConversation'
+      : reclaimScope === 'plan'
+        ? 'reclaimScopePlan'
+        : 'reclaimScopeGlobal',
   );
   const protectedPlanTitle = state.dashboard?.activePlan
     ? state.dashboard.activePlan.swarmTitle ||
@@ -6525,7 +6623,19 @@ function patchReclaimSettings() {
   const dirtyDetails = Array.isArray(stats.dirtyWorktreeDetails)
     ? stats.dirtyWorktreeDetails
     : [];
-  const confirmSig = `${state.reclaimPending}|${loc}|${confirmGen}|${confirmCid || ''}|${scopeLabel}|${protectedPlanTitle}|${stats.reclaimableSessions || 0}|${stats.reclaimableWorktrees || 0}|${dirtyCount}|${dirtyDetails.map((d) => `${d.workerName}:${d.branch || d.worktreePath}`).join(',')}`;
+  const confirmedDirtyTargets = dirtyDetails
+    .filter((d) => d && d.planId && d.workerName && d.worktreePath)
+    .map((d) => ({
+      planId: String(d.planId),
+      workerName: String(d.workerName),
+      worktreePath: String(d.worktreePath),
+    }));
+  const reclaimablePlansCount = stats.reclaimablePlans || 0;
+  const truncatedDirtyCount = Math.max(
+    Number(stats.dirtyWorktreeDetailsTruncated) || 0,
+    dirtyDetails.length > 0 ? Math.max(0, dirtyCount - dirtyDetails.length) : 0,
+  );
+  const confirmSig = `${state.reclaimPending}|${loc}|${confirmGen}|${confirmCid || ''}|${reclaimScope}|${scopedPlanId || ''}|${scopeLabel}|${protectedPlanTitle}|${stats.reclaimableSessions || 0}|${stats.reclaimableWorktrees || 0}|${reclaimablePlansCount}|${dirtyCount}|${truncatedDirtyCount}|${dirtyDetails.map((d) => `${d.planId || ''}:${d.workerName || ''}:${d.branch || ''}:${d.worktreePath || ''}`).join(',')}`;
 
   // V22: Skip rewriting confirm box innerHTML when nothing changed so keyboard focus stays intact!
   if (dom.rcConfirmBox.dataset.sig !== confirmSig) {
@@ -6545,6 +6655,7 @@ function patchReclaimSettings() {
           t(loc, 'reclaimConfirmSafeDesc', {
             sessions: stats.reclaimableSessions || 0,
             worktrees: stats.reclaimableWorktrees || 0,
+            plans: reclaimablePlansCount,
             dirty: dirtyCount,
           }),
         )}</div>
@@ -6564,7 +6675,7 @@ function patchReclaimSettings() {
           return;
         }
         state.reclaimPending = null;
-        runProactiveReclaim('safe', confirmGen, confirmCid);
+        runProactiveReclaim('safe', confirmGen, confirmCid, null, confirmScopeInfo);
       });
     } else {
       const dirtyListHtml =
@@ -6581,6 +6692,16 @@ function patchReclaimSettings() {
             </ul>
           `
           : '';
+      const dirtyTruncatedHtml =
+        truncatedDirtyCount > 0
+          ? `<div class="reclaim-dirty-truncated">${escapeHtml(
+              t(loc, 'reclaimDirtyTruncatedNotice', {
+                extra: truncatedDirtyCount,
+                shown: dirtyDetails.length,
+                total: dirtyCount,
+              }),
+            )}</div>`
+          : '';
       dom.rcConfirmBox.className = 'reclaim-confirm-box is-danger';
       dom.rcConfirmBox.innerHTML = `
         <div style="font-weight:500;color:var(--danger);">${escapeHtml(t(loc, 'reclaimConfirmDirtyTitle'))}</div>
@@ -6589,6 +6710,7 @@ function patchReclaimSettings() {
           t(loc, 'reclaimConfirmDirtyDesc', { count: dirtyCount }),
         )}</div>
         ${dirtyListHtml}
+        ${dirtyTruncatedHtml}
         <div style="display:flex;align-items:center;gap:8px;">
           <button type="button" id="rc-do-dirty" class="dala-danger-pill is-solid dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'reclaimConfirmDirtyBtn'))}</button>
           <button type="button" id="rc-do-cancel" class="dala-ghost-pill dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
@@ -6605,7 +6727,13 @@ function patchReclaimSettings() {
           return;
         }
         state.reclaimPending = null;
-        runProactiveReclaim('dirty', confirmGen, confirmCid);
+        runProactiveReclaim(
+          'dirty',
+          confirmGen,
+          confirmCid,
+          confirmedDirtyTargets,
+          confirmScopeInfo,
+        );
       });
     }
     document.getElementById('rc-do-cancel')?.addEventListener('click', () => {
@@ -6625,6 +6753,8 @@ async function runProactiveReclaim(
   mode = 'safe',
   expectedGen = contextGen,
   expectedCid = state.boundConversationId,
+  confirmedDirtyTargets = null,
+  confirmScopeInfo = null,
 ) {
   if (
     state.reclaiming ||
@@ -6639,6 +6769,12 @@ async function runProactiveReclaim(
 
   const dirtyOnly = mode === 'dirty' || mode === true;
   try {
+    const effectiveScope = confirmScopeInfo?.scope ?? state.dashboard?.reclaimStats?.scope ?? null;
+    const effectiveScopedPlanId =
+      confirmScopeInfo?.scopedPlanId ??
+      state.dashboard?.reclaimStats?.scopedPlanId ??
+      state.dashboard?.activePlan?.id ??
+      null;
     const args = dirtyOnly
       ? {
           forceDirtyWorktrees: true,
@@ -6648,7 +6784,16 @@ async function runProactiveReclaim(
           forceAllFinished: true,
           forceDirtyWorktrees: false,
         };
-    if (state.boundConversationId && !state.isSidecar) {
+    if (dirtyOnly && Array.isArray(confirmedDirtyTargets) && confirmedDirtyTargets.length > 0) {
+      args.confirmedDirtyTargets = confirmedDirtyTargets;
+    }
+    if (effectiveScope === 'global') {
+      args.scope = 'global';
+    } else if (effectiveScope === 'plan') {
+      if (effectiveScopedPlanId) {
+        args.planId = effectiveScopedPlanId;
+      }
+    } else if (state.boundConversationId && !state.isSidecar) {
       args.conversationId = state.boundConversationId;
     }
     if (state.dashboard?.activePlan?.id) {
@@ -6682,6 +6827,15 @@ async function runProactiveReclaim(
             worktrees: s.reclaimedWorktrees || 0,
           }),
           'error',
+        );
+      } else if (
+        totalCleaned === 0 &&
+        (s.skippedDirtyWorktrees || 0) === 0 &&
+        (s.skippedRunning || 0) > 0
+      ) {
+        showToast(
+          t(loc, 'toastReclaimSkippedRunning', { running: s.skippedRunning }),
+          'warn',
         );
       } else if (totalCleaned === 0 && (s.skippedDirtyWorktrees || 0) === 0) {
         showToast(t(loc, 'toastReclaimNothing'), 'info');
@@ -6734,7 +6888,12 @@ async function retryFailedWorkerAction(planId, workerName) {
     if (res?.isError) {
       throw new Error(res.content?.[0]?.text || 'Retry failed');
     }
-    showToast(t(getLocale(), 'toastWorkerRetryStarted', { name: workerName }), 'success');
+    const retried = res?.structuredContent?.retriedWorkers;
+    if (Array.isArray(retried) && !retried.includes(workerName)) {
+      showToast(t(getLocale(), 'toastWorkerRetrySkipped', { name: workerName }), 'info');
+    } else {
+      showToast(t(getLocale(), 'toastWorkerRetryStarted', { name: workerName }), 'success');
+    }
     await loadState(true);
   } catch (err) {
     if (expectedGen === contextGen && expectedCid === state.boundConversationId) {
@@ -6761,6 +6920,10 @@ async function retryAutoWakeAction(planId) {
     if (expectedGen !== contextGen || expectedCid !== state.boundConversationId) return;
     if (res?.isError) {
       throw new Error(res.content?.[0]?.text || 'Retry wake failed');
+    }
+    if (res?.structuredContent?.autoWakeStatus && state.dashboard) {
+      state.dashboard.autoWakeStatus = res.structuredContent.autoWakeStatus;
+      patchMonitorViews();
     }
     showToast(t(getLocale(), 'toastAutoWakeRearmed'), 'success');
     await loadState(true);
@@ -6814,10 +6977,12 @@ async function sendFollowupAction(planId, workerName, expectedConversationId = u
   const curEff = getWorkerEffectiveStatus(activePlan, curSt);
   if (curEff === 'running' || curEff === 'stopping') return;
   const resumeInfo = resolveUiWorkerResumability(activePlan, curWorker, curSt);
-  if (!resumeInfo.resumable && !resumeInfo.policyBlocked) return;
+  if (!resumeInfo.resumable && resumeInfo.reason !== 'policy_blocked') return;
   const draft = String(state.followupDrafts.get(key) || '').trim();
   if (!draft) return;
 
+  const expectedGen = contextGen;
+  const expectedCid = state.boundConversationId;
   state.sendingFollowups.add(key);
   state.feedStickToBottom = true;
   patchFeedSubView(false);
@@ -6830,14 +6995,18 @@ async function sendFollowupAction(planId, workerName, expectedConversationId = u
       workerName,
       message: draft,
     });
-    // V20 (E2E-7): Reject empty { content: [] } without structuredContent so draft is never lost!
+    // V20 + D23: Reject empty { content: [] } or empty structuredContent: {} so draft is never lost!
     const hasNonEmptyText =
       Array.isArray(res?.content) &&
       res.content.some((c) => typeof c?.text === 'string' && c.text.trim().length > 0);
+    const hasStructuredPayload = Boolean(
+      res?.structuredContent &&
+        typeof res.structuredContent === 'object' &&
+        !Array.isArray(res.structuredContent) &&
+        Object.keys(res.structuredContent).length > 0,
+    );
     const hasExpectedPayload = Boolean(
-      res &&
-        typeof res === 'object' &&
-        ((res.structuredContent && typeof res.structuredContent === 'object') || hasNonEmptyText),
+      res && typeof res === 'object' && (hasStructuredPayload || hasNonEmptyText),
     );
     if (!hasExpectedPayload || res.isError) {
       const errText =
@@ -6847,10 +7016,16 @@ async function sendFollowupAction(planId, workerName, expectedConversationId = u
       throw new Error(errText);
     }
     state.followupDrafts.set(key, '');
+    if (expectedGen !== contextGen || expectedCid !== state.boundConversationId) {
+      return;
+    }
     const ta = document.getElementById('native-composer-input');
     if (ta && dom.boardFooter.dataset.draftKey === key) ta.value = '';
     showToast(t(getLocale(), 'toastFollowupSent', { name: workerName }), 'success');
     await loadState(true);
+    if (expectedGen !== contextGen || expectedCid !== state.boundConversationId) {
+      return;
+    }
     // Respect the user's latest scroll intent and active view: NEVER yank if user scrolled up or switched views while waiting!
     if (
       state.screen === 'home' &&
@@ -6863,7 +7038,9 @@ async function sendFollowupAction(planId, workerName, expectedConversationId = u
       syncJumpLatestPill();
     }
   } catch (err) {
-    showToast(t(getLocale(), 'toastFollowupFailed', { error: err?.message || err }), 'error');
+    if (expectedGen === contextGen && expectedCid === state.boundConversationId) {
+      showToast(t(getLocale(), 'toastFollowupFailed', { error: err?.message || err }), 'error');
+    }
   } finally {
     state.sendingFollowups.delete(key);
     patchFeedSubView(false);
@@ -6963,9 +7140,9 @@ async function saveSettingsPatch(patch, okMsgBuilder, animateModels = false) {
     const res = await callTool('codex_set_settings', args);
     if (res?.isError) throw new Error(res.content?.[0]?.text || 'Save failed');
 
-    // Guard against cross-session / cross-surface stale save responses & suppress stale toasts
+    // Guard against cross-session / cross-surface / A->B->A stale save responses & suppress stale toasts
     const currentCid = state.boundConversationId || null;
-    if (state.surface !== expectedSurface || currentCid !== expectedCid) {
+    if (saveToken !== activeSaveToken || state.surface !== expectedSurface || currentCid !== expectedCid) {
       return;
     }
 
@@ -7009,7 +7186,11 @@ async function saveSettingsPatch(patch, okMsgBuilder, animateModels = false) {
 
     if (refreshBoundSession) {
       await loadState(true);
-      if (state.surface !== expectedSurface || (state.boundConversationId || null) !== expectedCid) {
+      if (
+        saveToken !== activeSaveToken ||
+        state.surface !== expectedSurface ||
+        (state.boundConversationId || null) !== expectedCid
+      ) {
         return;
       }
     } else {
@@ -7024,7 +7205,7 @@ async function saveSettingsPatch(patch, okMsgBuilder, animateModels = false) {
     }
   } catch (err) {
     const currentCid = state.boundConversationId || null;
-    if (state.surface === expectedSurface && currentCid === expectedCid) {
+    if (saveToken === activeSaveToken && state.surface === expectedSurface && currentCid === expectedCid) {
       showToast(t(getLocale(), 'toastSaveFailed', { error: err?.message || err }), 'error');
     }
   } finally {
@@ -7192,6 +7373,7 @@ async function loadState(isSilent = false) {
   const requestGen = contextGen;
   dashboardLoadInFlight = true;
   inFlightLoadContextGen = requestGen;
+  let sidecarRetryDelayMs = null;
   const targetSidecarRev =
     state.pendingSidecarRev !== null ? state.pendingSidecarRev : state.lastSeenSidecarRev;
   const scopedArgs = buildScopedArgs();
@@ -7284,7 +7466,7 @@ async function loadState(isSilent = false) {
       state.pendingSidecarRev !== null &&
       state.pendingSidecarRev !== state.lastAppliedSidecarRev
     ) {
-      scheduleSidecarStateSync(100);
+      sidecarRetryDelayMs = 100;
     }
 
     // Instant open with local snapshot -> seamlessly upgrade to live RPC once background check finishes
@@ -7319,20 +7501,22 @@ async function loadState(isSilent = false) {
         state.pendingSidecarRev !== state.lastAppliedSidecarRev
       ) {
         state.sidecarRevRetryErrors = Math.min(state.sidecarRevRetryErrors + 1, 5);
-        const retryDelayMs = Math.min(10000, 1000 * Math.pow(2, state.sidecarRevRetryErrors - 1));
-        scheduleSidecarStateSync(retryDelayMs);
+        sidecarRetryDelayMs = Math.min(10000, 1000 * Math.pow(2, state.sidecarRevRetryErrors - 1));
       }
     }
   } finally {
     if (requestId === dashboardRequestId) {
       dashboardLoadInFlight = false;
+      if (sidecarRetryDelayMs !== null && requestGen === contextGen) {
+        scheduleSidecarStateSync(sidecarRetryDelayMs);
+      }
     }
   }
 }
 
 let lastPaneWakeAt = 0;
 function onPaneBecameVisible() {
-  if (!state.mounted || !state.hasLoadedOnce) return;
+  if (!state.mounted || state.loadingInitial) return;
   const now = Date.now();
   if (syncSidecarConversationIdFromHost()) {
     lastPaneWakeAt = now;

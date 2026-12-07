@@ -2110,9 +2110,19 @@ export class CodexSwarmStore {
       try {
         this.setConversationLatestPlan(cid, id);
       } catch (err) {
-        // V16: Roll back the newly written draft file if index update fails so no orphan draft remains
+        // V16 + D20: Roll back the newly written draft file under plan lock if index update
+        // fails, only unlinking when on-disk plan is still our unmodified draft.
         try {
-          fs.unlinkSync(planFilePath);
+          this.withPlanLock(id, () => {
+            const onDisk = this.getPlan(id);
+            if (
+              onDisk &&
+              onDisk.status === plan.status &&
+              onDisk.updatedAt === plan.updatedAt
+            ) {
+              fs.unlinkSync(planFilePath);
+            }
+          });
         } catch {
           // best-effort rollback
         }
@@ -2142,7 +2152,15 @@ export class CodexSwarmStore {
   }
 
   savePlan(plan) {
-    plan.updatedAt = new Date().toISOString();
+    const prevUpdatedAt = typeof plan.updatedAt === 'string' ? plan.updatedAt : '';
+    let nextUpdatedAt = new Date().toISOString();
+    if (prevUpdatedAt && nextUpdatedAt <= prevUpdatedAt) {
+      const prevMs = Date.parse(prevUpdatedAt);
+      if (Number.isFinite(prevMs)) {
+        nextUpdatedAt = new Date(prevMs + 1).toISOString();
+      }
+    }
+    plan.updatedAt = nextUpdatedAt;
     writeJsonAtomic(this.planPath(plan.id), plan);
     const cid = normalizeConversationId(plan?.conversationId);
     if (cid && plan?.id) {
@@ -2698,7 +2716,7 @@ export class CodexSwarmStore {
 
   armPlanAutoWake(
     planId,
-    { reason = 'launch', forceBump = false, nowMs = Date.now() } = {},
+    { reason = 'launch', forceBump = false, excludeWorkers = [], nowMs = Date.now() } = {},
   ) {
     return this.withPlanLock(planId, () => {
       const plan = this.getPlan(planId);
@@ -2716,6 +2734,11 @@ export class CodexSwarmStore {
         prev.notifiedWorkers && typeof prev.notifiedWorkers === 'object'
           ? { ...prev.notifiedWorkers }
           : {};
+      const excludeSet = new Set(
+        (Array.isArray(excludeWorkers) ? excludeWorkers : [])
+          .map((n) => String(n || '').trim())
+          .filter(Boolean),
+      );
 
       const workers = Array.isArray(plan.workers) ? plan.workers : [];
       const states = this.listWorkerStates(planId);
@@ -2747,16 +2770,35 @@ export class CodexSwarmStore {
           nextNotified = { ...prevNotified };
           for (const w of workers) {
             const sig = getWorkerWakeSignature(byName.get(w.name));
-            if (!sig) {
+            if (!sig || excludeSet.has(w.name)) {
               delete nextNotified[w.name];
             }
+          }
+          for (const wName of excludeSet) {
+            delete nextNotified[wName];
           }
         } else {
           // Post-settlement follow-up/retry: snapshot already-terminal siblings so only
           // the resumed/retried worker's completion/failure wakes the main agent.
           nextNotified = this.#snapshotTerminalWorkerSignatures(plan);
+          for (const wName of excludeSet) {
+            delete nextNotified[wName];
+          }
         }
       } else if (reason === 'manual_retry') {
+        const inFlightUntilMs = Date.parse(prev.inFlightUntil || '');
+        if (
+          prev.armed === true &&
+          prev.inFlightOwner &&
+          Number.isFinite(inFlightUntilMs) &&
+          inFlightUntilMs > nowMs
+        ) {
+          const err = new Error(
+            `Auto-wake delivery for plan "${planId}" is currently in flight (owner=${prev.inFlightOwner}).`,
+          );
+          err.code = 'AUTO_WAKE_IN_FLIGHT';
+          throw err;
+        }
         // Explicit user retry after exhausted wake retries: re-arm without re-notifying
         // already delivered signatures unless every worker is already marked notified.
         nextNotified = { ...prevNotified };
@@ -2948,6 +2990,7 @@ export class CodexSwarmStore {
       ownerId = '',
       deltaKey = '',
       allSettled = false,
+      notifiedWorkersPatch = null,
       leaseMs = 15_000,
       nowMs = Date.now(),
     } = {},
@@ -2967,6 +3010,17 @@ export class CodexSwarmStore {
       if (!allSettled && deltaKey && aw.suppressedDeltaKey === deltaKey) {
         return { claimed: false, reason: 'suppressed_delta', plan };
       }
+      const patchEntries =
+        notifiedWorkersPatch && typeof notifiedWorkersPatch === 'object'
+          ? Object.entries(notifiedWorkersPatch).filter(([, sig]) => Boolean(sig))
+          : [];
+      if (
+        patchEntries.length > 0 &&
+        (!allSettled || triggeredGen >= expectedGen) &&
+        patchEntries.every(([w, sig]) => aw.notifiedWorkers?.[w] === sig)
+      ) {
+        return { claimed: false, reason: 'already_notified', plan };
+      }
       const inFlightUntilMs = Date.parse(aw.inFlightUntil || '');
       if (
         aw.inFlightOwner &&
@@ -2984,6 +3038,44 @@ export class CodexSwarmStore {
       };
       const saved = this.savePlan(plan);
       return { claimed: true, reason: 'claimed', plan: saved };
+    });
+  }
+
+  renewPlanAutoWakeDelivery(
+    planId,
+    expectedGen,
+    ownerId,
+    { leaseMs = 15_000, nowMs = Date.now() } = {},
+  ) {
+    if (!ownerId) {
+      return { renewed: false, reason: 'missing_owner', plan: null };
+    }
+    return this.withPlanLock(planId, () => {
+      const plan = this.getPlan(planId);
+      if (
+        !plan ||
+        plan.status !== 'launched' ||
+        !plan.autoWake ||
+        typeof plan.autoWake !== 'object'
+      ) {
+        return { renewed: false, reason: 'not_armed', plan: plan || null };
+      }
+      const aw = plan.autoWake;
+      if (
+        aw.armed !== true ||
+        aw.generation !== expectedGen ||
+        aw.inFlightOwner !== ownerId
+      ) {
+        return { renewed: false, reason: 'not_owner_or_stale', plan };
+      }
+      plan.autoWake = {
+        ...aw,
+        inFlightUntil: new Date(
+          nowMs + Math.max(1000, Number(leaseMs) || 15_000),
+        ).toISOString(),
+      };
+      const saved = this.savePlan(plan);
+      return { renewed: true, reason: 'renewed', plan: saved };
     });
   }
 
@@ -3018,6 +3110,7 @@ export class CodexSwarmStore {
       notifiedWorkersPatch = null,
       allSettled = true,
       deltaKey = null,
+      ownerId = null,
     } = {},
   ) {
     return this.withPlanLock(planId, () => {
@@ -3086,6 +3179,8 @@ export class CodexSwarmStore {
         // the entire plan — suppress only that progress delta and keep armed=true so
         // subsequent worker changes / final settlement wake immediately once host recovers!
         const shouldDisarm = Boolean(exhausted && allSettled);
+        const canClearInFlight =
+          !ownerId || !prev.inFlightOwner || prev.inFlightOwner === ownerId;
         plan.autoWake = {
           ...prev,
           armed: !shouldDisarm,
@@ -3097,9 +3192,13 @@ export class CodexSwarmStore {
             exhausted && !allSettled
               ? cleanDeltaKey || 'progress'
               : prev.suppressedDeltaKey || null,
-          inFlightOwner: null,
-          inFlightUntil: null,
-          inFlightDeltaKey: null,
+          ...(canClearInFlight
+            ? {
+                inFlightOwner: null,
+                inFlightUntil: null,
+                inFlightDeltaKey: null,
+              }
+            : {}),
           ...(shouldDisarm
             ? { disarmedReason: 'max_retries_exceeded', disarmedAt: nowIso }
             : {}),
@@ -3154,6 +3253,7 @@ export class CodexSwarmStore {
       leaseMs = DEFAULT_LEASE_MS,
       mode = 'start',
       allowRetryFailed = false,
+      retryFailedMode = null,
       runId = null,
       activeTurnId = null,
       buildInitialState = null,
@@ -3211,7 +3311,12 @@ export class CodexSwarmStore {
           }
           if (existing) {
             const canRetryThisFailed =
-              allowRetryFailed && existing.status === 'failed';
+              retryFailedMode === 'no_thread'
+                ? existing.status === 'failed' && !existing.threadId
+                : Boolean(
+                    (retryFailedMode === 'explicit' || allowRetryFailed) &&
+                      existing.status === 'failed',
+                  );
             const alreadyRan =
               existing.status === 'running' ||
               existing.status === 'stopping' ||

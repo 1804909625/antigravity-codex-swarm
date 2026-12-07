@@ -12,12 +12,12 @@
 - **零点击自动绑定当前对话（`sidecars/codex_swarm_board`）**：
   - 由插件内置 Sidecar（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`）原生承载，通过 `/preload.js` 读取 `window.sidecar.conversationId` 实现 **零点击自动绑定当前对话**，无需手动挑选会话；
   - 支持 **`window.sidecar.ui.toggleConversation`** 跨会话一键跳转与 `toggleAuxPane` 侧栏文件预览；
-  - 与 MCP Server 通过共享模块 `src/data-dir.mjs` 统一解析同一份 `plugin_data/codex-swarm` 持久化数据目录，通过白名单受控的 `/api/tool` 进程内 MCP 桥接执行面板操作，并通过短连接 `/api/rev` 修订轮询实时同步状态变更（服务端同时提供受限 SSE `/api/events` 接口及零轮询自动唤醒），经磁盘持久化停止信号（`stopRequestedAt`）实现跨进程安全中止；
+  - 与 MCP Server 通过共享模块 `src/data-dir.mjs` 统一解析同一份 `plugin_data/codex-swarm` 持久化数据目录，通过白名单受控的 `/api/tool` 进程内 MCP 桥接执行面板操作，并通过短连接 `/api/rev` 修订轮询实时同步状态变更（服务端同时提供受限 SSE `/api/events` 接口，以及**协调器侧零轮询**自动唤醒——Sidecar 仅在存在已布防计划时执行条件式 2s 后台扫描），经磁盘持久化停止信号（`stopRequestedAt`）实现跨进程安全中止；
   - 也可在对话中通过 `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` 快捷打开，点击顶部 **`⚙ 设置`** 即可集中管理 Codex 实时配额、全局默认策略 / 本会话策略覆盖与资源回收。
 - **四视图零闪烁看板（暗色 / 亮色 WCAG AA `>= 4.5:1` 高对比主题 + 320px/420px 窄栏自适应 + 中英双语）**：
   - **`总览（Overview）`**：目标卡片、任务进度清单、子代理真实运行状态胶囊与团队网格，点击直达对应子代理；
   - **`实况流（Live Feed）`**：原生对话气泡流 + 紧凑原始日志双模式切换，完整还原 Codex 命令输出（单条命令输出上限 **8,000 字符**，按 UTF-8 / 码点边界安全首尾截断并显示总字节数，可展开查看 stdout/stderr）、思考过程、正文/GFM 表格（单条 `agent_message` 时间线事件上限 **12,000 字符**，单轮事件归档总负载按 UTF-8 字节受控于 **180 KiB** 预算内），并自动跟随最新消息滚动；切至单个子代理时底部提供 **`Enter` 发送 / `Shift+Enter` 换行** 的快捷追问输入框（调用 `codex_worker_send` 续接官方 `resumeThread()`）；
-  - **`子代理（Workers）`**：完整多轮对话记录（每轮 `prompt` 与最终答复 `response` 上限 **40,000 字符**）、可点击改动文件列表、卡片级单人停止按钮，点击成员卡片直达单成员实况流继续追问；
+  - **`子代理（Workers）`**：完整多轮对话记录（每轮 `prompt` 与最终答复 `response` 上限 **40,000 字符**）、可点击改动文件列表、卡片级单人停止按钮；点击成员卡片标题栏展开多轮详情，点击「打开独立对话窗口 / 追问」按钮进入单成员实况流继续追问；
   - **`关系图（Graph）`**：原生 SVG + 10 种动态蜜蜂头像组成的有机星型拓扑，支持拖拽与一键重排，悬浮/聚焦提示框自动钳制在画布边界内不裁切。
 
 ### 2. 按会话独立记忆（`conversations/<cid>.json`）与会话级策略覆盖

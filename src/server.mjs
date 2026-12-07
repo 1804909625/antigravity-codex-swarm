@@ -460,7 +460,13 @@ export function createCodexSwarmServer({
 
   function tryArmPlanAutoWake(
     planId,
-    { reason = 'launch', forceBump = false, settledNow = false, nowMs } = {},
+    {
+      reason = 'launch',
+      forceBump = false,
+      excludeWorkers = [],
+      settledNow = false,
+      nowMs,
+    } = {},
   ) {
     if (settledNow) {
       return { autoWakeAvailable: false, armed: false, armError: null };
@@ -470,7 +476,12 @@ export function createCodexSwarmServer({
     let armedPlan = null;
     let armError = null;
     try {
-      armedPlan = store.armPlanAutoWake(planId, { reason, forceBump, nowMs: ts });
+      armedPlan = store.armPlanAutoWake(planId, {
+        reason,
+        forceBump,
+        excludeWorkers,
+        nowMs: ts,
+      });
     } catch (err) {
       armError = err?.message || String(err);
       console.error(
@@ -883,14 +894,19 @@ export function createCodexSwarmServer({
               getCachedWorkerStates(scoped.activePlan.id),
             )
           : [];
-        const reclaimStats = reclaimer.computeStatsForPlans(
+        const rawReclaimStats = reclaimer.computeStatsForPlans(
           scoped.activePlan ? [scoped.activePlan] : [],
           {
             protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
             getWorkerStates: getCachedWorkerStates,
-            scope: 'conversation',
+            scope: 'plan',
           },
         );
+        const reclaimStats = {
+          ...rawReclaimStats,
+          scope: 'plan',
+          scopedPlanId: scoped.activePlan?.id || null,
+        };
         return {
           surface: 'aux_pane',
           boundConversationId: null,
@@ -2142,18 +2158,33 @@ export function createCodexSwarmServer({
             args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== null
               ? String(args.expectedUpdatedAt).trim()
               : '';
-          // V9: Enforce expectedUpdatedAt optimistic concurrency guard across ALL decisions
+          const cleanNote = String(args.note || '').trim();
+          const existingNoteForDecision =
+            args.decision === 'revise'
+              ? String(existing.revisionNote || '').trim()
+              : String(existing.approvalNote || '').trim();
+          // V9 + D15: Enforce expectedUpdatedAt optimistic concurrency guard across ALL decisions
           // (approve, revise, cancel) whenever supplied by the caller.
+          // Only treat matching status as idempotent when cleanNote will NOT overwrite an existing
+          // note; allow valid cancel on an unlaunched approved plan when expectedUpdatedAt matches.
+          const noteMatchesOrEmpty =
+            !cleanNote ||
+            cleanNote === existingNoteForDecision ||
+            (args.decision === 'approve' && existing.status === 'launched');
           const decisionAlreadyMatchesStatus =
-            (args.decision === 'approve' &&
+            noteMatchesOrEmpty &&
+            ((args.decision === 'approve' &&
               (existing.status === 'approved' || existing.status === 'launched')) ||
-            (args.decision === 'cancel' && existing.status === 'cancelled') ||
-            (args.decision === 'revise' && existing.status === 'revision_requested');
+              (args.decision === 'cancel' && existing.status === 'cancelled') ||
+              (args.decision === 'revise' && existing.status === 'revision_requested'));
+          const allowedExpectedStatus =
+            existing.status === 'awaiting_approval' ||
+            (args.decision === 'cancel' && existing.status === 'approved');
           if (
             expectedUpdatedAt &&
             !decisionAlreadyMatchesStatus &&
             ((existing.updatedAt && existing.updatedAt !== expectedUpdatedAt) ||
-              existing.status !== 'awaiting_approval')
+              !allowedExpectedStatus)
           ) {
             return {
               errorResponse: {
@@ -2254,14 +2285,21 @@ export function createCodexSwarmServer({
         try {
           launched = runner.startPlan(updated.id);
         } catch (err) {
-          // V12: Surface authoritative updated plan + approvedNotLaunched so the card can offer Retry Launch
+          // V12 + D14: Re-read authoritative disk plan so partial launches that already
+          // transitioned to 'launched' do not misreport approvedNotLaunched=true.
+          let latestPlan = updated;
+          try {
+            latestPlan = store.getPlan(updated.id) || updated;
+          } catch {
+            latestPlan = updated;
+          }
           return {
             isError: true,
             content: [{ type: 'text', text: err.message }],
             structuredContent: {
               errorCode: err?.code || 'LAUNCH_FAILED',
-              plan: updated,
-              approvedNotLaunched: updated.status === 'approved',
+              plan: latestPlan,
+              approvedNotLaunched: latestPlan.status === 'approved',
             },
           };
         }
@@ -2360,6 +2398,7 @@ export function createCodexSwarmServer({
       const { autoWakeAvailable, armError } = tryArmPlanAutoWake(launched.plan.id, {
         reason: hasRetried ? 'retry_failed' : 'launch',
         forceBump: hasRetried,
+        excludeWorkers: hasRetried ? launched.retriedWorkers : [],
         settledNow,
       });
       const armErrSuffix = armError ? `; registration failed: ${armError}` : '';
@@ -2460,26 +2499,28 @@ export function createCodexSwarmServer({
         }
       }
 
+      const { snapshotStates: _omitSnapshotStates, ...publicResult } = result;
+
       const activeList =
-        Array.isArray(result.activeWorkers) && result.activeWorkers.length > 0
-          ? result.activeWorkers.join(', ')
+        Array.isArray(publicResult.activeWorkers) && publicResult.activeWorkers.length > 0
+          ? publicResult.activeWorkers.join(', ')
           : 'none';
-      const header = result.settled
-        ? `Plan \`${result.planId}\` settled (all workers finished).`
-        : result.timedOut
+      const header = publicResult.settled
+        ? `Plan \`${publicResult.planId}\` settled (all workers finished).`
+        : publicResult.timedOut
           ? `Wait timed out after ${Math.min(45, Math.max(1, Number(args.timeoutSec) || 45))}s; still running: ${activeList}. Call \`codex_swarm_wait\` again to continue waiting.`
-          : result.triggeredBy
-            ? `Worker \`${result.triggeredBy}\` settled (${result.triggeredStatus}); still running: ${activeList}.`
-            : `Plan \`${result.planId}\` is not settled (planStatus=${result.planStatus}); active workers: ${activeList}.`;
+          : publicResult.triggeredBy
+            ? `Worker \`${publicResult.triggeredBy}\` settled (${publicResult.triggeredStatus}); still running: ${activeList}.`
+            : `Plan \`${publicResult.planId}\` is not settled (planStatus=${publicResult.planStatus}); active workers: ${activeList}.`;
 
       return {
         content: [
           {
             type: 'text',
-            text: formatWorkersSummaryText(header, result.workers),
+            text: formatWorkersSummaryText(header, publicResult.workers),
           },
         ],
-        structuredContent: result,
+        structuredContent: publicResult,
       };
     },
   );
@@ -2532,6 +2573,7 @@ export function createCodexSwarmServer({
         const wakeRes = tryArmPlanAutoWake(args.planId, {
           reason: 'followup',
           forceBump: true,
+          excludeWorkers: [args.workerName],
         });
         autoWakeAvailable = wakeRes.autoWakeAvailable;
         armError = wakeRes.armError;
@@ -2618,13 +2660,29 @@ export function createCodexSwarmServer({
         // When stopped by the user from Sidecar UI (isSidecarBridge === true), keep armed
         // so Sidecar auto-wakes the main agent once with the cancelled state change.
         try {
-          const stoppedNames = (Array.isArray(res?.stopped) ? res.stopped : [])
-            .map((s) => s?.workerName)
-            .filter(Boolean);
+          const TERMINAL_STOP_STATUSES = new Set([
+            'cancelled',
+            'completed',
+            'failed',
+            'interrupted',
+          ]);
+          const terminalEntries = (Array.isArray(res?.stopped) ? res.stopped : []).filter(
+            (s) => s?.workerName && !s.timedOut && TERMINAL_STOP_STATUSES.has(s.status),
+          );
+          const stoppedNames = terminalEntries.map((s) => s.workerName);
+          const hasStateSnapshots = terminalEntries.some((s) =>
+            Object.prototype.hasOwnProperty.call(s, 'state'),
+          );
+          const snapshotStates = hasStateSnapshots
+            ? terminalEntries
+                .map((s) => s.state)
+                .filter((st) => st && typeof st === 'object' && st.workerName)
+            : null;
           if (stoppedNames.length > 0) {
             store.markPlanAutoWakeWorkersNotified(args.planId, stoppedNames, {
               disarmIfSettled: true,
               disarmReason: 'stopped_by_coordinator',
+              ...(snapshotStates ? { snapshotStates } : {}),
               nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
             });
           }
@@ -2765,13 +2823,23 @@ export function createCodexSwarmServer({
           .optional()
           .describe('Optional conversationId to scope reclamation strictly to plans in that conversation'),
         scope: z
-          .enum(['conversation', 'global'])
+          .enum(['conversation', 'plan', 'global'])
           .optional()
-          .describe('Optional explicit scope override ("conversation" restricts to the bound conversation; "global" sweeps across all conversations)'),
+          .describe('Optional explicit scope override ("conversation" restricts to the bound conversation; "plan" restricts to planId; "global" sweeps across all conversations)'),
         protectPlanId: z
           .string()
           .optional()
           .describe('Optional currently viewed planId to keep in history while reclaiming its sessions/worktrees'),
+        confirmedDirtyTargets: z
+          .array(
+            z.object({
+              planId: z.string(),
+              workerName: z.string(),
+              worktreePath: z.string(),
+            }),
+          )
+          .optional()
+          .describe('Optional explicit list of confirmed dirty worktree targets to force-delete when dirtyWorktreesOnly is true'),
       },
     },
     async (args = {}, extra) => {
@@ -2825,14 +2893,22 @@ export function createCodexSwarmServer({
       }
 
       const cid = extractConversationId(args, extra);
-      const useConversationScope =
-        args.scope === 'conversation' ||
-        (args.scope !== 'global' && (isSidecarBridge || Boolean(cid)));
       const protectedPlanIds = args.protectPlanId ? [args.protectPlanId] : [];
       const requestedPlanIds = Array.isArray(args.planIds)
         ? args.planIds.map((id) => String(id || '').trim()).filter(Boolean)
         : null;
       const requestedPlanId = String(args.planId || '').trim() || null;
+
+      const usePlanScopeWithoutCid =
+        !cid &&
+        args.scope !== 'global' &&
+        args.scope !== 'conversation' &&
+        Boolean(requestedPlanId);
+      const useConversationScope =
+        !usePlanScopeWithoutCid &&
+        (args.scope === 'conversation' ||
+          args.scope === 'plan' ||
+          (args.scope !== 'global' && (isSidecarBridge || Boolean(cid))));
 
       let effectivePlanId = requestedPlanId;
       let effectivePlanIds = requestedPlanIds;
@@ -2852,6 +2928,9 @@ export function createCodexSwarmServer({
           forceAllFinished: Boolean(args.forceAllFinished),
           forceDirtyWorktrees: Boolean(args.forceDirtyWorktrees),
           dirtyWorktreesOnly: Boolean(args.dirtyWorktreesOnly),
+          confirmedDirtyTargets: Array.isArray(args.confirmedDirtyTargets)
+            ? args.confirmedDirtyTargets
+            : null,
           planId: effectivePlanId,
           planIds: effectivePlanIds,
           scopedPlanIds: effectiveScopedPlanIds,
@@ -2865,12 +2944,31 @@ export function createCodexSwarmServer({
           ...(err?.code ? { structuredContent: { errorCode: err.code } } : {}),
         };
       }
-      const reclaimStats = useConversationScope
-        ? reclaimer.computeStatsForPlans(
-            cid ? store.listPlansForConversation(cid, 0) : [],
-            { protectedPlanIds, scope: 'conversation' },
-          )
-        : reclaimer.getReclaimStats({ protectedPlanIds });
+      let reclaimStats;
+      if (useConversationScope) {
+        reclaimStats = reclaimer.computeStatsForPlans(
+          cid ? store.listPlansForConversation(cid, 0) : [],
+          { protectedPlanIds, scope: 'conversation' },
+        );
+      } else if (usePlanScopeWithoutCid) {
+        let scopedPlan = null;
+        try {
+          scopedPlan = store.getPlan(requestedPlanId);
+        } catch {
+          scopedPlan = null;
+        }
+        const rawPlanStats = reclaimer.computeStatsForPlans(
+          scopedPlan ? [scopedPlan] : [],
+          { protectedPlanIds, scope: 'plan' },
+        );
+        reclaimStats = {
+          ...rawPlanStats,
+          scope: 'plan',
+          scopedPlanId: scopedPlan?.id || requestedPlanId,
+        };
+      } else {
+        reclaimStats = reclaimer.getReclaimStats({ protectedPlanIds });
+      }
 
       if (result.skipped) {
         return {
@@ -3022,15 +3120,23 @@ export function createCodexSwarmServer({
       },
     },
     async (args, extra) => {
+      const cleanPlanId = String(args.planId || '').trim();
+      if (!cleanPlanId) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'Plan ID is required to retry auto-wake.' }],
+          structuredContent: { errorCode: 'PLAN_NOT_FOUND' },
+        };
+      }
       const cid = extractConversationId(args, extra);
       const { activePlan: plan } = resolveScopedPlan({
-        planId: args.planId,
+        planId: cleanPlanId,
         conversationId: cid,
       });
       if (!plan) {
         return {
           isError: true,
-          content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
+          content: [{ type: 'text', text: `Plan "${cleanPlanId}" not found.` }],
           structuredContent: { errorCode: 'PLAN_NOT_FOUND' },
         };
       }
@@ -3059,11 +3165,78 @@ export function createCodexSwarmServer({
         };
       }
       const nowMs = typeof nowFn === 'function' ? nowFn() : Date.now();
-      const updated = store.armPlanAutoWake(plan.id, {
-        reason: 'manual_retry',
-        forceBump: true,
-        nowMs,
-      });
+      const aw =
+        plan.autoWake && typeof plan.autoWake === 'object' ? plan.autoWake : null;
+      const inFlightUntilMs = Date.parse(aw?.inFlightUntil || '');
+      if (
+        aw?.inFlightOwner &&
+        Number.isFinite(inFlightUntilMs) &&
+        inFlightUntilMs > nowMs
+      ) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `Auto-wake delivery for plan "${plan.id}" is already in flight.`,
+            },
+          ],
+          structuredContent: {
+            errorCode: 'AUTO_WAKE_IN_FLIGHT',
+            planId: plan.id,
+          },
+        };
+      }
+      const notRetryable =
+        !aw ||
+        aw.disarmedReason === 'sent' ||
+        (aw.armed !== true &&
+          aw.disarmedReason !== 'max_retries_exceeded' &&
+          !aw.lastError) ||
+        (aw.armed === true &&
+          !aw.lastError &&
+          !aw.suppressedDeltaKey &&
+          (aw.attempts || 0) === 0);
+      if (notRetryable) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `Auto-wake for plan "${plan.id}" is not in a failed or retryable state.`,
+            },
+          ],
+          structuredContent: {
+            errorCode: 'AUTO_WAKE_NOT_RETRYABLE',
+            planId: plan.id,
+          },
+        };
+      }
+
+      let updated;
+      try {
+        updated = store.armPlanAutoWake(plan.id, {
+          reason: 'manual_retry',
+          forceBump: true,
+          nowMs,
+        });
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || String(err) }],
+          structuredContent: {
+            errorCode: err?.code || 'AUTO_WAKE_RETRY_FAILED',
+            planId: plan.id,
+          },
+        };
+      }
+      if (!updated) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Plan "${cleanPlanId}" not found.` }],
+          structuredContent: { errorCode: 'PLAN_NOT_FOUND' },
+        };
+      }
       const autoWakeStatus = buildAutoWakeSummary(updated);
       return {
         content: [
