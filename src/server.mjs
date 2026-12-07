@@ -2912,10 +2912,8 @@ async function main() {
   };
   process.on('SIGINT', handleShutdown);
   process.on('SIGTERM', handleShutdown);
-  process.stdin.on('end', () => {
-    reclaimer.stopScheduler();
-    runner.shutdownAll().catch(() => {});
-  });
+  process.stdin.on('end', handleShutdown);
+  process.stdin.on('close', handleShutdown);
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

@@ -449,7 +449,8 @@ export function syncPlugin({
     // once every .mjs/.js/.html asset is already atomically in place.
     const publishPriority = (relPath) => {
       if (relPath === 'plugin.json') return 2;
-      if (relPath.endsWith('/sidecar.json') || relPath === 'sidecar.json') return 3;
+      if (relPath === 'mcp_config.json') return 3;
+      if (relPath.endsWith('/sidecar.json') || relPath === 'sidecar.json') return 4;
       return 1;
     };
     const publishOrder = [...stagedItems].sort(

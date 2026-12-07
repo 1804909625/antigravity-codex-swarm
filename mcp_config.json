@@ -5,7 +5,8 @@
       "args": [
         "${PLUGIN_ROOT}/src/server.mjs",
         "--data-dir=${PLUGIN_DATA}",
-        "--plugin-root=${PLUGIN_ROOT}"
+        "--plugin-root=${PLUGIN_ROOT}",
+        "--plugin-version=2.7.3"
       ],
       "tools": {
         "codex_list_models": {
