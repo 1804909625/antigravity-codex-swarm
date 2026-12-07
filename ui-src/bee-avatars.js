@@ -58,27 +58,35 @@ export function renderQueenBeeLogo(sizePx = 24) {
 </svg>`;
 }
 
-export function buildSpeciesBeeSvg({
-  pose = 'side-right',
-  abdTop,
-  abdMid,
-  abdBot,
-  stripe = '#1e1710',
-  tailTint = null,
-  thoraxTop,
-  thoraxBot,
-  headColor = '#3a3028',
-  headRim = '#e8c98e',
-  wingTint = '#eef2ff',
-  wingVein = '#c4d0ff',
-  pollen = null,
-  crown = false,
-  pitchDeg = 0,
-}) {
+export function buildSpeciesBeeSvg(
+  {
+    pose = 'side-right',
+    abdTop,
+    abdMid,
+    abdBot,
+    stripe = '#1e1710',
+    tailTint = null,
+    thoraxTop,
+    thoraxBot,
+    headColor = '#3a3028',
+    headRim = '#e8c98e',
+    wingTint = '#eef2ff',
+    wingVein = '#c4d0ff',
+    pollen = null,
+    crown = false,
+    pitchDeg = 0,
+  },
+  normStatus = '',
+) {
   const uid = `sb${++_beeUid}`;
+  const statusAttr = normStatus ? ` data-status="${normStatus}"` : '';
+  const stoppingRing =
+    normStatus === 'stopping'
+      ? '<circle class="bee-stop-ring" cx="24" cy="24" r="21.5" fill="none" stroke="var(--saffron, #ffb829)" stroke-width="1.8" stroke-dasharray="5 4" opacity="0.92" />'
+      : '';
 
   if (pose === 'front-34') {
-    return `<svg viewBox="0 0 48 48" aria-hidden="true">
+    return `<svg viewBox="0 0 48 48" aria-hidden="true"${statusAttr}>
   <defs>
     <radialGradient id="${uid}-abd" cx="42%" cy="28%" r="72%">
       <stop offset="0%" stop-color="${abdTop}" />
@@ -98,6 +106,7 @@ export function buildSpeciesBeeSvg({
       <ellipse cx="27" cy="28.5" rx="11.2" ry="9.2" />
     </clipPath>
   </defs>
+  ${stoppingRing}
   <g class="bee-rig" transform="rotate(${pitchDeg} 24 24)">
     <path class="bee-w2" d="M23 19 C16.5 8, 9 8.5, 11.5 15.5 C13.2 20, 19 21, 23 20.2 Z" fill="url(#${uid}-wg)" stroke="${wingVein}" stroke-width="1" />
     <path class="bee-wf-r" d="M25.2 18.5 C32.8 7.5, 41 9, 38.2 16 C36 20.4, 29.8 21, 25.2 20.2 Z" fill="url(#${uid}-wg)" stroke="${wingVein}" stroke-width="1" />
@@ -136,7 +145,7 @@ export function buildSpeciesBeeSvg({
   const thxRx = isBumble ? 8.2 : 7.0;
   const thxRy = isBumble ? 7.6 : 6.4;
 
-  return `<svg viewBox="0 0 48 48" aria-hidden="true">
+  return `<svg viewBox="0 0 48 48" aria-hidden="true"${statusAttr}>
   <defs>
     <linearGradient id="${uid}-abd" x1="0%" y1="0%" x2="0%" y2="100%">
       <stop offset="0%" stop-color="${abdTop}" />
@@ -156,6 +165,7 @@ export function buildSpeciesBeeSvg({
       <ellipse cx="16.8" cy="27.8" rx="${abdRx}" ry="${abdRy}" transform="rotate(-10 16.8 27.8)" />
     </clipPath>
   </defs>
+  ${stoppingRing}
   <g transform="${flipTransform}">
     <g class="bee-rig" transform="rotate(${pitchDeg} 24 24)">
       <g class="bee-w2">
@@ -229,7 +239,8 @@ export const COORDINATOR_BEE_CFG = Object.freeze({
 });
 
 export function normalizeAvatarStatus(status) {
-  if (status === 'running' || status === 'launched' || status === 'stopping') return 'running';
+  if (status === 'stopping') return 'stopping';
+  if (status === 'running' || status === 'launched') return 'running';
   if (status === 'completed' || status === 'waiting') return 'completed';
   if (status === 'failed') return 'failed';
   if (status === 'interrupted' || status === 'cancelled') return 'interrupted';
@@ -252,7 +263,8 @@ export function getWorkerAvatar(workerName, planWorkers = []) {
 
 export function renderAvatarBadge(presetOrCfg, sizePx = 34, status = 'running', customClass = '') {
   const cfg = presetOrCfg?.cfg || presetOrCfg || AVATAR_PRESETS[0].cfg;
-  const svg = buildSpeciesBeeSvg(cfg);
-  const stCls = customClass || `st-${normalizeAvatarStatus(status)}`;
-  return `<span class="av-shell ${stCls}" style="width:${sizePx}px;height:${sizePx}px;">${svg}</span>`;
+  const normStatus = normalizeAvatarStatus(status);
+  const svg = buildSpeciesBeeSvg(cfg, normStatus);
+  const stCls = customClass || `st-${normStatus}`;
+  return `<span class="av-shell ${stCls}" data-status="${normStatus}" style="width:${sizePx}px;height:${sizePx}px;">${svg}</span>`;
 }

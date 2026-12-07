@@ -206,11 +206,18 @@ test('v2.6 UI (global): lands on Global Console with quota/plans/policy, inline 
   });
   assert.deepEqual(duplicateIds, [], 'DOM must never contain duplicate element IDs');
 
-  // 2. Emergency stop button appears on running plan and sends codex_worker_stop without drilling into detail
+  // 2. Emergency stop button appears on running plan and requires two-step inline confirmation (v2.6.1 P1-3)
   const stopBtn = frame.locator('button[data-stop-plan="plan-running"]');
   assert.equal(await stopBtn.isVisible(), true);
   assert.equal(await frame.locator('button[data-stop-plan="plan-alpha"]').count(), 0);
   await stopBtn.click();
+  await frame.locator('.gc-stop-confirm[data-stop-confirm-plan="plan-running"]').waitFor({ state: 'visible' });
+  assert.deepEqual(
+    calls.filter(c => c.name === 'codex_worker_stop'),
+    [],
+    'single click on Global Console Stop must arm confirmation without calling codex_worker_stop',
+  );
+  await frame.locator('button[data-stop-plan-confirm="plan-running"]').click();
   await frame.locator('button[data-stop-plan="plan-running"]').waitFor({ state: 'detached' });
   assert.deepEqual(
     calls.filter(c => c.name === 'codex_worker_stop').map(c => c.arguments),
@@ -555,12 +562,12 @@ test('v2.6 UI (aux_pane settings): scope toggle (跟随全局默认 / 仅本会�
   await frame.locator('#btn-open-settings').click();
   await frame.locator('#settings-scope-bar').waitFor({ state: 'visible' });
 
-  // Initially inheriting global: "跟随全局默认" active, "恢复默认" hidden
-  assert.ok((await frame.locator('#btn-scope-global').textContent()).includes('跟随全局默认'));
-  assert.ok((await frame.locator('#btn-scope-conversation').textContent()).includes('仅本会话生效'));
+  // Initially inheriting global: "编辑全局默认" / "编辑本会话覆盖", "恢复默认" hidden
+  assert.ok((await frame.locator('#btn-scope-global').textContent()).includes('编辑全局默认'));
+  assert.ok((await frame.locator('#btn-scope-conversation').textContent()).includes('编辑本会话覆盖'));
   assert.equal(await frame.locator('#btn-reset-conv-overrides').isVisible(), false);
 
-  // Switch to conversation scope ("仅本会话生效") and edit approval mode + model/effort
+  // Switch to conversation scope ("编辑本会话覆盖") and edit approval mode + model/effort
   await frame.locator('#btn-scope-conversation').click();
   await frame.locator('#btn-approval-auto').click();
   await frame.locator('#btn-reset-conv-overrides').waitFor({ state: 'visible' });
@@ -569,12 +576,14 @@ test('v2.6 UI (aux_pane settings): scope toggle (跟随全局默认 / 仅本会�
   await frame.locator('[data-model-slug="gpt-b"] [data-effort="low"]').click();
   await frame.locator('[data-model-slug="gpt-b"] [data-effort="low"].active').waitFor();
 
-  // Click "恢复默认" to clear conversation overrides
+  // Click "恢复默认" -> opens two-step inline confirmation (#scope-reset-confirm), confirm via #btn-reset-conv-confirm
   await frame.locator('#btn-reset-conv-overrides').click();
+  await frame.locator('#scope-reset-confirm').waitFor({ state: 'visible' });
+  await frame.locator('#btn-reset-conv-confirm').click();
   await frame.locator('#btn-reset-conv-overrides').waitFor({ state: 'hidden' });
   await frame.locator('#btn-approval-confirm.active-ok').waitFor();
 
-  // Switch back to Global scope ("跟随全局默认") and save -> must OMIT `scope` for backward compat
+  // Switch back to Global scope ("编辑全局默认") and save -> must OMIT `scope` for backward compat
   await frame.locator('#btn-scope-global').click();
   await frame.locator('#btn-approval-auto').click();
   await frame.locator('#btn-approval-auto.active-ok').waitFor();
@@ -861,12 +870,16 @@ test('v2.6 P1-2/3/4 UI: cross-session late save/reset discarded, stale loadState
   overrides['conv-B'] = { defaultCodexModel: 'gpt-b' };
   await notify('ui/notifications/tool-result', { structuredContent: { conversationId: 'conv-A', explicitTab: 'models' }, content: [] });
   await frame.locator('#home-title').filter({ hasText: 'Plan conv-A' }).waitFor({ state: 'attached' });
+  await frame.locator('#btn-scope-conversation').click();
   await frame.locator('#btn-reset-conv-overrides').waitFor({ state: 'visible' });
   const resetAGate = setGate('codex_set_settings', 'conv-A', 'reset-A');
   await frame.locator('#btn-reset-conv-overrides').click();
+  await frame.locator('#scope-reset-confirm').waitFor({ state: 'visible' });
+  await frame.locator('#btn-reset-conv-confirm').click();
   await resetAGate.entered;
   await notify('ui/notifications/tool-result', { structuredContent: { conversationId: 'conv-B', explicitTab: 'models' }, content: [] });
   await frame.locator('#home-title').filter({ hasText: 'Plan conv-B' }).waitFor({ state: 'attached' });
+  await frame.locator('#btn-scope-conversation').click();
   await frame.locator('#btn-reset-conv-overrides').waitFor({ state: 'visible' });
   await resetAGate.deliver();
   assert.equal(await frame.locator('#btn-reset-conv-overrides').isVisible(), true,
@@ -889,6 +902,7 @@ test('v2.6 P1-2/3/4 UI: cross-session late save/reset discarded, stale loadState
   // P1-4: Global setting save while bound to overridden conv-B preserves local override & re-fetches merged view
   await notify('ui/notifications/tool-result', { structuredContent: { conversationId: 'conv-B', explicitTab: 'models' }, content: [] });
   await frame.locator('#home-title').filter({ hasText: 'Plan conv-B' }).waitFor({ state: 'attached' });
+  await frame.locator('#btn-scope-conversation').click();
   await frame.locator('#btn-reset-conv-overrides').waitFor({ state: 'visible' });
   await frame.locator('#btn-scope-global').click();
   await frame.locator('#btn-approval-auto').click();
@@ -1063,7 +1077,10 @@ test('v2.6 P1-7 UI: polling survives transient error while stopping and polls la
     { timeout: 5_000 },
   );
   await hostStopping.frame.waitForFunction(
-    () => (document.getElementById('home-run-badge-text')?.textContent || '').trim() === 'Ready',
+    () => {
+      const txt = (document.getElementById('home-run-badge-text')?.textContent || '').trim();
+      return txt !== '' && txt !== 'Stopping' && txt !== 'Running' && txt !== 'Ready';
+    },
     undefined,
     { timeout: 12_000 },
   );

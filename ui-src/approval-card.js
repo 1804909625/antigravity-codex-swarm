@@ -4,15 +4,16 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { renderQueenBeeLogo } from './bee-avatars.js';
-import { normalizeLocale, t } from './i18n.js';
+import { normalizeLocale, t, tPlural } from './i18n.js';
 import {
   applyThemeToDocument,
   bindRosterInputs,
   escapeHtml,
+  normalizePlanStatus,
   renderRosterEditorRows,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm Approval', version: '2.6.0' }, {});
+const app = new App({ name: 'Codex Swarm Approval', version: '2.6.1' }, {});
 
 const state = {
   planId: null,
@@ -31,11 +32,14 @@ const state = {
   saveInFlight: false,
   savePromise: null,
   queuedSave: false,
+  draftSaveGen: 0,
   lastRenderedStatus: null,
   renderedUpdatedAt: null,
   rejectOpen: false,
   rejectDraft: '',
   submitting: null, // null | 'approve' | 'reject'
+  notifyState: 'idle', // 'idle' | 'sending' | 'sent' | 'failed'
+  pendingNotifyMessage: '',
   actionError: '',
   loadError: '',
 };
@@ -145,7 +149,7 @@ function updateSyncNoteDom() {
 }
 
 async function persistDraftNow() {
-  if (isPinnedPlanUnavailable()) return false;
+  if (isPinnedPlanUnavailable() || state.submitting === 'reject') return false;
   const plan = getMatchedPlan();
   if (!plan || plan.status !== 'awaiting_approval') return true;
   if (state.debounceTimer) {
@@ -153,15 +157,23 @@ async function persistDraftNow() {
     state.debounceTimer = null;
   }
   if (state.saveInFlight) {
+    if (state.submitting === 'reject') return false;
     state.queuedSave = true;
     if (state.savePromise) await state.savePromise;
     return state.syncStatus !== 'error';
   }
 
+  const myGen = state.draftSaveGen;
   state.saveInFlight = true;
   state.dirty = false;
   state.syncStatus = 'saving';
   updateSyncNoteDom();
+
+  const isStaleDraftSave = () =>
+    myGen !== state.draftSaveGen ||
+    state.submitting === 'reject' ||
+    isPinnedPlanUnavailable() ||
+    state.dashboard?.activePlan?.status !== 'awaiting_approval';
 
   let ok = true;
   const run = (async () => {
@@ -173,6 +185,10 @@ async function persistDraftNow() {
           workers: state.draftWorkers,
         },
       });
+      if (isStaleDraftSave()) {
+        ok = false;
+        return false;
+      }
       if (res?.isError) {
         throw new Error(res.content?.[0]?.text || 'Update failed');
       }
@@ -187,16 +203,22 @@ async function persistDraftNow() {
       state.syncError = '';
     } catch (err) {
       ok = false;
-      state.dirty = true; // A failed autosave must still be flushed before launch.
-      state.syncStatus = 'error';
-      state.syncError = err?.message || String(err);
+      if (!isStaleDraftSave()) {
+        state.dirty = true; // A failed autosave must still be flushed before launch.
+        state.syncStatus = 'error';
+        state.syncError = err?.message || String(err);
+      }
     } finally {
       state.saveInFlight = false;
       state.savePromise = null;
-      updateSyncNoteDom();
-      if (state.queuedSave) {
+      if (isStaleDraftSave()) {
         state.queuedSave = false;
-        ok = await persistDraftNow();
+      } else {
+        updateSyncNoteDom();
+        if (state.queuedSave) {
+          state.queuedSave = false;
+          ok = await persistDraftNow();
+        }
       }
     }
     return ok;
@@ -207,6 +229,7 @@ async function persistDraftNow() {
 }
 
 function scheduleDebouncedSave() {
+  if (state.submitting || getMatchedPlan()?.status !== 'awaiting_approval') return;
   state.dirty = true;
   if (state.debounceTimer) clearTimeout(state.debounceTimer);
   state.debounceTimer = setTimeout(() => {
@@ -362,11 +385,24 @@ async function refresh(planId = state.planId, isBackground = false) {
         clearTimeout(state.debounceTimer);
         state.debounceTimer = null;
       }
+      state.draftSaveGen++;
+      state.queuedSave = false;
+      state.dirty = false;
       state.renderedUpdatedAt = null;
       state.rejectOpen = false;
       state.submitting = null;
       render();
       return;
+    }
+
+    if (nextPlan?.status !== 'awaiting_approval') {
+      if (state.debounceTimer) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
+      state.draftSaveGen++;
+      state.queuedSave = false;
+      state.dirty = false;
     }
 
     if (!isBackground || statusChanged || revisionChanged) {
@@ -397,7 +433,7 @@ async function refresh(planId = state.planId, isBackground = false) {
   }
 }
 
-async function wakeConversation(text) {
+async function notifyHost(text) {
   const clean = String(text || '').trim();
   if (!clean) return false;
   try {
@@ -407,10 +443,21 @@ async function wakeConversation(text) {
       role: 'user',
       content: [{ type: 'text', text: clean }],
     });
-    return !res?.isError;
+    return Boolean(res !== null && !res?.isError);
   } catch {
     return false;
   }
+}
+
+async function handleRetryNotify() {
+  if (!state.pendingNotifyMessage || state.notifyState === 'sending') return;
+  const planId = state.planId;
+  state.notifyState = 'sending';
+  render();
+  const delivered = await notifyHost(state.pendingNotifyMessage);
+  if (state.planId && planId && state.planId !== planId) return;
+  state.notifyState = delivered ? 'sent' : 'failed';
+  render();
 }
 
 async function handleApproveAndLaunch() {
@@ -432,6 +479,14 @@ async function handleApproveAndLaunch() {
         throw new Error(state.syncError || 'Failed to save roster edits');
       }
     }
+
+    // Invalidate any stale autosave race once we commit to approval
+    if (state.debounceTimer) {
+      clearTimeout(state.debounceTimer);
+      state.debounceTimer = null;
+    }
+    state.draftSaveGen++;
+    state.queuedSave = false;
 
     // 2. Approve and immediately launch all Codex workers (<1s non-blocking)
     const approveArgs = {
@@ -496,7 +551,7 @@ async function handleApproveAndLaunch() {
     render();
 
     // 3. Wake up Coordinator in the owning conversation to open monitor & wait for workers
-    await wakeConversation(t(getLocale(), 'cardWakeMsgApproved', { planId: plan.id }));
+    await notifyHost(t(getLocale(), 'cardWakeMsgApproved', { planId: plan.id }));
   } catch (err) {
     state.submitting = null;
     state.actionError = t(loc, 'cardActionError', { error: err?.message || String(err) });
@@ -547,6 +602,16 @@ async function handleRejectOrRevise() {
   const loc = getLocale();
   const feedback = String(state.rejectDraft || '').trim();
   const hasFeedback = feedback.length > 0;
+
+  // UI P1-1: Immediately cancel any pending debounced autosave and invalidate in-flight saves
+  // so a late codex_plan_update response can NEVER reopen a cancelled/revision_requested card.
+  if (state.debounceTimer) {
+    clearTimeout(state.debounceTimer);
+    state.debounceTimer = null;
+  }
+  state.draftSaveGen++;
+  state.queuedSave = false;
+  state.dirty = false;
 
   state.submitting = 'reject';
   state.actionError = '';
@@ -612,12 +677,23 @@ async function handleRejectOrRevise() {
     if (state.dashboard) state.dashboard.activePlan = updatedPlan;
     state.rejectOpen = false;
     state.submitting = null;
-    render();
 
-    // ONLY wake Coordinator when the user provided revision feedback!
+    // ONLY notify Coordinator when the user provided revision feedback!
     // Empty feedback = pure reject -> silently stop task (0 extra turns, 0 wasted tokens).
     if (hasFeedback) {
-      await wakeConversation(t(getLocale(), 'cardWakeMsgRevise', { planId: plan.id, feedback }));
+      const wakeMsg = t(getLocale(), 'cardWakeMsgRevise', { planId: plan.id, feedback });
+      state.pendingNotifyMessage = wakeMsg;
+      state.notifyState = 'sending';
+      render();
+
+      const delivered = await notifyHost(wakeMsg);
+      if (state.planId && state.planId !== plan.id) return;
+      state.notifyState = delivered ? 'sent' : 'failed';
+      render();
+    } else {
+      state.pendingNotifyMessage = '';
+      state.notifyState = 'idle';
+      render();
     }
   } catch (err) {
     state.submitting = null;
@@ -632,21 +708,21 @@ function syncRejectSubmitButton() {
   if (!btn) return;
   const loc = getLocale();
   const hasFeedback = Boolean(String(state.rejectDraft || '').trim());
+  // Set semantic button styling BEFORE toggling busy/disabled state so styling is never skipped.
+  if (hasFeedback) {
+    btn.className = 'dala-pill-cta dala-trans';
+    btn.style.padding = '6px 15px';
+  } else {
+    btn.className = 'dala-danger-pill is-solid dala-trans';
+    btn.style.padding = '6px 14px';
+  }
   if (state.submitting === 'reject') {
     btn.disabled = true;
     btn.textContent = t(loc, 'cardRejectSubmitting');
     return;
   }
   btn.disabled = Boolean(state.submitting);
-  if (hasFeedback) {
-    btn.className = 'dala-pill-cta dala-trans';
-    btn.style.padding = '6px 15px';
-    btn.textContent = t(loc, 'cardRejectReviseBtn');
-  } else {
-    btn.className = 'dala-danger-pill is-solid dala-trans';
-    btn.style.padding = '6px 14px';
-    btn.textContent = t(loc, 'cardRejectStopBtn');
-  }
+  btn.textContent = hasFeedback ? t(loc, 'cardRejectReviseBtn') : t(loc, 'cardRejectStopBtn');
 }
 
 function render() {
@@ -679,11 +755,11 @@ function render() {
       <div class="inline-shell">
         <div class="inline-dialog readonly" data-card-state="unavailable" role="region" aria-label="${escapeHtml(headerTitle)}">
           <div class="card-header">
-            <div class="card-title-wrap truncate">
+            <div class="card-title-wrap">
               ${renderQueenBeeLogo(26)}
-              <div class="truncate">
-                <div class="card-title truncate">${escapeHtml(headerTitle)}</div>
-                <div class="tiny truncate">${escapeHtml(headerSub)}</div>
+              <div class="card-title-text">
+                <div class="card-title">${escapeHtml(headerTitle)}</div>
+                <div class="tiny card-sub inline-dialog-sub">${escapeHtml(headerSub)}</div>
               </div>
             </div>
             <span class="chip danger${statusPopped ? ' is-pop' : ''}">${escapeHtml(badgeText)}</span>
@@ -736,8 +812,8 @@ function render() {
   const count = editable ? state.draftWorkers.length : (plan.workers || []).length;
   const workersToRender = editable ? state.draftWorkers : plan.workers || [];
   const revisionNote = String(plan.revisionNote || plan.approvalNote || '').trim();
-  const isRevision =
-    plan.status === 'revision_requested' || (plan.status === 'cancelled' && Boolean(revisionNote));
+  const normStatus = normalizePlanStatus(plan);
+  const isRevision = normStatus === 'revision_requested';
   const isAutoApproved =
     plan.status === 'auto_approved' ||
     (!editable &&
@@ -745,49 +821,69 @@ function render() {
       (plan.status === 'approved' || plan.status === 'launched'));
 
   let tone = 'warn';
-  let headerTitle = t(loc, 'cardHeaderAwaiting', { count });
+  let headerTitle = tPlural(loc, 'cardHeaderAwaiting', count);
   let headerSub = t(loc, 'cardSubAwaiting', { title: plan.swarmTitle });
   let badgeText = t(loc, 'badgeAwaiting');
   let footerHtml = '';
 
   if (isRevision) {
     tone = 'warn';
-    headerTitle = t(loc, 'cardHeaderRevision', { count });
-    headerSub = t(loc, 'cardSubRevision', { title: plan.swarmTitle });
+    headerTitle = tPlural(loc, 'cardHeaderRevision', count);
     badgeText = t(loc, 'badgeRevision');
-    footerHtml = `<div class="card-footer-bar"><span class="sync-note">${escapeHtml(t(loc, 'readonlyFooterRevision'))}</span></div>`;
-  } else if (plan.status === 'cancelled') {
+    if (state.notifyState === 'sent') {
+      headerSub = t(loc, 'cardSubRevisionSent', { title: plan.swarmTitle });
+      footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterRevisionSent'))}</span></div>`;
+    } else if (state.notifyState === 'sending') {
+      headerSub = t(loc, 'cardSubRevisionSending', { title: plan.swarmTitle });
+      footerHtml = `<div class="card-footer-bar"><span class="sync-note">${escapeHtml(t(loc, 'readonlyFooterRevisionSending'))}</span></div>`;
+    } else if (state.notifyState === 'failed') {
+      headerSub = t(loc, 'cardSubRevisionFailed', { title: plan.swarmTitle });
+      footerHtml = `
+        <div class="card-footer-bar">
+          <span class="sync-note error">${escapeHtml(t(loc, 'readonlyFooterRevisionNotifyFailed'))}</span>
+          <button type="button" id="btn-retry-notify" class="dala-warn-pill dala-trans btn-retry-notify">${escapeHtml(t(loc, 'cardRetryNotifyBtn'))}</button>
+        </div>
+      `;
+    } else {
+      headerSub = t(loc, 'cardSubRevision', { title: plan.swarmTitle });
+      footerHtml = `<div class="card-footer-bar"><span class="sync-note">${escapeHtml(t(loc, 'readonlyFooterRevision'))}</span></div>`;
+    }
+  } else if (normStatus === 'cancelled') {
     tone = 'danger';
-    headerTitle = t(loc, 'cardHeaderCancelled', { count });
+    headerTitle = tPlural(loc, 'cardHeaderCancelled', count);
     headerSub = t(loc, 'cardSubCancelled', { title: plan.swarmTitle });
     badgeText = t(loc, 'badgeCancelled');
     footerHtml = `<div class="card-footer-bar"><span class="sync-note">${escapeHtml(t(loc, 'readonlyFooterCancelled'))}</span></div>`;
   } else if (isAutoApproved) {
     tone = 'ok';
-    headerTitle = t(loc, 'cardHeaderAuto', { count });
+    headerTitle = tPlural(loc, 'cardHeaderAuto', count);
     headerSub = t(loc, 'cardSubAuto', { title: plan.swarmTitle });
     badgeText = t(loc, 'badgeAutoApproved');
     footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterAuto'))}</span></div>`;
   } else if (plan.status === 'launched') {
     tone = 'ok';
-    headerTitle = t(loc, 'cardHeaderLaunched', { count });
+    headerTitle = tPlural(loc, 'cardHeaderLaunched', count);
     headerSub = t(loc, 'cardSubLaunched', { title: plan.swarmTitle });
     badgeText = t(loc, 'badgeLaunched');
     footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterLaunched'))}</span></div>`;
   } else if (plan.status === 'approved') {
     tone = 'ok';
-    headerTitle = t(loc, 'cardHeaderApproved', { count });
+    headerTitle = tPlural(loc, 'cardHeaderApproved', count);
     headerSub = t(loc, 'cardSubApproved', { title: plan.swarmTitle });
     badgeText = t(loc, 'badgeApproved');
     footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterApproved'))}</span></div>`;
   } else if (!editable) {
     tone = 'warn';
-    headerTitle = t(loc, 'cardHeaderLocked', { count });
+    headerTitle = tPlural(loc, 'cardHeaderLocked', count);
     headerSub = t(loc, 'cardSubLocked', { title: plan.swarmTitle });
     badgeText = t(loc, 'badgeLocked');
     footerHtml = `<div class="card-footer-bar"><span class="sync-note">${escapeHtml(t(loc, 'readonlyFooterLocked'))}</span></div>`;
   } else {
     const busy = Boolean(state.submitting);
+    const hasRejectFeedback = Boolean(String(state.rejectDraft || '').trim());
+    const rejectSubmitClass = hasRejectFeedback
+      ? 'dala-pill-cta dala-trans'
+      : 'dala-danger-pill is-solid dala-trans';
     footerHtml = `
       <div class="card-footer-bar">
         <div class="card-footer-left">
@@ -808,7 +904,7 @@ function render() {
             <textarea id="reject-feedback-input" class="reject-drawer-textarea" rows="2" placeholder="${escapeHtml(t(loc, 'cardRejectPlaceholder'))}" ${busy ? 'disabled' : ''}>${escapeHtml(state.rejectDraft)}</textarea>
             <div class="reject-drawer-actions">
               <button type="button" id="btn-reject-cancel" class="dala-ghost-pill dala-trans" style="padding:5px 13px;" ${busy ? 'disabled' : ''}>${escapeHtml(t(loc, 'confirmCancel'))}</button>
-              <button type="button" id="btn-reject-submit" ${busy ? 'disabled' : ''}></button>
+              <button type="button" id="btn-reject-submit" class="${rejectSubmitClass}" style="padding:6px 14px;" ${busy ? 'disabled' : ''}></button>
             </div>
           </div>
         </div>
@@ -817,24 +913,24 @@ function render() {
   }
 
   const statusPopped =
-    state.lastRenderedStatus !== null && state.lastRenderedStatus !== plan.status;
-  state.lastRenderedStatus = plan.status;
+    state.lastRenderedStatus !== null && state.lastRenderedStatus !== normStatus;
+  state.lastRenderedStatus = normStatus;
 
   root.innerHTML = `
     <div class="inline-shell">
       <div class="inline-dialog ${editable ? '' : 'readonly'}" role="region" aria-label="${escapeHtml(headerTitle)}">
         <div class="card-header">
-          <div class="card-title-wrap truncate">
+          <div class="card-title-wrap">
             ${renderQueenBeeLogo(26)}
-            <div class="truncate">
-              <div class="card-title truncate">${escapeHtml(headerTitle)}</div>
-              <div class="tiny truncate">${escapeHtml(headerSub)}</div>
+            <div class="card-title-text">
+              <div class="card-title">${escapeHtml(headerTitle)}</div>
+              <div class="tiny card-sub inline-dialog-sub">${escapeHtml(headerSub)}</div>
             </div>
           </div>
           <span class="chip ${tone}${statusPopped ? ' is-pop' : ''}">${escapeHtml(badgeText)}</span>
         </div>
         <div class="card-body" id="inline-roster">
-          ${renderRosterEditorRows(state.dashboard, workersToRender, state.expandedTasks, editable && !state.submitting, loc, plan.status)}
+          ${renderRosterEditorRows(state.dashboard, workersToRender, state.expandedTasks, editable && !state.submitting, loc, normStatus)}
         </div>
         ${
           isRevision && revisionNote
@@ -910,6 +1006,9 @@ function render() {
     });
   } else {
     bindReadonlyTaskToggles(document.getElementById('inline-roster'));
+    document.getElementById('btn-retry-notify')?.addEventListener('click', () => {
+      handleRetryNotify();
+    });
   }
 }
 
@@ -927,6 +1026,7 @@ function bindReadonlyTaskToggles(body) {
       if (wrap) {
         wrap.classList.toggle('is-open', willOpen);
         wrap.setAttribute('aria-hidden', willOpen ? 'false' : 'true');
+        wrap.inert = !willOpen;
         const ta = wrap.querySelector('textarea');
         if (ta) ta.tabIndex = willOpen ? 0 : -1;
       }
@@ -949,6 +1049,11 @@ app.ontoolresult = (result) => {
   const plan = sc?.plan;
   const incomingPlanId = plan?.id || sc?.planId || null;
   if (incomingPlanId) {
+    if (incomingPlanId !== state.planId) {
+      state.draftSaveGen++;
+      state.notifyState = 'idle';
+      state.pendingNotifyMessage = '';
+    }
     state.planId = incomingPlanId;
     state.planUnavailable = false;
     state.loadError = '';
@@ -973,10 +1078,10 @@ app.onhostcontextchanged = (ctx) => {
     const prevHostLoc = state.hostLocale;
     const prevEffLoc = getLocale();
     state.hostLocale = nextLoc;
-    if ((prevHostLoc && nextLoc !== prevHostLoc) || (state.dashboard && nextLoc !== prevEffLoc)) {
+    if (prevHostLoc && nextLoc !== prevHostLoc) {
       state.localeOverride = nextLoc;
       rerenderPreservingFocus();
-    } else if (nextLoc !== prevEffLoc) {
+    } else if (!state.dashboard?.settings?.locale && nextLoc !== prevEffLoc) {
       rerenderPreservingFocus();
     }
   }

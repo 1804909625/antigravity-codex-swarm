@@ -42,8 +42,9 @@ const TERMINAL_WORKER_STATUSES = new Set([
   'cancelled',
   'interrupted',
 ]);
-const PRIORITY_MEMORY_PLAN_STATUSES = new Set([
-  'launched',
+const EXECUTED_WORKER_STATUSES = new Set([
+  'running',
+  'stopping',
   'completed',
   'failed',
   'cancelled',
@@ -52,6 +53,60 @@ const PRIORITY_MEMORY_PLAN_STATUSES = new Set([
 const MAX_MEMORY_CHANGED_FILES = 30;
 const MAX_MEMORY_SUMMARY_CHARS = 280;
 const MAX_RECORDED_PLAN_IDS = 200;
+
+export function isExecutedMemoryPlan(plan, workerStates = []) {
+  if (!plan || typeof plan !== 'object') return false;
+  if (plan.status === 'launched') return true;
+  const states = Array.isArray(workerStates) ? workerStates : [];
+  for (const ws of states) {
+    if (!ws || typeof ws !== 'object') continue;
+    if (ws.threadId && String(ws.threadId).trim()) return true;
+    if (Array.isArray(ws.turns) && ws.turns.length > 0) return true;
+    if (EXECUTED_WORKER_STATUSES.has(String(ws.status || '').trim())) return true;
+  }
+  return false;
+}
+
+export function isWorkerWorkingDirResumable(ws, planWorker = null) {
+  if (!ws || typeof ws !== 'object') return false;
+  if (ws.worktreeReclaimedAt) return false;
+  const effectiveWorkspace = String(
+    ws.workspace || planWorker?.workspace || '',
+  ).trim();
+  const isIsolatedWorktree = Boolean(
+    ws.worktreePath ||
+      ws.worktreeReclaimedAt ||
+      effectiveWorkspace === 'share' ||
+      effectiveWorkspace === 'branch',
+  );
+  if (ws.worktreePath) {
+    try {
+      if (!fs.existsSync(ws.worktreePath)) return false;
+    } catch {
+      return false;
+    }
+  } else if (isIsolatedWorktree && ws.worktreeCleaned) {
+    return false;
+  }
+  if (ws.workingDirectory) {
+    try {
+      if (!fs.existsSync(ws.workingDirectory)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isWorkerStateResumable(ws, planWorker = null) {
+  if (!ws || typeof ws !== 'object') return false;
+  const threadId = ws.threadId ? String(ws.threadId).trim() : '';
+  if (!threadId) return false;
+  if (ws.sessionReclaimedAt || ws.reclaimedAt) return false;
+  const status = String(ws.status || '').trim();
+  if (status === 'running' || status === 'stopping') return false;
+  return isWorkerWorkingDirResumable(ws, planWorker);
+}
 
 export const CONVERSATION_OVERRIDABLE_KEYS = Object.freeze([
   'defaultApprovalMode',
@@ -666,6 +721,10 @@ export class CodexSwarmStore {
       this.dataDir,
       'conversation-index.json',
     );
+    this.lastActiveConversationPath = path.join(
+      this.dataDir,
+      'last-active-conversation.json',
+    );
     ensureDir(this.dataDir);
     ensureDir(this.plansDir);
     ensureDir(this.workersDir);
@@ -688,30 +747,94 @@ export class CodexSwarmStore {
   }
 
   updateSettings(patch = {}) {
-    const current = this.getSettings();
-    const next = sanitizeSettingsObject({
-      ...current,
-      ...(patch && typeof patch === 'object' ? patch : {}),
-      roleOverrides:
-        patch.roleOverrides !== undefined
-          ? patch.roleOverrides
-          : current.roleOverrides,
-      agentAllowedModels:
-        patch.agentAllowedModels !== undefined
-          ? normalizeSlugList(patch.agentAllowedModels)
-          : current.agentAllowedModels,
-      agentModelEfforts:
-        patch.agentModelEfforts !== undefined
-          ? normalizeAgentModelEfforts(patch.agentModelEfforts)
-          : current.agentModelEfforts,
-      updatedAt: new Date().toISOString(),
+    const lockPath = path.join(this.dataDir, 'settings.json.lock');
+    return withFileLock(lockPath, () => {
+      const current = this.getSettings();
+      const safePatch = patch && typeof patch === 'object' ? patch : {};
+      const next = sanitizeSettingsObject({
+        ...current,
+        ...safePatch,
+        roleOverrides:
+          safePatch.roleOverrides !== undefined
+            ? safePatch.roleOverrides
+            : current.roleOverrides,
+        agentAllowedModels:
+          safePatch.agentAllowedModels !== undefined
+            ? normalizeSlugList(safePatch.agentAllowedModels)
+            : current.agentAllowedModels,
+        agentModelEfforts:
+          safePatch.agentModelEfforts !== undefined
+            ? normalizeAgentModelEfforts(safePatch.agentModelEfforts)
+            : current.agentModelEfforts,
+        updatedAt: new Date().toISOString(),
+      });
+      writeJsonAtomic(this.settingsPath, next);
+      return next;
     });
-    writeJsonAtomic(this.settingsPath, next);
-    return next;
   }
 
   saveSettings(patch = {}) {
     return this.updateSettings(patch);
+  }
+
+  recordLastActiveConversation({
+    conversationId,
+    cwd = '',
+    workspacePaths = [],
+  } = {}) {
+    const cid = normalizeConversationId(conversationId);
+    if (!cid) return null;
+    const cleanCwd = String(cwd || '').trim();
+    const cleanWorkspacePaths = Array.isArray(workspacePaths)
+      ? [
+          ...new Set(
+            workspacePaths.map((p) => String(p || '').trim()).filter(Boolean),
+          ),
+        ]
+      : [];
+    const lockPath = `${this.lastActiveConversationPath}.lock`;
+    return withFileLock(lockPath, () => {
+      const existing = readJsonSafe(this.lastActiveConversationPath, null);
+      const sameCid =
+        existing &&
+        typeof existing === 'object' &&
+        normalizeConversationId(existing.conversationId) === cid;
+      const next = {
+        conversationId: cid,
+        cwd: cleanCwd || (sameCid ? String(existing.cwd || '').trim() : ''),
+        workspacePaths:
+          cleanWorkspacePaths.length > 0
+            ? cleanWorkspacePaths
+            : sameCid && Array.isArray(existing.workspacePaths)
+              ? existing.workspacePaths
+                  .map((p) => String(p || '').trim())
+                  .filter(Boolean)
+              : [],
+        updatedAt: new Date().toISOString(),
+      };
+      writeJsonAtomic(this.lastActiveConversationPath, next);
+      return next;
+    });
+  }
+
+  getLastActiveConversation() {
+    const saved = readJsonSafe(this.lastActiveConversationPath, null);
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+      return null;
+    }
+    const cid = normalizeConversationId(saved.conversationId);
+    if (!cid) return null;
+    return {
+      conversationId: cid,
+      cwd: String(saved.cwd || '').trim(),
+      workspacePaths: Array.isArray(saved.workspacePaths)
+        ? saved.workspacePaths.map((p) => String(p || '').trim()).filter(Boolean)
+        : [],
+      updatedAt:
+        typeof saved.updatedAt === 'string' && saved.updatedAt
+          ? saved.updatedAt
+          : null,
+    };
   }
 
   conversationPath(conversationId) {
@@ -952,7 +1075,7 @@ export class CodexSwarmStore {
     });
   }
 
-  getEffectiveSettings(conversationId) {
+  getEffectiveSettings(conversationId, { strict = false } = {}) {
     const globalSettings = this.getSettings();
     const cid = normalizeConversationId(conversationId);
     if (!cid) {
@@ -962,9 +1085,21 @@ export class CodexSwarmStore {
         settingsOverride: {},
         overrideActive: false,
         overriddenKeys: [],
+        overrideReadError: null,
       };
     }
-    const record = this.getConversationRecord(cid);
+
+    let record;
+    let overrideReadError = null;
+    try {
+      record = this.readConversationRecordStrict(cid).record;
+    } catch (err) {
+      if (strict) throw err;
+      record = normalizeConversationRecord(null, cid);
+      overrideReadError =
+        err?.message || String(err || 'Failed to read conversation settings');
+    }
+
     const settingsOverride = sanitizeConversationSettingsOverride(
       record.settingsOverride,
     );
@@ -978,6 +1113,7 @@ export class CodexSwarmStore {
         settingsOverride: {},
         overrideActive: false,
         overriddenKeys: [],
+        overrideReadError,
       };
     }
     const mergedRaw = { ...globalSettings };
@@ -991,6 +1127,7 @@ export class CodexSwarmStore {
       settingsOverride,
       overrideActive: true,
       overriddenKeys,
+      overrideReadError: null,
     };
   }
 
@@ -1083,10 +1220,19 @@ export class CodexSwarmStore {
     return plans;
   }
 
-  listPlansForConversation(conversationId, limit = 20) {
-    const plans = this.#listPlansForConversationInternal(conversationId, {
+  listPlansForConversation(
+    conversationId,
+    limit = 20,
+    { executedOnly = false } = {},
+  ) {
+    let plans = this.#listPlansForConversationInternal(conversationId, {
       strict: false,
     });
+    if (executedOnly) {
+      plans = plans.filter((plan) =>
+        isExecutedMemoryPlan(plan, this.listWorkerStates(plan.id)),
+      );
+    }
     return limit > 0 ? plans.slice(0, limit) : plans;
   }
 
@@ -1163,19 +1309,46 @@ export class CodexSwarmStore {
         Object.hasOwn(override, key),
       );
 
-      // Filter out empty conversation records BEFORE sorting/slicing to limit
-      if (plans.length === 0 && !overrideActive) {
-        continue;
-      }
-
       let activeCount = 0;
+      let resumableCount = 0;
       let latestUpdatedAt = record.updatedAt || null;
+      const executedPlans = [];
+      const activeAwaitingPlans = [];
+
       for (const p of plans) {
-        latestUpdatedAt = maxIso(latestUpdatedAt, p.updatedAt || p.createdAt);
         const states = this.listWorkerStates(p.id);
+        const executed = isExecutedMemoryPlan(p, states);
+        const isActiveAwaiting =
+          !executed &&
+          (p.status === 'awaiting_approval' || p.status === 'approved');
+        if (executed) {
+          executedPlans.push(p);
+        } else if (isActiveAwaiting) {
+          activeAwaitingPlans.push(p);
+        }
+        if (executed || isActiveAwaiting) {
+          latestUpdatedAt = maxIso(latestUpdatedAt, p.updatedAt || p.createdAt);
+        }
+
+        const planWorkerByName = new Map();
+        for (const pw of Array.isArray(p.workers) ? p.workers : []) {
+          const wName = String(pw?.name || '').trim();
+          if (wName && !planWorkerByName.has(wName)) {
+            planWorkerByName.set(wName, pw);
+          }
+        }
+
         for (const ws of states) {
           if (ws?.status === 'running' || ws?.status === 'stopping') {
             activeCount++;
+          }
+          if (
+            isWorkerStateResumable(
+              ws,
+              planWorkerByName.get(ws?.workerName) || null,
+            )
+          ) {
+            resumableCount++;
           }
           latestUpdatedAt = maxIso(
             latestUpdatedAt,
@@ -1184,10 +1357,25 @@ export class CodexSwarmStore {
         }
       }
 
-      const latestPlan = plans[0] || null;
+      const displayPlans =
+        executedPlans.length > 0
+          ? executedPlans
+          : activeAwaitingPlans.length > 0
+            ? activeAwaitingPlans
+            : [];
+
+      // Filter out empty or dead-draft-only conversation records BEFORE sorting/slicing to limit
+      if (displayPlans.length === 0 && !overrideActive) {
+        continue;
+      }
+
+      const latestPlan = displayPlans[0] || null;
       sessions.push({
         conversationId: cid,
-        planCount: plans.length,
+        planCount: displayPlans.length,
+        executedPlanCount: executedPlans.length,
+        resumableCount,
+        hasResumableThread: resumableCount > 0,
         latestPlanId: latestPlan ? latestPlan.id : null,
         latestTitle: latestPlan
           ? String(latestPlan.swarmTitle || 'Codex Swarm Task')
@@ -1253,33 +1441,11 @@ export class CodexSwarmStore {
           (plan.status === 'launched' ? 'pending' : plan.status || 'pending'),
       ).trim();
       const threadId = ws?.threadId ? String(ws.threadId).trim() : null;
-      const isSessionReclaimed = Boolean(ws?.sessionReclaimedAt || ws?.reclaimedAt);
-      const isWorktreeReclaimed = Boolean(ws?.worktreeReclaimedAt);
-      const effectiveWorkspace = ws?.workspace || planWorker?.workspace || 'share';
-      const isIsolatedWorktree = Boolean(
-        ws?.worktreePath ||
-          isWorktreeReclaimed ||
-          effectiveWorkspace === 'share' ||
-          effectiveWorkspace === 'branch',
-      );
-      let worktreeAvailable = true;
-      if (isWorktreeReclaimed) {
-        worktreeAvailable = false;
-      } else if (ws?.worktreePath) {
-        try {
-          worktreeAvailable = fs.existsSync(ws.worktreePath);
-        } catch {
-          worktreeAvailable = false;
-        }
-      } else if (isIsolatedWorktree && ws?.worktreeCleaned) {
-        worktreeAvailable = false;
-      }
       const resumable = Boolean(
-        threadId &&
-          !isSessionReclaimed &&
-          worktreeAvailable &&
+        ws &&
           status !== 'running' &&
-          status !== 'stopping',
+          status !== 'stopping' &&
+          isWorkerStateResumable(ws, planWorker),
       );
       const lastTurn =
         Array.isArray(ws?.turns) && ws.turns.length > 0
@@ -1351,33 +1517,24 @@ export class CodexSwarmStore {
     });
     const planIds = plans.map((p) => p.id).slice(0, MAX_RECORDED_PLAN_IDS);
 
-    const priorityEntries = [];
-    const fallbackEntries = [];
+    const executedEntries = [];
 
     for (const plan of plans) {
       const states = this.listWorkerStates(plan.id);
-      const entry = this.#buildMemoryEntryForPlan(plan, states);
-      const isPriority =
-        states.length > 0 || PRIORITY_MEMORY_PLAN_STATUSES.has(plan.status);
-      if (isPriority) {
-        priorityEntries.push(entry);
-      } else {
-        fallbackEntries.push(entry);
+      if (!isExecutedMemoryPlan(plan, states)) {
+        continue;
       }
+      executedEntries.push(this.#buildMemoryEntryForPlan(plan, states));
     }
 
-    // Sort each priority bucket by actual activity timestamp before slicing to limit
-    priorityEntries.sort((a, b) => compareIsoDesc(a.updatedAt, b.updatedAt));
-    fallbackEntries.sort((a, b) => compareIsoDesc(a.updatedAt, b.updatedAt));
+    // Sort executed entries by actual activity timestamp before slicing to limit
+    executedEntries.sort((a, b) => compareIsoDesc(a.updatedAt, b.updatedAt));
 
     const maxEntries =
       Number.isFinite(Number(limit)) && Number(limit) > 0
         ? Math.floor(Number(limit))
         : 10;
-    const memorySummary = [...priorityEntries, ...fallbackEntries].slice(
-      0,
-      maxEntries,
-    );
+    const memorySummary = executedEntries.slice(0, maxEntries);
     return { planIds, memorySummary };
   }
 
@@ -1574,6 +1731,11 @@ export class CodexSwarmStore {
     const safeId = String(planId || '').replace(/[^a-zA-Z0-9_-]/g, '');
     if (!safeId) throw new Error('Invalid planId');
     return path.join(this.plansDir, `${safeId}.json`);
+  }
+
+  withPlanLock(planId, fn, lockOptions = {}) {
+    const filePath = this.planPath(planId);
+    return withFileLock(`${filePath}.lock`, fn, lockOptions);
   }
 
   createPlan({

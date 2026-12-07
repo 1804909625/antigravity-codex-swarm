@@ -65,6 +65,7 @@ export function normalizeRateLimitsPayload(raw) {
   if (!raw || typeof raw !== 'object') {
     return {
       windows: [],
+      extraLimits: [],
       primary: null,
       secondary: null,
       credits: null,
@@ -413,34 +414,62 @@ export function computeCodexAlerts(statusObj) {
 
   const ql = statusObj?.quota || {};
   const windows = Array.isArray(ql.windows) ? ql.windows : [];
+  const extraLimits = Array.isArray(ql.extraLimits) ? ql.extraLimits : [];
   const limitReached =
     Boolean(ql.rateLimitReachedType) ||
     Boolean(ql.spendControlReached) ||
     ql.ordinaryUsageAllowed === false;
 
   let worstWindow = null;
+  const considerWindow = (w, limitMeta = null) => {
+    if (!w || typeof w !== 'object') return;
+    const rem = Number(w.remainingPercent);
+    if (!Number.isFinite(rem)) return;
+    if (!worstWindow || rem < worstWindow.remainingPercent) {
+      worstWindow = {
+        ...w,
+        remainingPercent: rem,
+        limitId: limitMeta?.limitId || null,
+        limitName: limitMeta?.limitName || null,
+      };
+    }
+  };
+
   for (const w of windows) {
-    if (!worstWindow || w.remainingPercent < worstWindow.remainingPercent) {
-      worstWindow = w;
+    considerWindow(w, null);
+  }
+  for (const ex of extraLimits) {
+    if (!ex || !Array.isArray(ex.windows)) continue;
+    for (const w of ex.windows) {
+      considerWindow(w, {
+        limitId: ex.limitId || null,
+        limitName: ex.limitName || ex.limitId || null,
+      });
     }
   }
 
   if (limitReached || (worstWindow && worstWindow.remainingPercent <= 5)) {
-    alerts.push({
+    const alert = {
       code: 'quota_critical',
       severity: 'danger',
       windowKind: worstWindow?.kind || '7d',
       remainingPercent: worstWindow ? worstWindow.remainingPercent : 0,
       resetsAt: worstWindow?.resetsAt || null,
-    });
+    };
+    if (worstWindow?.limitId) alert.limitId = worstWindow.limitId;
+    if (worstWindow?.limitName) alert.limitName = worstWindow.limitName;
+    alerts.push(alert);
   } else if (worstWindow && worstWindow.remainingPercent <= 20) {
-    alerts.push({
+    const alert = {
       code: 'quota_low',
       severity: 'warn',
       windowKind: worstWindow.kind,
       remainingPercent: worstWindow.remainingPercent,
       resetsAt: worstWindow.resetsAt || null,
-    });
+    };
+    if (worstWindow.limitId) alert.limitId = worstWindow.limitId;
+    if (worstWindow.limitName) alert.limitName = worstWindow.limitName;
+    alerts.push(alert);
   }
 
   if (!statusObj?.device?.modelsCacheExists) {
@@ -465,11 +494,12 @@ export function computeCodexAlerts(statusObj) {
     });
   }
 
-  if (statusObj?.source === 'local_cache' && statusObj?.liveError) {
+  const degradedErr = statusObj?.liveError || statusObj?.quotaError || null;
+  if (statusObj?.source !== 'live' && degradedErr) {
     alerts.push({
       code: 'offline_fallback',
       severity: 'info',
-      detail: statusObj.liveError,
+      detail: degradedErr,
     });
   }
 
@@ -503,10 +533,13 @@ export function readLocalCodexSnapshot({
 
   const out = {
     source: 'local_cache',
+    accountSource: 'local_cache',
+    quotaSource: 'local_cache',
     fetchedAt: sessionSnap?.ts || null,
     checkedAt: new Date().toISOString(),
     refreshing: false,
     liveError: null,
+    quotaError: null,
     account: {
       loggedIn: auth.loggedIn,
       authMode: auth.authMode,
@@ -566,6 +599,8 @@ export function queryLiveCodexAppServer({
     let stderrBuf = '';
     let rateLimitsRes = null;
     let accountRes = null;
+    let rateLimitsError = null;
+    let accountError = null;
     let gotRateLimits = false;
     let gotAccount = false;
 
@@ -637,17 +672,46 @@ export function queryLiveCodexAppServer({
           }
         } else if (msg.id === 2) {
           gotRateLimits = true;
-          rateLimitsRes = msg.error ? null : msg.result;
+          if (msg.error) {
+            rateLimitsRes = null;
+            rateLimitsError =
+              msg.error.message ||
+              (typeof msg.error === 'string'
+                ? msg.error
+                : 'account/rateLimits/read failed');
+          } else {
+            rateLimitsRes = msg.result ?? null;
+            if (!rateLimitsRes) {
+              rateLimitsError = 'Empty rateLimits RPC result';
+            }
+          }
         } else if (msg.id === 3) {
           gotAccount = true;
-          accountRes = msg.error ? null : msg.result;
+          if (msg.error) {
+            accountRes = null;
+            accountError =
+              msg.error.message ||
+              (typeof msg.error === 'string'
+                ? msg.error
+                : 'account/read failed');
+          } else {
+            accountRes = msg.result ?? null;
+            if (!accountRes) {
+              accountError = 'Empty account RPC result';
+            }
+          }
         }
         if (gotRateLimits && gotAccount) {
           finish({
             ok: Boolean(rateLimitsRes || accountRes),
             rateLimits: rateLimitsRes,
             account: accountRes,
-            error: !rateLimitsRes && !accountRes ? 'Empty RPC result' : null,
+            rateLimitsError,
+            accountError,
+            error:
+              !rateLimitsRes && !accountRes
+                ? rateLimitsError || accountError || 'Empty RPC result'
+                : rateLimitsError || null,
           });
           return;
         }
@@ -660,7 +724,7 @@ export function queryLiveCodexAppServer({
           jsonrpc: '2.0',
           id: 1,
           method: 'initialize',
-          params: { clientInfo: { name: 'codex-swarm', version: '2.6.0' } },
+          params: { clientInfo: { name: 'codex-swarm', version: '2.6.1' } },
         }) + '\n',
       );
     } catch (err) {
@@ -691,6 +755,7 @@ export class CodexDeviceStatusService {
     this.lastLiveAt = 0;
     this.lastAttemptAt = 0;
     this.lastError = null;
+    this.lastQuotaError = null;
     this.inFlight = null;
   }
 
@@ -756,8 +821,9 @@ export class CodexDeviceStatusService {
       cliVersion: this.cachedCliVersion || null,
     });
     snap.refreshing = Boolean(this.inFlight);
-    if (this.lastError) {
-      snap.liveError = this.lastError;
+    if (this.lastError || this.lastQuotaError) {
+      snap.liveError = this.lastError || this.lastQuotaError;
+      snap.quotaError = this.lastQuotaError || this.lastError;
       snap.alerts = computeCodexAlerts(snap);
     }
     return snap;
@@ -799,18 +865,36 @@ export class CodexDeviceStatusService {
         };
       }
 
-      if (live?.ok) {
-        const liveQuota = live.rateLimits
+      if (live?.ok && (live.rateLimits || live.account)) {
+        const nowIso = new Date().toISOString();
+        const hasLiveAccount = Boolean(live.account);
+        const hasLiveQuota = Boolean(live.rateLimits);
+        const accountSource = hasLiveAccount ? 'live' : 'local_cache';
+        const quotaSource = hasLiveQuota ? 'live' : 'local_cache';
+        const quotaError = hasLiveQuota
+          ? null
+          : live.rateLimitsError ||
+            live.quotaError ||
+            live.error ||
+            'Live rate-limit quota check unavailable';
+        const accountError = hasLiveAccount ? null : live.accountError || null;
+        const isDegraded = !hasLiveQuota || Boolean(accountError);
+        const liveError = quotaError || accountError || null;
+
+        const liveQuota = hasLiveQuota
           ? normalizeRateLimitsPayload(live.rateLimits)
           : localSnap.quota;
         const acc = live.account?.account || {};
         const routing = live.account?.workspaceRouting || {};
         const merged = {
-          source: 'live',
-          fetchedAt: new Date().toISOString(),
-          checkedAt: new Date().toISOString(),
+          source: isDegraded ? 'partial' : 'live',
+          accountSource,
+          quotaSource,
+          fetchedAt: hasLiveQuota ? nowIso : localSnap.fetchedAt,
+          checkedAt: nowIso,
           refreshing: false,
-          liveError: null,
+          liveError,
+          quotaError,
           account: {
             loggedIn: Boolean(acc.type || localSnap.account.loggedIn),
             authMode: acc.type || localSnap.account.authMode,
@@ -828,16 +912,33 @@ export class CodexDeviceStatusService {
           alerts: [],
         };
         merged.alerts = computeCodexAlerts(merged);
-        this.cachedLive = merged;
-        this.lastLiveAt = Date.now();
-        this.lastError = null;
+        if (!isDegraded) {
+          this.cachedLive = merged;
+          this.lastLiveAt = Date.now();
+          this.lastError = null;
+          this.lastQuotaError = null;
+        } else {
+          this.cachedLive = null;
+          this.lastLiveAt = 0;
+          this.lastError = liveError;
+          this.lastQuotaError = quotaError;
+        }
         return merged;
       }
 
+      const fallbackErr =
+        live?.rateLimitsError ||
+        live?.quotaError ||
+        live?.error ||
+        'Live quota check unavailable';
       this.cachedLive = null;
       this.lastLiveAt = 0;
-      this.lastError = live?.error || 'Live quota check unavailable';
+      this.lastError = live?.error || fallbackErr;
+      this.lastQuotaError = fallbackErr;
+      localSnap.accountSource = 'local_cache';
+      localSnap.quotaSource = 'local_cache';
       localSnap.liveError = this.lastError;
+      localSnap.quotaError = this.lastQuotaError;
       localSnap.refreshing = false;
       localSnap.alerts = computeCodexAlerts(localSnap);
       return localSnap;

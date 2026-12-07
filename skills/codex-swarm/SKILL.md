@@ -115,6 +115,7 @@ The inline card handles all three outcomes natively (and fallback text replies i
 
 - `codex_plan_create` has already rendered the full read-only roster card with the green `已自动放行` / `Auto-Run` badge.
 - Proceed silently and immediately in parallel with `codex_swarm_run{planId}` + `open_codex_swarm_panel{conversationId, planId, tab: "swarm"}`.
+- **Panel Access**: The right-side `aux_pane` workbench is also directly accessible via `[Open Codex Swarm](sidecar://codex-swarm/codex_swarm_board/?auto_open=false)` with automatic conversation binding, while `open_codex_swarm_panel` remains valid (and opens/binds the global console).
 
 ---
 

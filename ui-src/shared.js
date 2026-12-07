@@ -10,6 +10,14 @@ export function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+export function normalizePlanStatus(plan) {
+  if (!plan) return 'pending';
+  const raw = String(plan.status || '').trim();
+  const note = String(plan.revisionNote || plan.approvalNote || '').trim();
+  if (raw === 'cancelled' && note) return 'revision_requested';
+  return raw || 'pending';
+}
+
 export function findModelEntry(dashboard, slug) {
   const all = dashboard?.catalog?.allModels || [];
   return all.find((m) => m.slug === slug) || null;
@@ -98,7 +106,7 @@ export function renderRosterEditorRows(
           <div class="roster-top ${editable ? '' : 'readonly'}">
             ${renderAvatarBadge(preset, 32, avStatus)}
             <div class="roster-name-wrap">
-              <span class="roster-at" style="color:${preset.color};">@</span>
+              <span class="roster-at" style="color:var(--iris-text);">@</span>
               <input type="text" class="mono roster-name-input" data-field="name" data-idx="${idx}" value="${escapeHtml(w.name)}" placeholder="${escapeHtml(t(loc, 'workerNamePlaceholder'))}" ${editable ? '' : 'disabled'} />
             </div>
             ${
@@ -124,7 +132,7 @@ export function renderRosterEditorRows(
             <span class="task-caret" aria-hidden="true">›</span>
             <span class="truncate">${escapeHtml(taskPreview || t(loc, 'taskToggleEmpty'))}</span>
           </button>
-          <div class="collapse-wrap task-collapse-wrap ${isOpen ? 'is-open' : ''}" data-task-wrap="${idx}" aria-hidden="${isOpen ? 'false' : 'true'}">
+          <div class="collapse-wrap task-collapse-wrap ${isOpen ? 'is-open' : ''}" data-task-wrap="${idx}" aria-hidden="${isOpen ? 'false' : 'true'}"${isOpen ? '' : ' inert'}>
             <div class="collapse-inner">
               <textarea class="roster-textarea" data-field="task" data-idx="${idx}" ${editable ? '' : 'disabled'} tabindex="${isOpen ? '0' : '-1'}">${escapeHtml(w.task || '')}</textarea>
             </div>
@@ -223,6 +231,7 @@ export function bindRosterInputs(
       if (wrap) {
         wrap.classList.toggle('is-open', willOpen);
         wrap.setAttribute('aria-hidden', willOpen ? 'false' : 'true');
+        wrap.inert = !willOpen;
         const ta = wrap.querySelector('textarea');
         if (ta) ta.tabIndex = willOpen ? 0 : -1;
       } else {

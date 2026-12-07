@@ -1,5 +1,12 @@
 {
   "codex-swarm-approval-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node hooks/sync-approval.mjs",
+        "timeout": 5
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "ask_question",

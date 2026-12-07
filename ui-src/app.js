@@ -22,10 +22,11 @@ import {
   formatEffortLabel,
   normalizeLocale,
   t,
+  tPlural,
 } from './i18n.js';
-import { applyThemeToDocument, escapeHtml } from './shared.js';
+import { applyThemeToDocument, escapeHtml, normalizePlanStatus } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '2.6.0' }, {});
+const app = new App({ name: 'Codex Swarm', version: '2.6.1' }, {});
 
 const CONVERSATION_OVERRIDABLE_KEYS = new Set([
   'defaultApprovalMode',
@@ -59,7 +60,10 @@ const state = {
   openGroups: new Set(['__visible__']),
   stopAllArmed: false,
   stopSingleArmed: null, // `${planId}:${workerName}`
+  globalStopArmedPlanId: null, // planId armed for inline two-step stop in Global Console
+  resetOverridesArmed: false,
   reclaimPending: null, // null | 'safe' | 'dirty'
+  isSidecar: false,
   surface: 'aux_pane', // 'global' | 'aux_pane'
   hostDeclaredSurface: null, // null | 'global' | 'aux_pane'
   isGlobalView: false,
@@ -74,6 +78,12 @@ const state = {
   switchingContext: false,
   sawToolInput: false,
   toolInputHadPlanId: false,
+  hostLocale: null,
+  localeOverride: null,
+  lastDashboardLocale: null,
+  hasLoadedOnce: false,
+  loadingInitial: true,
+  loadError: '',
   dashboard: null,
   followupDrafts: new Map(),
   sendingFollowups: new Set(),
@@ -105,9 +115,164 @@ const TOAST_ICONS = { success: '✓', info: '●', warn: '!', error: '✕' };
 const dom = {};
 
 function getLocale() {
-  return normalizeLocale(
-    state.dashboard?.globalSettings?.locale || state.dashboard?.settings?.locale,
+  if (state.localeOverride) return normalizeLocale(state.localeOverride);
+  const settingsLocale =
+    state.dashboard?.globalSettings?.locale || state.dashboard?.settings?.locale;
+  if (settingsLocale) return normalizeLocale(settingsLocale);
+  if (state.hostLocale) return normalizeLocale(state.hostLocale);
+  return normalizeLocale(null);
+}
+
+function normalizeCid(raw) {
+  const s = String(raw || '').trim();
+  return s || null;
+}
+
+function isSidecarRuntime() {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.sidecar && typeof window.sidecar.fetch === 'function')
   );
+}
+
+function canJumpConversation() {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.sidecar?.ui && typeof window.sidecar.ui.toggleConversation === 'function')
+  );
+}
+
+function jumpToConversation(cid) {
+  const cleanCid = normalizeCid(cid);
+  if (!cleanCid || !canJumpConversation()) return false;
+  try {
+    window.sidecar.ui.toggleConversation(cleanCid);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function callTool(name, args = {}) {
+  if (state.isSidecar || isSidecarRuntime()) {
+    const payload = { name, arguments: args || {} };
+    if (state.boundConversationId) {
+      payload.conversationId = state.boundConversationId;
+    }
+    const resp = await window.sidecar.fetch('/api/tool', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch {
+      let text = '';
+      try {
+        text = await resp.text();
+      } catch {
+        // ignore body read error
+      }
+      if (!resp.ok) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: text || `HTTP ${resp.status}` }],
+        };
+      }
+      return { content: [], structuredContent: null };
+    }
+    if (!resp.ok && data && !data.isError) {
+      return {
+        ...data,
+        isError: true,
+        content:
+          Array.isArray(data.content) && data.content.length
+            ? data.content
+            : [{ type: 'text', text: data.error || `HTTP ${resp.status}` }],
+      };
+    }
+    return data || { content: [], structuredContent: null };
+  }
+  return app.callServerTool({ name, arguments: args || {} });
+}
+
+function inferThemeModeFromColor(colorStr) {
+  const raw = String(colorStr || '').trim().toLowerCase();
+  if (!raw) return null;
+  let r = null;
+  let g = null;
+  let b = null;
+  const hex3 = raw.match(/^#([0-9a-f]{3})$/);
+  const hex6 = raw.match(/^#([0-9a-f]{6})/);
+  const rgbM = raw.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+  if (hex3) {
+    r = parseInt(hex3[1][0] + hex3[1][0], 16);
+    g = parseInt(hex3[1][1] + hex3[1][1], 16);
+    b = parseInt(hex3[1][2] + hex3[1][2], 16);
+  } else if (hex6) {
+    r = parseInt(hex6[1].slice(0, 2), 16);
+    g = parseInt(hex6[1].slice(2, 4), 16);
+    b = parseInt(hex6[1].slice(4, 6), 16);
+  } else if (rgbM) {
+    r = Number(rgbM[1]);
+    g = Number(rgbM[2]);
+    b = Number(rgbM[3]);
+  }
+  if (r === null || g === null || b === null) return null;
+  const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  return lum >= 0.5 ? 'light' : 'dark';
+}
+
+function applySidecarThemePayload(payload) {
+  if (!payload) return;
+  let mode = null;
+  if (typeof payload === 'string') {
+    const s = payload.trim().toLowerCase();
+    if (s === 'light' || s === 'dark') mode = s;
+  } else if (typeof payload === 'object') {
+    const cand = String(payload.theme || payload.mode || payload.colorScheme || '')
+      .trim()
+      .toLowerCase();
+    if (cand === 'light' || cand === 'dark') {
+      mode = cand;
+    } else if (typeof payload.isDark === 'boolean') {
+      mode = payload.isDark ? 'dark' : 'light';
+    } else if (payload.cssVariables && typeof payload.cssVariables === 'object') {
+      const vars = payload.cssVariables;
+      mode = inferThemeModeFromColor(
+        vars['--background'] || vars['--vscode-editor-background'] || vars['--canvas'],
+      );
+    }
+  }
+  if (!mode) return;
+  try {
+    applyDocumentTheme(mode);
+  } catch {
+    // ignore outside MCP host
+  }
+  applyThemeToDocument(mode);
+}
+
+let sidecarEventsBound = false;
+function bindSidecarHostEvents() {
+  if (sidecarEventsBound || typeof window === 'undefined') return;
+  sidecarEventsBound = true;
+  if (window.sidecar?.theme) {
+    applySidecarThemePayload(window.sidecar.theme);
+  }
+  const onThemeEvt = (payload) => applySidecarThemePayload(payload?.detail || payload);
+  if (typeof window.sidecar?.on === 'function') {
+    window.sidecar.on('theme-change', onThemeEvt);
+  } else if (typeof window.sidecar?.addEventListener === 'function') {
+    window.sidecar.addEventListener('theme-change', onThemeEvt);
+  }
+  window.addEventListener('theme-change', onThemeEvt);
+  window.addEventListener('message', (ev) => {
+    if (ev?.data?.type === 'theme-change') {
+      applySidecarThemePayload(ev.data.payload || ev.data);
+    }
+  });
 }
 
 function normalizeSurface(raw) {
@@ -291,21 +456,34 @@ async function openFileInAuxPaneOrCopy(rawPath, baseDir = '') {
     /^file:\/\//i.test(fullPath);
 
   if (isAbs) {
-    try {
-      const uri = toFileUri(fullPath);
-      const res = await app.request(
-        {
-          method: 'com.google.antigravity/toggle-aux-pane',
-          params: { tabType: 'fileView', uri },
-        },
-        TOGGLE_AUX_PANE_RESULT_SCHEMA,
-      );
-      if (res && !res.isError) {
+    const uri = toFileUri(fullPath);
+    if (
+      (state.isSidecar || isSidecarRuntime()) &&
+      typeof window.sidecar?.ui?.toggleAuxPane === 'function'
+    ) {
+      try {
+        await window.sidecar.ui.toggleAuxPane({ tabType: 'fileView', uri });
         showToast(t(loc, 'toastFileOpened', { name: basenameOf(fullPath) }), 'success');
         return;
+      } catch {
+        // Fallback to clipboard copy
       }
-    } catch {
-      // Unsupported host -> fallback to clipboard copy
+    } else if (!state.isSidecar) {
+      try {
+        const res = await app.request(
+          {
+            method: 'com.google.antigravity/toggle-aux-pane',
+            params: { tabType: 'fileView', uri },
+          },
+          TOGGLE_AUX_PANE_RESULT_SCHEMA,
+        );
+        if (res && !res.isError) {
+          showToast(t(loc, 'toastFileOpened', { name: basenameOf(fullPath) }), 'success');
+          return;
+        }
+      } catch {
+        // Unsupported host -> fallback to clipboard copy
+      }
     }
   }
 
@@ -374,68 +552,76 @@ function setBusy(flag) {
 }
 
 function statusPalette(status) {
-  if (status === 'stopping') {
+  const norm = normalizeAvatarStatus(status);
+  if (norm === 'stopping' || status === 'stopping') {
     return {
-      main: '#ffb829',
-      text: 'var(--saffron)',
-      bg: 'var(--saffron-soft)',
-      border: '#ffb829',
+      main: 'var(--status-stopping, var(--saffron))',
+      edge: 'var(--graph-edge-stopping, var(--saffron))',
+      text: 'var(--status-stopping, var(--saffron))',
+      bg: 'var(--status-stopping-bg, var(--saffron-soft))',
+      border: 'var(--status-stopping-border, var(--saffron-border))',
       icon: '●',
     };
   }
-  const norm = normalizeAvatarStatus(status);
   if (norm === 'running') {
     return {
-      main: '#8052ff',
+      main: 'var(--status-running, var(--iris))',
+      edge: 'var(--graph-edge-running, var(--iris))',
       text: 'var(--iris-text)',
-      bg: 'var(--iris-soft)',
+      bg: 'var(--status-running-bg, var(--iris-soft))',
       border: 'transparent',
       icon: '●',
     };
   }
   if (norm === 'completed') {
     return {
-      main: '#22b89a',
+      main: 'var(--status-completed, var(--ok))',
+      edge: 'var(--graph-edge-completed, var(--ok))',
       text: 'var(--ok)',
-      bg: 'var(--ok-soft)',
-      border: '#22b89a',
+      bg: 'var(--status-completed-bg, var(--ok-soft))',
+      border: 'var(--status-completed-border, var(--ok-border))',
       icon: '✓',
     };
   }
   if (norm === 'failed') {
     return {
-      main: '#ff5c6c',
+      main: 'var(--status-failed, var(--danger))',
+      edge: 'var(--graph-edge-failed, var(--danger))',
       text: 'var(--danger)',
-      bg: 'var(--danger-soft)',
-      border: '#ff5c6c',
+      bg: 'var(--status-failed-bg, var(--danger-soft))',
+      border: 'var(--status-failed-border, var(--danger-border))',
       icon: '✕',
     };
   }
   if (norm === 'interrupted') {
     return {
-      main: '#ffb829',
+      main: 'var(--status-interrupted, var(--saffron))',
+      edge: 'var(--graph-edge-interrupted, var(--saffron))',
       text: 'var(--saffron)',
-      bg: 'var(--saffron-soft)',
-      border: '#ffb829',
+      bg: 'var(--status-interrupted-bg, var(--saffron-soft))',
+      border: 'var(--status-interrupted-border, var(--saffron-border))',
       icon: '■',
     };
   }
   return {
-    main: '#9a9a9a',
-    text: 'var(--fg-3)',
-    bg: 'var(--surface-2)',
-    border: 'var(--border-2)',
+    main: 'var(--status-pending, var(--fg-muted, var(--fg-3)))',
+    edge: 'var(--graph-edge-pending, var(--fg-muted, var(--fg-3)))',
+    text: 'var(--fg-muted, var(--fg-3))',
+    bg: 'var(--status-pending-bg, var(--surface-2))',
+    border: 'var(--status-pending-border, var(--border-2))',
     icon: '○',
   };
 }
 
-function statusLabel(status, locale) {
+function statusLabel(status, locale, context = 'worker') {
+  if (status === 'cancelled') {
+    return t(locale, context === 'plan' ? 'statusCancelled' : 'statusInterrupted');
+  }
   const map = {
     awaiting_approval: 'statusAwaiting',
     approved: 'statusApproved',
     auto_approved: 'statusAutoApproved',
     launched: 'statusLaunched',
-    cancelled: 'statusCancelled',
     revision_requested: 'statusRevisionRequested',
     pending: 'statusPending',
     running: 'statusRunning',
@@ -517,37 +703,61 @@ function getWorkerOneLine(plan, w, st, loc) {
 
 function getWorkerProgress(plan, st, loc) {
   const effStatus = getWorkerEffectiveStatus(plan, st);
+  const norm = normalizeAvatarStatus(effStatus);
   const filesCount = st?.changedFiles?.length || 0;
   const turnsCount = st?.turns?.length || 0;
-  const eventsCount = st?.recentEvents?.length || 0;
-  if (effStatus === 'completed' || effStatus === 'waiting') {
+  if (norm === 'completed') {
     return {
-      pct: 100,
+      norm,
+      isActive: false,
       label:
         filesCount > 0
-          ? t(loc, 'workerFiles', { count: filesCount })
+          ? tPlural(loc, 'workerFiles', filesCount)
           : turnsCount > 0
-            ? `${turnsCount}/${turnsCount}`
-            : '100%',
+            ? tPlural(loc, 'workerTurns', turnsCount)
+            : st?.lastDurationMs
+              ? formatDurationMs(st.lastDurationMs)
+              : t(loc, 'statusCompleted'),
     };
   }
-  if (effStatus === 'running') {
-    const pct = Math.min(88, Math.max(22, 18 + eventsCount * 5));
+  if (norm === 'running') {
     return {
-      pct,
-      label: filesCount > 0 ? t(loc, 'workerFiles', { count: filesCount }) : `${pct}%`,
+      norm,
+      isActive: true,
+      label:
+        filesCount > 0
+          ? tPlural(loc, 'workerFiles', filesCount)
+          : turnsCount > 0
+            ? tPlural(loc, 'workerTurns', turnsCount)
+            : t(loc, 'statusRunning'),
     };
   }
-  if (effStatus === 'stopping') {
-    const pct = Math.min(88, Math.max(22, 18 + eventsCount * 5));
+  if (norm === 'stopping') {
     return {
-      pct,
+      norm,
+      isActive: true,
       label: t(loc, 'statusStopping'),
     };
   }
-  if (effStatus === 'failed') return { pct: 45, label: '✕' };
-  if (effStatus === 'cancelled' || effStatus === 'interrupted') return { pct: 35, label: '■' };
-  return { pct: 8, label: '0%' };
+  if (norm === 'failed') {
+    return {
+      norm,
+      isActive: false,
+      label: st?.lastDurationMs ? formatDurationMs(st.lastDurationMs) : t(loc, 'statusFailed'),
+    };
+  }
+  if (norm === 'interrupted') {
+    return {
+      norm,
+      isActive: false,
+      label: t(loc, 'statusInterrupted'),
+    };
+  }
+  return {
+    norm: 'pending',
+    isActive: false,
+    label: t(loc, 'statusPending'),
+  };
 }
 
 function collectPlanMetrics(plan, workerStates) {
@@ -557,6 +767,7 @@ function collectPlanMetrics(plan, workerStates) {
   let stopping = 0;
   let failed = 0;
   let interrupted = 0;
+  let pending = 0;
   let totalIn = 0;
   let totalOut = 0;
   let maxDuration = 0;
@@ -567,12 +778,13 @@ function collectPlanMetrics(plan, workerStates) {
     const effStatus = getWorkerEffectiveStatus(plan, st);
     const norm = normalizeAvatarStatus(effStatus);
     if (norm === 'completed') completed++;
-    else if (effStatus === 'stopping') {
+    else if (norm === 'stopping') {
       running++;
       stopping++;
     } else if (norm === 'running') running++;
     else if (norm === 'failed') failed++;
     else if (norm === 'interrupted') interrupted++;
+    else pending++;
 
     const u = getEffectiveUsage(st);
     if (u) {
@@ -603,6 +815,7 @@ function collectPlanMetrics(plan, workerStates) {
     stopping,
     failed,
     interrupted,
+    pending,
     totalIn,
     totalOut,
     elapsedMs,
@@ -675,6 +888,8 @@ function syncCardMounts() {
 function clearTransientMonitorContext({ clearActivePlan = true, clearReclaim = true } = {}) {
   state.stopAllArmed = false;
   state.stopSingleArmed = null;
+  state.globalStopArmedPlanId = null;
+  state.resetOverridesArmed = false;
   if (clearReclaim) state.reclaimPending = null;
   state.expandedMembers.clear();
   if (clearActivePlan && state.dashboard) {
@@ -749,6 +964,8 @@ function setScreen(nextScreen) {
   state.screen = nextScreen;
   if (changed) {
     state.reclaimPending = null;
+    state.globalStopArmedPlanId = null;
+    state.resetOverridesArmed = false;
   }
   if (changed && nextScreen === 'settings') {
     state.settingsScopeUserPicked = false;
@@ -884,6 +1101,7 @@ function mountShellOnce() {
           <div id="conv-plan-bar" class="conv-plan-bar" hidden>
             <label class="conv-plan-label" id="lbl-conv-plan-picker" for="conv-plan-select"></label>
             <select id="conv-plan-select" class="global-picker-select conv-plan-select"></select>
+            <span id="conv-turn-badge" class="conv-turn-badge" hidden></span>
           </div>
 
           <div id="home-tab-bar" class="tab-rail-bar">
@@ -962,6 +1180,7 @@ function mountShellOnce() {
           <div class="monitor-empty-title" id="home-empty-title"></div>
           <div class="monitor-empty-hint" id="home-empty-hint"></div>
           <div class="monitor-empty-actions">
+            <button type="button" id="btn-home-retry" class="dala-pill-cta dala-trans" style="padding:7px 16px;" hidden></button>
             <button type="button" id="btn-empty-switch-latest" class="dala-pill-cta dala-trans" style="padding:7px 16px;" hidden></button>
             <button type="button" id="btn-empty-settings" class="dala-pill-cta dala-trans" style="padding:7px 16px;"></button>
           </div>
@@ -978,7 +1197,7 @@ function mountShellOnce() {
             </div>
 
             <div class="dala-surface progress-card">
-              <button type="button" id="btn-toggle-tasks" class="progress-summary-btn dala-trans">
+              <button type="button" id="btn-toggle-tasks" class="progress-summary-btn dala-trans" aria-expanded="false">
                 <div class="progress-left">
                   <span class="progress-check-badge" id="overview-check-badge">✓</span>
                   <span class="truncate" id="overview-summary-line" style="font-size:12.5px;"></span>
@@ -988,7 +1207,7 @@ function mountShellOnce() {
                   <span id="tasks-caret" class="caret-rot">›</span>
                 </div>
               </button>
-              <div id="tasks-acc" class="acc-wrap">
+              <div id="tasks-acc" class="acc-wrap" aria-hidden="true" inert>
                 <div class="acc-inner">
                   <div id="tasks-checklist" class="tasks-checklist"></div>
                 </div>
@@ -1077,6 +1296,13 @@ function mountShellOnce() {
                 <button type="button" class="pill-seg-btn dala-trans" data-settings-scope="conversation" data-busy-lock="1" id="btn-scope-conversation"></button>
               </div>
               <button type="button" id="btn-reset-conv-overrides" class="dala-ghost-pill dala-trans settings-reset-btn" data-busy-lock="1" hidden></button>
+            </div>
+          </div>
+          <div id="scope-reset-confirm" class="scope-reset-confirm" hidden role="alert">
+            <span id="scope-reset-confirm-text" class="scope-reset-confirm-text"></span>
+            <div class="scope-reset-confirm-actions">
+              <button type="button" id="btn-reset-conv-confirm" class="dala-danger-pill is-solid dala-trans btn-confirm-sm" data-busy-lock="1"></button>
+              <button type="button" id="btn-reset-conv-cancel" class="dala-ghost-pill dala-trans btn-confirm-sm"></button>
             </div>
           </div>
           <div class="settings-scope-hint" id="settings-scope-hint"></div>
@@ -1199,7 +1425,7 @@ function mountShellOnce() {
               <button type="button" id="rc-btn-safe" class="dala-pill-cta dala-trans" style="padding:7px 16px;"></button>
               <button type="button" id="rc-btn-dirty" class="dala-warn-pill dala-trans" hidden></button>
             </div>
-            <div id="rc-confirm-acc" class="acc-wrap">
+            <div id="rc-confirm-acc" class="acc-wrap" aria-hidden="true" inert>
               <div class="acc-inner">
                 <div id="rc-confirm-box" class="reclaim-confirm-box"></div>
               </div>
@@ -1243,6 +1469,7 @@ function mountShellOnce() {
   dom.convPlanBar = document.getElementById('conv-plan-bar');
   dom.lblConvPlanPicker = document.getElementById('lbl-conv-plan-picker');
   dom.convPlanSelect = document.getElementById('conv-plan-select');
+  dom.convTurnBadge = document.getElementById('conv-turn-badge');
 
   dom.globalConsole = document.getElementById('global-console');
   dom.globalConsoleQuotaSlot = document.getElementById('global-console-quota-slot');
@@ -1276,6 +1503,7 @@ function mountShellOnce() {
   dom.homeEmpty = document.getElementById('home-empty');
   dom.homeEmptyTitle = document.getElementById('home-empty-title');
   dom.homeEmptyHint = document.getElementById('home-empty-hint');
+  dom.btnHomeRetry = document.getElementById('btn-home-retry');
   dom.btnEmptySwitchLatest = document.getElementById('btn-empty-switch-latest');
   dom.btnEmptySettings = document.getElementById('btn-empty-settings');
   dom.homeBoard = document.getElementById('home-board');
@@ -1326,6 +1554,10 @@ function mountShellOnce() {
   dom.btnScopeGlobal = document.getElementById('btn-scope-global');
   dom.btnScopeConversation = document.getElementById('btn-scope-conversation');
   dom.btnResetConvOverrides = document.getElementById('btn-reset-conv-overrides');
+  dom.scopeResetConfirm = document.getElementById('scope-reset-confirm');
+  dom.scopeResetConfirmText = document.getElementById('scope-reset-confirm-text');
+  dom.btnResetConvConfirm = document.getElementById('btn-reset-conv-confirm');
+  dom.btnResetConvCancel = document.getElementById('btn-reset-conv-cancel');
   dom.settingsScopeHint = document.getElementById('settings-scope-hint');
   dom.settingsCardsHost = document.getElementById('settings-cards-host');
   dom.cardCodexStatus = document.getElementById('card-codex-status');
@@ -1412,6 +1644,12 @@ function bindEventsOnce() {
   dom.btnRefreshCodex.addEventListener('click', () => {
     refreshCodexStatusAction(true);
   });
+  dom.btnHomeRetry.addEventListener('click', () => {
+    state.loadError = '';
+    if (!state.dashboard) state.loadingInitial = true;
+    patchMonitorViews();
+    loadState(false);
+  });
   dom.btnEmptySwitchLatest.addEventListener('click', () => {
     const targetPlanId = String(dom.btnEmptySwitchLatest.dataset.targetPlanId || '').trim();
     if (!targetPlanId) return;
@@ -1437,6 +1675,18 @@ function bindEventsOnce() {
   dom.btnBackGlobalConsole.addEventListener('click', () => {
     backToGlobalConsole();
   });
+  dom.globalDetailSessionBadge.addEventListener('click', () => {
+    const cid = dom.globalDetailSessionBadge.dataset.cid;
+    if (cid && canJumpConversation()) jumpToConversation(cid);
+  });
+  dom.globalDetailSessionBadge.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const cid = dom.globalDetailSessionBadge.dataset.cid;
+    if (cid && canJumpConversation()) {
+      e.preventDefault();
+      jumpToConversation(cid);
+    }
+  });
   dom.globalDetailCwd.addEventListener('click', () => {
     const cwd = dom.globalDetailCwd.dataset.cwd;
     if (!cwd) return;
@@ -1459,23 +1709,36 @@ function bindEventsOnce() {
 
   const handleLocaleToggle = () => {
     const nextLocale = getLocale() === 'en' ? 'zh-CN' : 'en';
+    state.localeOverride = null;
     saveSettingsPatch({ locale: nextLocale }, () => t(nextLocale, 'toastLocaleSaved'));
   };
   dom.btnLocale.addEventListener('click', handleLocaleToggle);
   dom.btnConsoleLocale.addEventListener('click', handleLocaleToggle);
 
-  // Settings scope toggle & reset (bound aux_pane)
+  // Settings scope toggle & inline two-step reset confirmation (bound aux_pane)
   [dom.btnScopeGlobal, dom.btnScopeConversation].forEach((btn) => {
     btn.addEventListener('click', () => {
       const nextScope = btn.dataset.settingsScope === 'conversation' ? 'conversation' : 'global';
       if (state.settingsScope === nextScope && state.settingsScopeUserPicked) return;
       state.settingsScope = nextScope;
       state.settingsScopeUserPicked = true;
+      state.resetOverridesArmed = false;
       patchSettingsView(true);
     });
   });
   dom.btnResetConvOverrides.addEventListener('click', () => {
+    if (state.busy || dom.btnResetConvOverrides.disabled) return;
+    state.resetOverridesArmed = !state.resetOverridesArmed;
+    patchSettingsScopeBar();
+  });
+  dom.btnResetConvConfirm.addEventListener('click', () => {
+    if (!state.resetOverridesArmed) return;
+    state.resetOverridesArmed = false;
     resetConversationOverridesAction();
+  });
+  dom.btnResetConvCancel.addEventListener('click', () => {
+    state.resetOverridesArmed = false;
+    patchSettingsScopeBar();
   });
 
   // Tab rail clicks
@@ -1505,30 +1768,57 @@ function bindEventsOnce() {
     loadState(false);
   });
 
-  // Global Console cross-session plans interactions (inline accordion, stop, detail)
-  const toggleGlobalPlanRow = (pid, restoreFocus = false) => {
+  // Global Console cross-session plans interactions (in-place accordion, two-step stop, detail)
+  const toggleGlobalPlanRow = (pid) => {
     if (!pid) return;
-    if (state.expandedGlobalPlanIds.has(pid)) state.expandedGlobalPlanIds.delete(pid);
-    else state.expandedGlobalPlanIds.add(pid);
-    patchGlobalConsole();
-    if (restoreFocus) {
-      const esc =
-        typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(pid) : pid;
-      dom.globalConsolePlans
-        .querySelector(`[data-toggle-global-plan="${esc}"]`)
-        ?.focus({ preventScroll: true });
+    const willOpen = !state.expandedGlobalPlanIds.has(pid);
+    if (willOpen) state.expandedGlobalPlanIds.add(pid);
+    else state.expandedGlobalPlanIds.delete(pid);
+    const esc =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(pid) : pid;
+    const item = dom.globalConsolePlans.querySelector(`.gc-plan-item[data-plan-id="${esc}"]`);
+    if (item) {
+      item.classList.toggle('is-open', willOpen);
+      const row = item.querySelector(`[data-toggle-global-plan="${esc}"]`);
+      if (row) row.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      const acc = item.querySelector('.gc-workers-acc');
+      if (acc) {
+        acc.classList.toggle('is-open', willOpen);
+        acc.setAttribute('aria-hidden', willOpen ? 'false' : 'true');
+        acc.inert = !willOpen;
+      }
+    } else {
+      patchGlobalConsole();
     }
   };
   dom.globalConsolePlans.addEventListener('click', (e) => {
-    const stopBtn = e.target.closest('button[data-stop-plan]');
-    if (stopBtn) {
+    const stopConfirmBtn = e.target.closest('button[data-stop-plan-confirm]');
+    if (stopConfirmBtn) {
       e.stopPropagation();
-      const pid = stopBtn.dataset.stopPlan;
-      if (pid) {
+      const pid = stopConfirmBtn.dataset.stopPlanConfirm;
+      if (pid && state.globalStopArmedPlanId === pid) {
+        state.globalStopArmedPlanId = null;
         stopWorkerAction(pid, null, {
           fromGlobalConsole: true,
           expectedSurface: 'global',
         });
+      }
+      return;
+    }
+    const stopCancelBtn = e.target.closest('button[data-stop-plan-cancel]');
+    if (stopCancelBtn) {
+      e.stopPropagation();
+      state.globalStopArmedPlanId = null;
+      patchGlobalConsole();
+      return;
+    }
+    const stopBtn = e.target.closest('button[data-stop-plan]');
+    if (stopBtn) {
+      e.stopPropagation();
+      const pid = stopBtn.dataset.stopPlan;
+      if (pid && !stopBtn.disabled) {
+        state.globalStopArmedPlanId = state.globalStopArmedPlanId === pid ? null : pid;
+        patchGlobalConsole();
       }
       return;
     }
@@ -1541,9 +1831,7 @@ function bindEventsOnce() {
     }
     const toggleRow = e.target.closest('[data-toggle-global-plan]');
     if (toggleRow) {
-      const pid = toggleRow.dataset.toggleGlobalPlan;
-      const hadFocus = document.activeElement === toggleRow;
-      toggleGlobalPlanRow(pid, hadFocus);
+      toggleGlobalPlanRow(toggleRow.dataset.toggleGlobalPlan);
     }
   });
   dom.globalConsolePlans.addEventListener('keydown', (e) => {
@@ -1552,12 +1840,18 @@ function bindEventsOnce() {
     const toggleRow = e.target.closest('[data-toggle-global-plan]');
     if (toggleRow && e.target === toggleRow) {
       e.preventDefault();
-      toggleGlobalPlanRow(toggleRow.dataset.toggleGlobalPlan, true);
+      toggleGlobalPlanRow(toggleRow.dataset.toggleGlobalPlan);
     }
   });
 
-  // Aux pane cold-opened unbound session binding
+  // Aux pane cold-opened unbound session binding & Sidecar conversation jump
   dom.auxUnboundSessions.addEventListener('click', (e) => {
+    const jumpBtn = e.target.closest('button[data-jump-conversation]');
+    if (jumpBtn) {
+      const cid = normalizeCid(jumpBtn.dataset.jumpConversation);
+      if (cid) jumpToConversation(cid);
+      return;
+    }
     const bindBtn = e.target.closest('button[data-bind-session]');
     if (!bindBtn) return;
     const cid = String(bindBtn.dataset.bindSession || '').trim();
@@ -1578,14 +1872,25 @@ function bindEventsOnce() {
   // Overview progress summary accordion toggle
   dom.btnToggleTasks.addEventListener('click', () => {
     state.tasksOpen = !state.tasksOpen;
+    dom.btnToggleTasks.setAttribute('aria-expanded', state.tasksOpen ? 'true' : 'false');
     dom.tasksAcc.classList.toggle('is-open', state.tasksOpen);
+    dom.tasksAcc.setAttribute('aria-hidden', state.tasksOpen ? 'false' : 'true');
+    dom.tasksAcc.inert = !state.tasksOpen;
     dom.tasksCaret.classList.toggle('is-open', state.tasksOpen);
   });
 
-  // Delegated jump-to-chat clicks in Overview
+  // Delegated jump-to-chat clicks & keyboard activation in Overview
   dom.paneOverview.addEventListener('click', (e) => {
     const target = e.target.closest('[data-jump-worker]');
     if (target?.dataset?.jumpWorker) {
+      jumpToWorkerChat(target.dataset.jumpWorker);
+    }
+  });
+  dom.paneOverview.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const target = e.target.closest('[data-jump-worker]');
+    if (target?.dataset?.jumpWorker && e.target === target) {
+      e.preventDefault();
       jumpToWorkerChat(target.dataset.jumpWorker);
     }
   });
@@ -1662,7 +1967,22 @@ function bindEventsOnce() {
       const k = rawRow.dataset.rawKey;
       if (state.expandedRawRows.has(k)) state.expandedRawRows.delete(k);
       else state.expandedRawRows.add(k);
-      rawRow.classList.toggle('is-expanded', state.expandedRawRows.has(k));
+      const isExp = state.expandedRawRows.has(k);
+      rawRow.classList.toggle('is-expanded', isExp);
+      rawRow.setAttribute('aria-expanded', isExp ? 'true' : 'false');
+    }
+  });
+  dom.boardStream.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const rawRow = e.target.closest('.raw-log-row[data-raw-key]');
+    if (rawRow && e.target === rawRow) {
+      e.preventDefault();
+      const k = rawRow.dataset.rawKey;
+      if (state.expandedRawRows.has(k)) state.expandedRawRows.delete(k);
+      else state.expandedRawRows.add(k);
+      const isExp = state.expandedRawRows.has(k);
+      rawRow.classList.toggle('is-expanded', isExp);
+      rawRow.setAttribute('aria-expanded', isExp ? 'true' : 'false');
     }
   });
 
@@ -1745,7 +2065,7 @@ function bindEventsOnce() {
     const visibleSlugs = (visibleGroup?.models || []).map((m) => m.slug);
     if (!visibleSlugs.length) return;
     saveSettingsPatch({ agentAllowedModels: visibleSlugs }, (loc) =>
-      t(loc, 'toastAgentAllVisible', { count: visibleSlugs.length }),
+      tPlural(loc, 'toastAgentAllVisible', visibleSlugs.length),
     );
   });
 
@@ -1784,7 +2104,7 @@ function bindEventsOnce() {
       }
       const nextSlugs = currentSlugs.filter((x) => x !== slug);
       saveSettingsPatch({ agentAllowedModels: nextSlugs }, (loc) =>
-        t(loc, 'toastAgentPoolSaved', { count: nextSlugs.length }),
+        tPlural(loc, 'toastAgentPoolSaved', nextSlugs.length),
       );
     } else {
       const allModels = state.dashboard.catalog?.allModels || [];
@@ -1792,7 +2112,7 @@ function bindEventsOnce() {
       const orderedNext = allModels.map((m) => m.slug).filter((x) => nextSet.has(x));
       if (!orderedNext.includes(slug)) orderedNext.push(slug);
       saveSettingsPatch({ agentAllowedModels: orderedNext }, (loc) =>
-        t(loc, 'toastAgentPoolSaved', { count: orderedNext.length }),
+        tPlural(loc, 'toastAgentPoolSaved', orderedNext.length),
       );
     }
   };
@@ -1961,6 +2281,7 @@ function patchStaticI18n() {
     loc,
     state.isGlobalView ? 'globalEmptyHint' : 'workersEmptyHint',
   );
+  dom.btnHomeRetry.textContent = t(loc, 'cardRetryBtn');
   dom.btnEmptySettings.textContent = t(loc, 'openSettingsCta');
 
   dom.lblGoalEyebrow.textContent = t(loc, 'goalCardLabel');
@@ -2037,7 +2358,16 @@ function patchGlobalDetailBar() {
   dom.globalDetailSessionBadge.textContent = cid
     ? t(loc, 'globalSessionBadge', { id: shortConversationId(cid) })
     : t(loc, 'globalUnboundTag');
-  dom.globalDetailSessionBadge.title = cid || t(loc, 'globalUnboundTag');
+  dom.globalDetailSessionBadge.dataset.cid = cid;
+  if (cid && canJumpConversation()) {
+    dom.globalDetailSessionBadge.setAttribute('role', 'button');
+    dom.globalDetailSessionBadge.tabIndex = 0;
+    dom.globalDetailSessionBadge.title = `${t(loc, 'auxJumpConvTitle')}: ${cid}`;
+  } else {
+    dom.globalDetailSessionBadge.removeAttribute('role');
+    dom.globalDetailSessionBadge.removeAttribute('tabindex');
+    dom.globalDetailSessionBadge.title = cid || t(loc, 'globalUnboundTag');
+  }
 
   const cwd = plan?.cwd || '';
   dom.globalDetailCwd.hidden = !cwd;
@@ -2050,30 +2380,147 @@ function patchGlobalDetailBar() {
   }
 }
 
-function planSummaryStatus(plan, activeMetrics) {
-  if (activeMetrics?.running > 0) {
-    return activeMetrics.stopping === activeMetrics.running ? 'stopping' : 'running';
+function planSummaryStatus(plan, activeMetrics = null) {
+  if (!plan) return 'pending';
+  const normStatus = normalizePlanStatus(plan);
+
+  let total = 0;
+  let running = 0;
+  let stopping = 0;
+  let failed = 0;
+  let completed = 0;
+  let interrupted = 0;
+  let pending = 0;
+
+  if (activeMetrics) {
+    total = Number(activeMetrics.total || 0);
+    running = Number(activeMetrics.running || 0);
+    stopping = Number(activeMetrics.stopping || 0);
+    failed = Number(activeMetrics.failed || 0);
+    completed = Number(activeMetrics.completed || 0);
+    interrupted = Number(activeMetrics.interrupted || 0);
+    pending = Number(activeMetrics.pending || 0);
+  } else {
+    total = Number(plan.workerCount ?? plan.workers?.length ?? 0);
+    running = Number(plan.runningCount || 0);
+    stopping = Number(plan.stoppingCount || 0);
+    failed = Number(plan.failedCount || 0);
+    completed = Number(plan.completedCount || 0);
+    interrupted = Number(plan.interruptedCount || 0) + Number(plan.cancelledCount || 0);
+    pending = Number(plan.pendingCount || 0);
+
+    if (Array.isArray(plan.workersSummary) && plan.workersSummary.length > 0) {
+      let wsRun = 0;
+      let wsStop = 0;
+      let wsFail = 0;
+      let wsDone = 0;
+      let wsInt = 0;
+      let wsPend = 0;
+      for (const w of plan.workersSummary) {
+        const wsNorm = normalizeAvatarStatus(w?.status);
+        if (wsNorm === 'stopping') {
+          wsRun++;
+          wsStop++;
+        } else if (wsNorm === 'running') wsRun++;
+        else if (wsNorm === 'failed') wsFail++;
+        else if (wsNorm === 'completed') wsDone++;
+        else if (wsNorm === 'interrupted') wsInt++;
+        else wsPend++;
+      }
+      running = Math.max(running, wsRun);
+      stopping = Math.max(stopping, wsStop);
+      failed = Math.max(failed, wsFail);
+      completed = Math.max(completed, wsDone);
+      interrupted = Math.max(interrupted, wsInt);
+      pending = Math.max(pending, wsPend);
+    }
+
+    if (normStatus === 'launched' && total > 0) {
+      const accounted = running + failed + completed + interrupted + pending;
+      if (accounted < total) {
+        pending += total - accounted;
+      }
+    }
   }
-  if ((plan.runningCount || 0) > 0) {
-    return (plan.stoppingCount || 0) >= plan.runningCount ? 'stopping' : 'running';
+
+  if (running > 0 || stopping > 0) {
+    return stopping > 0 && (running === 0 || stopping >= running) ? 'stopping' : 'running';
   }
-  if ((plan.stoppingCount || 0) > 0) return 'stopping';
-  if ((plan.failedCount || 0) > 0) return 'failed';
-  if ((plan.workerCount || 0) > 0 && (plan.completedCount || 0) >= plan.workerCount) {
-    return 'completed';
+  if (failed > 0) return 'failed';
+  if (interrupted > 0 && (total === 0 || completed < total)) return 'interrupted';
+  if (
+    pending > 0 &&
+    (normStatus === 'launched' || completed > 0) &&
+    (total === 0 || completed < total)
+  ) {
+    return 'pending';
+  }
+  if (total > 0 && completed >= total) return 'completed';
+  return normStatus;
+}
+
+function filterExecutedConvPlans(rawPlans, activePlan) {
+  if (!Array.isArray(rawPlans)) return [];
+  return rawPlans.filter((p) => {
+    if (!p || !p.id) return false;
+    const isActiveAwaiting =
+      p.id === activePlan?.id && (p.status === 'awaiting_approval' || p.status === 'approved');
+    if (p.executed === false) {
+      return isActiveAwaiting;
+    }
+    return true;
+  });
+}
+
+function resolvePlanMemoryBadge(plan, resolvedStatus, activePlan = null, workerStates = []) {
+  if (!plan) return null;
+  if (
+    resolvedStatus === 'running' ||
+    resolvedStatus === 'stopping' ||
+    resolvedStatus === 'pending' ||
+    resolvedStatus === 'awaiting_approval' ||
+    resolvedStatus === 'approved'
+  ) {
+    return null;
   }
   if (
-    Array.isArray(plan.workersSummary) &&
-    plan.workersSummary.length > 0 &&
-    plan.workersSummary.length >= Number(plan.workerCount || 0) &&
-    plan.workersSummary.every(
-      (w) => w.status === 'cancelled' || w.status === 'interrupted' || w.status === 'completed',
-    ) &&
-    plan.workersSummary.some((w) => w.status === 'cancelled' || w.status === 'interrupted')
+    plan.hasResumableThread === true ||
+    Number(plan.resumableCount || 0) > 0 ||
+    plan.memoryState === 'resumable'
   ) {
-    return 'interrupted';
+    return 'resumable';
   }
-  return plan.status;
+  if (plan.memoryState === 'archived') {
+    return 'archived';
+  }
+  if (
+    plan.hasResumableThread === false ||
+    (Object.hasOwn(plan, 'resumableCount') && Number(plan.resumableCount) === 0)
+  ) {
+    return 'archived';
+  }
+  if (plan.id && plan.id === activePlan?.id && Array.isArray(workerStates) && workerStates.length > 0) {
+    const anyResumable = workerStates.some(
+      (ws) => ws?.threadId && !ws?.sessionReclaimedAt && ws.status !== 'running' && ws.status !== 'stopping',
+    );
+    return anyResumable ? 'resumable' : 'archived';
+  }
+  return null;
+}
+
+function formatGlobalSessionsPlansCount(loc, sessionsCount, plansCount) {
+  const s = Number(sessionsCount || 0);
+  const p = Number(plansCount || 0);
+  if (s === 1 && p === 1) {
+    return t(loc, 'globalConsoleSessionsCountSingleSP', { sessions: s, plans: p });
+  }
+  if (s === 1) {
+    return t(loc, 'globalConsoleSessionsCountSingleS', { sessions: s, plans: p });
+  }
+  if (p === 1) {
+    return t(loc, 'globalConsoleSessionsCountSingleP', { sessions: s, plans: p });
+  }
+  return t(loc, 'globalConsoleSessionsCount', { sessions: s, plans: p });
 }
 
 function patchGlobalPlanPicker() {
@@ -2111,7 +2558,7 @@ function patchGlobalPlanPicker() {
     for (const p of recentPlans) {
       const opt = document.createElement('option');
       opt.value = p.id;
-      const stTxt = statusLabel(resolvePickerStatus(p), loc);
+      const stTxt = statusLabel(resolvePickerStatus(p), loc, 'plan');
       const timeStr = formatPlanTimeShort(p.updatedAt || p.createdAt);
       opt.textContent = `[${stTxt}] ${p.swarmTitle} (${p.completedCount}/${p.workerCount})${timeStr ? ` · ${timeStr}` : ''}`;
       frag.appendChild(opt);
@@ -2134,26 +2581,27 @@ function patchConvPlanPicker() {
   const loc = getLocale();
   const sc = state.dashboard;
   const hasBoundConv = Boolean(state.boundConversationId || sc.boundConversationId);
-  const convPlans = Array.isArray(sc.conversationPlans)
+  const rawConvPlans = Array.isArray(sc.conversationPlans)
     ? sc.conversationPlans
     : hasBoundConv && Array.isArray(sc.recentPlans)
       ? sc.recentPlans
       : [];
+  const convPlans = filterExecutedConvPlans(rawConvPlans, sc.activePlan);
   const showConvPicker =
     state.surface === 'aux_pane' &&
     (hasBoundConv || Array.isArray(sc.conversationPlans)) &&
     convPlans.length >= 2;
   dom.convPlanBar.hidden = !showConvPicker;
-  if (!showConvPicker) return;
+  if (!showConvPicker) {
+    if (dom.convTurnBadge) dom.convTurnBadge.hidden = true;
+    return;
+  }
 
-  dom.lblConvPlanPicker.textContent = t(loc, 'convPlanPickerLabel', {
-    count: convPlans.length,
-  });
+  dom.lblConvPlanPicker.textContent = tPlural(loc, 'convPlanPickerLabel', convPlans.length);
 
   const activePlan = sc.activePlan;
-  const activeMetrics = activePlan
-    ? collectPlanMetrics(activePlan, sc.workerStates || [])
-    : null;
+  const workerStates = sc.workerStates || [];
+  const activeMetrics = activePlan ? collectPlanMetrics(activePlan, workerStates) : null;
   const resolveConvStatus = (p) =>
     planSummaryStatus(p, p.id === activePlan?.id ? activeMetrics : null);
 
@@ -2169,10 +2617,11 @@ function patchConvPlanPicker() {
   const turnById = new Map(creationOrder.map((plan, index) => [plan.id, index + 1]));
 
   const sig = convPlans
-    .map(
-      (p) =>
-        `${p.id}|${turnById.get(p.id)}|${resolveConvStatus(p)}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.stoppingCount || 0}|${p.swarmTitle || p.goal || p.id}|${p.updatedAt || p.createdAt || ''}|${loc}`,
-    )
+    .map((p) => {
+      const st = resolveConvStatus(p);
+      const memBadge = resolvePlanMemoryBadge(p, st, activePlan, workerStates) || '';
+      return `${p.id}|${turnById.get(p.id)}|${st}|${memBadge}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.stoppingCount || 0}|${p.swarmTitle || p.goal || p.id}|${p.updatedAt || p.createdAt || ''}|${loc}`;
+    })
     .join(';;');
 
   if (dom.convPlanSelect.dataset.sig !== sig) {
@@ -2183,9 +2632,17 @@ function patchConvPlanPicker() {
       opt.value = p.id;
       const turnNum = turnById.get(p.id);
       const turnPrefix = t(loc, 'convTurnOptionPrefix', { turn: turnNum });
-      const stTxt = statusLabel(resolveConvStatus(p), loc);
+      const resolvedSt = resolveConvStatus(p);
+      const stTxt = statusLabel(resolvedSt, loc, 'plan');
+      const memBadge = resolvePlanMemoryBadge(p, resolvedSt, activePlan, workerStates);
+      const memSuffix =
+        memBadge === 'resumable'
+          ? ` · ${t(loc, 'convMemoryResumable')}`
+          : memBadge === 'archived'
+            ? ` · ${t(loc, 'convMemoryArchived')}`
+            : '';
       const timeStr = formatPlanTimeShort(p.updatedAt || p.createdAt);
-      opt.textContent = `${turnPrefix} · [${stTxt}] ${p.swarmTitle || p.goal || p.id} (${p.completedCount || 0}/${p.workerCount || 0})${timeStr ? ` · ${timeStr}` : ''}`;
+      opt.textContent = `${turnPrefix} · [${stTxt}] ${p.swarmTitle || p.goal || p.id} (${p.completedCount || 0}/${p.workerCount || 0})${memSuffix}${timeStr ? ` · ${timeStr}` : ''}`;
       frag.appendChild(opt);
     });
     dom.convPlanSelect.replaceChildren(frag);
@@ -2194,6 +2651,23 @@ function patchConvPlanPicker() {
   const activeId = sc.activePlan?.id || state.selectedPlanId || convPlans[0]?.id;
   if (activeId && dom.convPlanSelect.value !== activeId) {
     dom.convPlanSelect.value = activeId;
+  }
+
+  if (dom.convTurnBadge) {
+    const selectedSummary = convPlans.find((p) => p.id === activeId) || convPlans[0] || null;
+    const selStatus = selectedSummary ? resolveConvStatus(selectedSummary) : null;
+    const selMemBadge = resolvePlanMemoryBadge(selectedSummary, selStatus, activePlan, workerStates);
+    if (selMemBadge === 'resumable') {
+      dom.convTurnBadge.hidden = false;
+      dom.convTurnBadge.className = 'conv-turn-badge is-resumable';
+      dom.convTurnBadge.textContent = t(loc, 'convMemoryResumable');
+    } else if (selMemBadge === 'archived') {
+      dom.convTurnBadge.hidden = false;
+      dom.convTurnBadge.className = 'conv-turn-badge is-archived';
+      dom.convTurnBadge.textContent = t(loc, 'convMemoryArchived');
+    } else {
+      dom.convTurnBadge.hidden = true;
+    }
   }
 }
 
@@ -2204,16 +2678,25 @@ function patchGlobalConsole() {
   const plans = getGlobalConsolePlans(sc);
   const sessions = Array.isArray(sc.globalSessions) ? sc.globalSessions : [];
 
+  // Clear armed stop confirmation if plan disappeared or is no longer active
+  if (state.globalStopArmedPlanId) {
+    const armedPlan = plans.find((p) => p?.id === state.globalStopArmedPlanId);
+    const armedActive =
+      armedPlan && (Number(armedPlan.runningCount || 0) > 0 || Number(armedPlan.stoppingCount || 0) > 0);
+    if (!armedActive) {
+      state.globalStopArmedPlanId = null;
+    }
+  }
+
   dom.gcPlansCount.textContent =
     sessions.length > 0
-      ? t(loc, 'globalConsoleSessionsCount', {
-          sessions: sessions.length,
-          plans: plans.length,
-        })
-      : t(loc, 'globalConsolePlansCount', { count: plans.length });
+      ? formatGlobalSessionsPlansCount(loc, sessions.length, plans.length)
+      : tPlural(loc, 'globalConsolePlansCount', plans.length);
 
+  // NOTE: Intentionally omit expandedGlobalPlanIds from sig so accordion open/close updates in-place!
   const sig = [
     loc,
+    state.globalStopArmedPlanId || '',
     ...plans.map((p) => {
       const wsSig = Array.isArray(p.workersSummary)
         ? p.workersSummary
@@ -2223,7 +2706,7 @@ function patchGlobalConsole() {
             )
             .join(',')
         : '';
-      return `${p.id}|${p.swarmTitle || ''}|${p.goal || ''}|${p.status}|${p.runningCount || 0}|${p.stoppingCount || 0}|${p.completedCount || 0}/${p.workerCount || 0}|${p.failedCount || 0}|${p.conversationId || ''}|${p.cwd || ''}|${p.updatedAt || p.createdAt || ''}|${state.expandedGlobalPlanIds.has(p.id) ? 1 : 0}|${state.stoppingKeys.has(`${p.id}:__all__`) ? 1 : 0}|${wsSig}`;
+      return `${p.id}|${p.swarmTitle || ''}|${p.goal || ''}|${p.status}|${p.runningCount || 0}|${p.stoppingCount || 0}|${p.completedCount || 0}/${p.workerCount || 0}|${p.failedCount || 0}|${p.pendingCount || 0}|${p.interruptedCount || 0}|${p.cancelledCount || 0}|${p.conversationId || ''}|${p.cwd || ''}|${p.updatedAt || p.createdAt || ''}|${state.stoppingKeys.has(`${p.id}:__all__`) ? 1 : 0}|${wsSig}`;
     }),
   ].join(';;');
 
@@ -2250,9 +2733,11 @@ function patchGlobalConsole() {
       const done = Number(p.completedCount || 0);
       const total = Number(p.workerCount || 0);
       const hasAnyActive = running > 0 || stopping > 0;
+      const activeWorkerCount = Math.max(1, running || stopping);
       const isStoppingPlan =
         state.stoppingKeys.has(`${p.id}:__all__`) ||
         (hasAnyActive && activeRunning === 0);
+      const isStopArmed = state.globalStopArmedPlanId === p.id && hasAnyActive && !isStoppingPlan;
       const effStatus =
         hasAnyActive && isStoppingPlan ? 'stopping' : planSummaryStatus(p) || 'completed';
       const pal = statusPalette(effStatus);
@@ -2262,6 +2747,7 @@ function patchGlobalConsole() {
         : t(loc, 'globalUnboundTag');
       const timeStr = formatPlanTimeShort(p.updatedAt || p.createdAt);
       const workersSummary = Array.isArray(p.workersSummary) ? p.workersSummary : [];
+      const planTitle = p.swarmTitle || p.goal || p.id;
 
       const workersHtml = workersSummary.length
         ? workersSummary
@@ -2275,12 +2761,12 @@ function patchGlobalConsole() {
                 : cleanActivityLine(w.currentActivity || '') || t(loc, 'overviewNoActivity');
               return `
                 <div class="gc-worker-line">
-                  <span class="gc-worker-status" style="color:${wPal.text};background:${wPal.bg};border-color:${wPal.border};">${escapeHtml(statusLabel(w.status, loc))}</span>
+                  <span class="gc-worker-status" style="color:${wPal.text};background:${wPal.bg};border-color:${wPal.border};">${escapeHtml(statusLabel(w.status, loc, 'worker'))}</span>
                   <span class="gc-worker-name mono">@${escapeHtml(w.name)}</span>
                   ${metaStr ? `<span class="gc-worker-meta mono">${escapeHtml(metaStr)}</span>` : ''}
                   ${durStr ? `<span class="gc-worker-dur mono">${escapeHtml(durStr)}</span>` : ''}
                   <span class="gc-worker-snippet truncate${hasErr ? ' is-error' : ''}" title="${escapeHtml(snippet)}">${escapeHtml(snippet)}</span>
-                  ${w.changedFilesCount > 0 ? `<span class="meta-pill mono">${escapeHtml(t(loc, 'workerFiles', { count: w.changedFilesCount }))}</span>` : ''}
+                  ${w.changedFilesCount > 0 ? `<span class="meta-pill mono">${escapeHtml(tPlural(loc, 'workerFiles', w.changedFilesCount))}</span>` : ''}
                 </div>
               `;
             })
@@ -2297,8 +2783,8 @@ function patchGlobalConsole() {
             <div class="gc-plan-main">
               <div class="gc-plan-top">
                 <span class="gc-caret" aria-hidden="true">▸</span>
-                <span class="gc-status-pill" style="color:${pal.text};background:${pal.bg};border-color:${pal.border};">${escapeHtml(statusLabel(effStatus, loc))}</span>
-                <span class="gc-plan-title truncate" title="${escapeHtml(p.swarmTitle || p.goal || p.id)}">${escapeHtml(p.swarmTitle || p.goal || p.id)}</span>
+                <span class="gc-status-pill" data-status="${escapeHtml(effStatus)}" style="color:${pal.text};background:${pal.bg};border-color:${pal.border};">${escapeHtml(statusLabel(effStatus, loc, 'plan'))}</span>
+                <span class="gc-plan-title truncate" title="${escapeHtml(planTitle)}">${escapeHtml(planTitle)}</span>
                 <span class="gc-session-badge mono" title="${escapeHtml(cid || t(loc, 'globalUnboundTag'))}">${escapeHtml(cidText)}</span>
               </div>
               <div class="gc-plan-meta">
@@ -2319,6 +2805,19 @@ function patchGlobalConsole() {
               <button type="button" class="dala-ghost-pill dala-trans gc-detail-btn" data-open-detail="${escapeHtml(p.id)}">${escapeHtml(t(loc, 'globalOpenDetailBtn'))}</button>
             </div>
           </div>
+          ${
+            isStopArmed
+              ? `
+            <div class="gc-stop-confirm motion-enter" data-stop-confirm-plan="${escapeHtml(p.id)}" role="alert">
+              <span class="gc-stop-confirm-text">${escapeHtml(tPlural(loc, 'gcStopConfirmPrompt', activeWorkerCount, { title: planTitle }))}</span>
+              <div class="gc-stop-confirm-actions">
+                <button type="button" class="dala-danger-pill is-solid dala-trans btn-confirm-sm btn-stop-confirm" data-stop-plan-confirm="${escapeHtml(p.id)}">${escapeHtml(t(loc, 'confirmYes'))}</button>
+                <button type="button" class="dala-ghost-pill dala-trans btn-confirm-sm" data-stop-plan-cancel="${escapeHtml(p.id)}">${escapeHtml(t(loc, 'confirmCancel'))}</button>
+              </div>
+            </div>
+          `
+              : ''
+          }
           <div class="acc-wrap gc-workers-acc${isOpen ? ' is-open' : ''}" aria-hidden="${isOpen ? 'false' : 'true'}"${isOpen ? '' : ' inert'}>
             <div class="acc-inner">
               <div class="gc-workers-list">${workersHtml}</div>
@@ -2335,18 +2834,28 @@ function patchGlobalConsole() {
 function patchAuxUnboundCard() {
   if (!state.mounted || !state.dashboard) return;
   const loc = getLocale();
-  const sessions = Array.isArray(state.dashboard.availableSessions)
+  const rawSessions = Array.isArray(state.dashboard.availableSessions)
     ? state.dashboard.availableSessions
     : [];
+  const lastActiveCid = normalizeCid(state.dashboard.lastActiveConversationId);
+  const sessions = [...rawSessions].sort((a, b) => {
+    const aRecent = lastActiveCid && a?.conversationId === lastActiveCid ? 1 : 0;
+    const bRecent = lastActiveCid && b?.conversationId === lastActiveCid ? 1 : 0;
+    return bRecent - aRecent;
+  });
+  const showJump = canJumpConversation();
+
   dom.auxUnboundSessionsHead.textContent = t(loc, 'auxUnboundSessionsTitle', {
     count: sessions.length,
   });
 
   const sig = [
     loc,
+    lastActiveCid || '',
+    showJump ? '1' : '0',
     ...sessions.map(
       (s) =>
-        `${s.conversationId}|${s.planCount || 0}|${s.activeCount || 0}|${s.latestTitle || ''}|${s.latestCwd || ''}|${s.updatedAt || ''}`,
+        `${s.conversationId}|${s.executedPlanCount ?? s.planCount ?? 0}|${s.activeCount || 0}|${s.hasResumableThread ? 1 : 0}|${s.latestTitle || ''}|${s.latestCwd || ''}|${s.updatedAt || ''}`,
     ),
   ].join(';;');
 
@@ -2360,15 +2869,18 @@ function patchAuxUnboundCard() {
 
   dom.auxUnboundSessions.innerHTML = sessions
     .map((s) => {
+      const isRecent = Boolean(lastActiveCid && s.conversationId === lastActiveCid);
       const title = s.latestTitle || s.latestGoal || shortConversationId(s.conversationId);
       const timeStr = formatPlanTimeShort(s.updatedAt);
-      const turnsText = t(loc, 'auxUnboundTurns', { count: s.planCount || 1 });
+      const turnsCount = Number(s.executedPlanCount ?? s.planCount ?? 1);
+      const turnsText = tPlural(loc, 'auxUnboundTurns', turnsCount);
       const activeCount = Number(s.activeCount || 0);
       return `
-        <div class="aux-session-row dala-trans">
+        <div class="aux-session-row dala-trans${isRecent ? ' is-recent-active' : ''}">
           <div class="aux-session-info">
             <div class="aux-session-top">
               <span class="aux-session-title truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+              ${isRecent ? `<span class="aux-recent-badge">${escapeHtml(t(loc, 'auxMostRecentBadge'))}</span>` : ''}
               <span class="gc-session-badge mono" title="${escapeHtml(s.conversationId)}">${escapeHtml(shortConversationId(s.conversationId))}</span>
               ${activeCount > 0 ? `<span class="gc-stat-chip is-running mono">${escapeHtml(t(loc, 'globalPlanRunningTag', { count: activeCount }))}</span>` : ''}
             </div>
@@ -2378,7 +2890,14 @@ function patchAuxUnboundCard() {
               ${timeStr ? `<span class="tiny mono">${escapeHtml(timeStr)}</span>` : ''}
             </div>
           </div>
-          <button type="button" class="dala-pill-cta dala-trans aux-bind-btn" data-bind-session="${escapeHtml(s.conversationId)}">${escapeHtml(t(loc, 'auxBindSessionBtn'))}</button>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            ${
+              showJump
+                ? `<button type="button" class="dala-ghost-pill dala-trans aux-jump-conv-btn" data-jump-conversation="${escapeHtml(s.conversationId)}" title="${escapeHtml(t(loc, 'auxJumpConvTitle'))}">${escapeHtml(t(loc, 'auxJumpConvBtn'))}</button>`
+                : ''
+            }
+            <button type="button" class="dala-pill-cta dala-trans aux-bind-btn" data-bind-session="${escapeHtml(s.conversationId)}">${escapeHtml(t(loc, 'auxBindSessionBtn'))}</button>
+          </div>
         </div>
       `;
     })
@@ -2386,14 +2905,27 @@ function patchAuxUnboundCard() {
 }
 
 function patchHomeHeader() {
-  if (!state.mounted || !state.dashboard) return;
+  if (!state.mounted) return;
   const loc = getLocale();
+  const isConsole = state.surface === 'global' && state.globalRoute === 'console';
+
+  if (!state.dashboard) {
+    dom.homeTitle.textContent =
+      state.surface === 'global' ? t(loc, 'globalConsoleTitle') : t(loc, 'brandTitle');
+    dom.homeTitle.title = dom.homeTitle.textContent;
+    dom.stopAllArea.innerHTML = '';
+    dom.stopAllArea.dataset.sig = '';
+    dom.homeRunBadge.className = 'run-status-badge';
+    dom.homeRunBadge.dataset.status = 'pending';
+    dom.homeRunBadgeText.textContent = t(loc, 'liveBadgeIdle');
+    return;
+  }
+
   const s = getEffectiveSettings();
   const stats = state.dashboard.reclaimStats || {};
   const codexStatus = state.dashboard.codexStatus || null;
   const plan = state.dashboard.activePlan;
   const workerStates = state.dashboard.workerStates || [];
-  const isConsole = state.surface === 'global' && state.globalRoute === 'console';
 
   const alerts = Array.isArray(codexStatus?.alerts) ? codexStatus.alerts : [];
   const hasDangerAlert = alerts.some((a) => a.severity === 'danger');
@@ -2403,18 +2935,17 @@ function patchHomeHeader() {
 
   patchHomeQuotaPill();
 
-  // Policy summary hint in tab rail
-  const scopePrefix =
-    state.surface === 'aux_pane' && state.boundConversationId && state.dashboard.overrideActive
-      ? `${t(loc, 'policyScopeSessionTag')} · `
-      : '';
-  dom.homePolicyHint.classList.toggle(
-    'is-override',
-    Boolean(state.surface === 'aux_pane' && state.boundConversationId && state.dashboard.overrideActive),
+  // Policy summary hint in tab rail (clear scope + strategy without contradictory "本会话策略 · 全局统一")
+  const isSessionOverride = Boolean(
+    state.surface === 'aux_pane' && state.boundConversationId && state.dashboard.overrideActive,
   );
+  const scopePrefix = isSessionOverride
+    ? `${t(loc, 'policyScopeSessionTag')} · `
+    : `${t(loc, 'policyScopeGlobalTag')} · `;
+  dom.homePolicyHint.classList.toggle('is-override', isSessionOverride);
   if (s.modelSelectionMode === 'agent_auto') {
     const { slugs } = getEffectiveAgentAllowedSet(s);
-    dom.homePolicyHint.textContent = `${scopePrefix}${t(loc, 'readoutAgentAuto', { count: slugs.length })}`;
+    dom.homePolicyHint.textContent = `${scopePrefix}${tPlural(loc, 'readoutAgentAuto', slugs.length)}`;
   } else {
     const mEntry = findCatalogModelBySlug(s.defaultCodexModel);
     dom.homePolicyHint.textContent = `${scopePrefix}${t(loc, 'readoutGlobalFixed', {
@@ -2436,8 +2967,15 @@ function patchHomeHeader() {
         Math.max(0, Number(p.runningCount || 0) - Number(p.stoppingCount || 0)) === 0 &&
         Number(p.stoppingCount || 0) > 0,
     ).length;
-    const anyActive = runningPlansCount > 0 || stoppingOnlyPlansCount > 0;
-    dom.homeRunBadge.classList.toggle('is-running', anyActive);
+    const badgeCls =
+      runningPlansCount > 0
+        ? 'run-status-badge is-running'
+        : stoppingOnlyPlansCount > 0
+          ? 'run-status-badge is-stopping'
+          : 'run-status-badge';
+    dom.homeRunBadge.className = badgeCls;
+    dom.homeRunBadge.dataset.status =
+      runningPlansCount > 0 ? 'running' : stoppingOnlyPlansCount > 0 ? 'stopping' : 'idle';
     dom.homeRunBadgeText.textContent =
       runningPlansCount > 0 && stoppingOnlyPlansCount > 0
         ? `${t(loc, 'globalConsoleActiveCount', { count: runningPlansCount })} · ${t(loc, 'globalConsoleStoppingCount', { count: stoppingOnlyPlansCount })}`
@@ -2455,7 +2993,8 @@ function patchHomeHeader() {
     dom.homeTitle.title = dom.homeTitle.textContent;
     dom.stopAllArea.innerHTML = '';
     dom.stopAllArea.dataset.sig = '';
-    dom.homeRunBadge.classList.remove('is-running');
+    dom.homeRunBadge.className = 'run-status-badge';
+    dom.homeRunBadge.dataset.status = 'idle';
     dom.homeRunBadgeText.textContent = t(loc, 'liveBadgeIdle');
     return;
   }
@@ -2464,20 +3003,28 @@ function patchHomeHeader() {
   dom.homeTitle.title = plan.swarmTitle || '';
 
   const metrics = collectPlanMetrics(plan, workerStates);
+  const summaryStatus = planSummaryStatus(plan, metrics);
   const hasActive = metrics.running > 0;
   const allActiveStopping = hasActive && metrics.stopping === metrics.running;
-  const allDone = metrics.total > 0 && metrics.completed === metrics.total && !hasActive;
-  dom.homeRunBadge.classList.toggle('is-running', hasActive);
-  dom.homeRunBadgeText.textContent =
-    allActiveStopping
-      ? t(loc, 'statusStopping')
-      : hasActive
-        ? t(loc, 'liveBadgeRunning')
-        : allDone
-          ? t(loc, 'liveBadgeDone')
-          : t(loc, 'liveBadgeIdle');
 
-  // Stop All with inline two-step confirmation
+  const badgeToneMap = {
+    running: { cls: 'is-running', text: t(loc, 'liveBadgeRunning') },
+    stopping: { cls: 'is-stopping', text: t(loc, 'statusStopping') },
+    completed: { cls: 'is-completed', text: t(loc, 'liveBadgeDone') },
+    failed: { cls: 'is-failed', text: t(loc, 'statusFailed') },
+    interrupted: { cls: 'is-interrupted', text: t(loc, 'statusInterrupted') },
+    pending: { cls: 'is-pending', text: t(loc, 'statusPending') },
+    awaiting_approval: { cls: 'is-pending', text: t(loc, 'statusAwaiting') },
+    approved: { cls: 'is-pending', text: t(loc, 'statusApproved') },
+    revision_requested: { cls: 'is-interrupted', text: t(loc, 'statusRevisionRequested') },
+    cancelled: { cls: 'is-failed', text: t(loc, 'statusCancelled') },
+  };
+  const badgeInfo = badgeToneMap[summaryStatus] || { cls: '', text: t(loc, 'liveBadgeIdle') };
+  dom.homeRunBadge.className = `run-status-badge${badgeInfo.cls ? ` ${badgeInfo.cls}` : ''}`;
+  dom.homeRunBadge.dataset.status = summaryStatus;
+  dom.homeRunBadgeText.textContent = badgeInfo.text;
+
+  // Stop All with inline two-step confirmation (disabled whenever server status is stopping OR local lock active)
   if (!hasActive) {
     state.stopAllArmed = false;
     dom.stopAllArea.innerHTML = '';
@@ -2485,14 +3032,18 @@ function patchHomeHeader() {
     return;
   }
 
-  const stoppingAll = state.stoppingKeys.has(`${plan.id}:__all__`);
+  const stoppingAll = state.stoppingKeys.has(`${plan.id}:__all__`) || allActiveStopping;
+  if (stoppingAll) {
+    state.stopAllArmed = false;
+  }
   const stopSig = `${plan.id}|${metrics.running}|${metrics.stopping}|${state.stopAllArmed}|${stoppingAll}|${loc}`;
   if (dom.stopAllArea.dataset.sig === stopSig) return;
   dom.stopAllArea.dataset.sig = stopSig;
 
   if (!state.stopAllArmed) {
-    dom.stopAllArea.innerHTML = `<button type="button" id="btn-stop-all-arm" class="dala-danger-pill dala-trans" ${stoppingAll ? 'disabled' : ''} title="${escapeHtml(t(loc, 'workerStopAllTitle'))}">${escapeHtml(t(loc, 'workerStopAllBtn'))}</button>`;
+    dom.stopAllArea.innerHTML = `<button type="button" id="btn-stop-all-arm" class="dala-danger-pill dala-trans" ${stoppingAll ? 'disabled' : ''} title="${escapeHtml(t(loc, 'workerStopAllTitle'))}">${escapeHtml(stoppingAll ? t(loc, 'statusStopping') : t(loc, 'workerStopAllBtn'))}</button>`;
     document.getElementById('btn-stop-all-arm')?.addEventListener('click', () => {
+      if (stoppingAll) return;
       state.stopAllArmed = true;
       patchHomeHeader();
     });
@@ -2500,8 +3051,8 @@ function patchHomeHeader() {
     dom.stopAllArea.innerHTML = `
       <span class="stop-confirm-inline motion-enter">
         <span class="stop-confirm-label">${escapeHtml(t(loc, 'stopAllPrompt', { count: metrics.running }))}</span>
-        <button type="button" id="btn-stop-all-yes" class="dala-danger-pill is-solid dala-trans" style="padding:3px 10px;" ${stoppingAll ? 'disabled' : ''}>${escapeHtml(t(loc, 'confirmYes'))}</button>
-        <button type="button" id="btn-stop-all-no" class="dala-ghost-pill dala-trans" style="padding:3px 10px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
+        <button type="button" id="btn-stop-all-yes" class="dala-danger-pill is-solid dala-trans btn-confirm-sm" ${stoppingAll ? 'disabled' : ''}>${escapeHtml(t(loc, 'confirmYes'))}</button>
+        <button type="button" id="btn-stop-all-no" class="dala-ghost-pill dala-trans btn-confirm-sm">${escapeHtml(t(loc, 'confirmCancel'))}</button>
       </span>
     `;
     document.getElementById('btn-stop-all-yes')?.addEventListener('click', () => {
@@ -2520,8 +3071,40 @@ function patchHomeHeader() {
 }
 
 function patchMonitorViews() {
-  if (!state.mounted || !state.dashboard) return;
+  if (!state.mounted) return;
+  const loc = getLocale();
   syncCardMounts();
+
+  // Strict empty/error state priority:
+  // 1. Loading -> 2. Load Error (with #btn-home-retry) -> 3. Global Console
+  // -> 4. Pinned Plan Reclaimed/Missing -> 5. Unbound -> 6. Truly Empty -> 7. Active Plan
+  if (!state.dashboard) {
+    patchHomeHeader();
+    dom.globalDetailBar.hidden = true;
+    dom.globalPickerBar.hidden = true;
+    dom.convPlanBar.hidden = true;
+    dom.globalConsole.hidden = true;
+    dom.auxUnboundCard.hidden = true;
+    dom.homeBoard.hidden = true;
+    dom.homeTabBar.hidden = true;
+    dom.homeEmpty.hidden = false;
+    dom.btnEmptySwitchLatest.hidden = true;
+    dom.btnEmptySwitchLatest.dataset.targetPlanId = '';
+    if (state.loadError) {
+      dom.homeEmptyTitle.textContent = t(loc, 'homeLoadErrorTitle');
+      dom.homeEmptyHint.textContent = t(loc, 'homeLoadErrorHint', { error: state.loadError });
+      dom.btnHomeRetry.hidden = false;
+      dom.btnHomeRetry.textContent = t(loc, 'cardRetryBtn');
+      dom.btnEmptySettings.hidden = true;
+    } else {
+      dom.homeEmptyTitle.textContent = t(loc, 'homeLoadingTitle');
+      dom.homeEmptyHint.textContent = t(loc, 'homeLoadingHint');
+      dom.btnHomeRetry.hidden = true;
+      dom.btnEmptySettings.hidden = true;
+    }
+    return;
+  }
+
   patchGlobalDetailBar();
   patchGlobalPlanPicker();
   patchConvPlanPicker();
@@ -2544,7 +3127,35 @@ function patchMonitorViews() {
 
   dom.globalConsole.hidden = true;
 
-  // Route 2: Cold-opened unbound aux_pane (NEVER hides an already-present activePlan!)
+  // Priority 4: Pinned Plan Reclaimed / Missing ALWAYS renders reclaimed message even with 0 alternates
+  if (!plan && Boolean(sc.requestedPlanMissing)) {
+    const pinnedId = state.selectedPlanId || state.boundPlanId || null;
+    const rawConvPlans = Array.isArray(sc.conversationPlans) ? sc.conversationPlans : [];
+    const remainingConvPlans =
+      state.surface === 'aux_pane'
+        ? filterExecutedConvPlans(rawConvPlans, null).filter((p) => p?.id && p.id !== pinnedId)
+        : [];
+    dom.auxUnboundCard.hidden = true;
+    dom.homeEmptyTitle.textContent = t(loc, 'auxMissingPlanTitle');
+    if (remainingConvPlans.length > 0) {
+      dom.homeEmptyHint.textContent = tPlural(loc, 'auxMissingPlanHint', remainingConvPlans.length);
+      dom.btnEmptySwitchLatest.hidden = false;
+      dom.btnEmptySwitchLatest.textContent = t(loc, 'auxSwitchLatestPlanBtn');
+      dom.btnEmptySwitchLatest.dataset.targetPlanId = remainingConvPlans[0].id;
+    } else {
+      dom.homeEmptyHint.textContent = t(loc, 'auxMissingPlanHintEmpty');
+      dom.btnEmptySwitchLatest.hidden = true;
+      dom.btnEmptySwitchLatest.dataset.targetPlanId = '';
+    }
+    dom.btnHomeRetry.hidden = true;
+    dom.btnEmptySettings.hidden = false;
+    dom.homeEmpty.hidden = false;
+    dom.homeBoard.hidden = true;
+    dom.homeTabBar.hidden = true;
+    return;
+  }
+
+  // Priority 5: Cold-opened unbound aux_pane (NEVER hides an already-present activePlan!)
   const showAuxUnbound =
     state.surface === 'aux_pane' &&
     !state.boundConversationId &&
@@ -2562,33 +3173,20 @@ function patchMonitorViews() {
 
   dom.auxUnboundCard.hidden = true;
 
+  // Priority 6: Truly empty
   if (!plan) {
-    const loc = getLocale();
-    const pinnedId = state.selectedPlanId || state.boundPlanId || null;
-    const remainingConvPlans =
-      state.surface === 'aux_pane' && sc.requestedPlanMissing && Array.isArray(sc.conversationPlans)
-        ? sc.conversationPlans.filter((p) => p?.id && p.id !== pinnedId)
-        : [];
-    if (remainingConvPlans.length > 0) {
-      dom.homeEmptyTitle.textContent = t(loc, 'auxMissingPlanTitle');
-      dom.homeEmptyHint.textContent = t(loc, 'auxMissingPlanHint', {
-        count: remainingConvPlans.length,
-      });
-      dom.btnEmptySwitchLatest.hidden = false;
-      dom.btnEmptySwitchLatest.textContent = t(loc, 'auxSwitchLatestPlanBtn');
-      dom.btnEmptySwitchLatest.dataset.targetPlanId = remainingConvPlans[0].id;
-    } else {
-      dom.homeEmptyTitle.textContent = t(
-        loc,
-        state.isGlobalView ? 'globalEmptyTitle' : 'workersEmptyTitle',
-      );
-      dom.homeEmptyHint.textContent = t(
-        loc,
-        state.isGlobalView ? 'globalEmptyHint' : 'workersEmptyHint',
-      );
-      dom.btnEmptySwitchLatest.hidden = true;
-      dom.btnEmptySwitchLatest.dataset.targetPlanId = '';
-    }
+    dom.homeEmptyTitle.textContent = t(
+      loc,
+      state.isGlobalView ? 'globalEmptyTitle' : 'workersEmptyTitle',
+    );
+    dom.homeEmptyHint.textContent = t(
+      loc,
+      state.isGlobalView ? 'globalEmptyHint' : 'workersEmptyHint',
+    );
+    dom.btnHomeRetry.hidden = true;
+    dom.btnEmptySwitchLatest.hidden = true;
+    dom.btnEmptySwitchLatest.dataset.targetPlanId = '';
+    dom.btnEmptySettings.hidden = false;
     dom.homeEmpty.hidden = false;
     dom.homeBoard.hidden = true;
     dom.homeTabBar.hidden = true;
@@ -2637,41 +3235,53 @@ function patchOverviewSubView(plan, workerStates) {
   dom.overviewGoalText.textContent = plan.goal || plan.swarmTitle || t(loc, 'goalCardEmpty');
 
   const activeRunning = Math.max(0, m.running - m.stopping);
+  const summaryStatus = planSummaryStatus(plan, m);
   const metaParts = [];
   if (m.completed) metaParts.push(`${m.completed} ${t(loc, 'statusCompleted')}`);
   if (activeRunning) metaParts.push(`${activeRunning} ${t(loc, 'statusRunning')}`);
   if (m.stopping) metaParts.push(`${m.stopping} ${t(loc, 'statusStopping')}`);
   if (m.failed) metaParts.push(`${m.failed} ${t(loc, 'statusFailed')}`);
   if (m.interrupted) metaParts.push(`${m.interrupted} ${t(loc, 'statusInterrupted')}`);
+  if (m.pending) metaParts.push(`${m.pending} ${t(loc, 'statusPending')}`);
   const summaryHtml = escapeHtml(metaParts.join(' · '));
-  const cwdHtml = plan.cwd ? ` · <span class="goal-cwd">${escapeHtml(plan.cwd)}</span>` : '';
+  const cwdHtml = plan.cwd ? `${summaryHtml ? ' · ' : ''}<span class="goal-cwd">${escapeHtml(plan.cwd)}</span>` : '';
   const metaHtml = `${summaryHtml}${cwdHtml}`;
   if (dom.overviewGoalMeta.dataset.sig !== metaHtml) {
     dom.overviewGoalMeta.dataset.sig = metaHtml;
     dom.overviewGoalMeta.innerHTML = metaHtml;
   }
 
-  // Progress summary bar badge state
-  if (m.running > 0) {
-    const onlyStopping = m.stopping === m.running;
-    dom.overviewCheckBadge.style.background = onlyStopping
-      ? 'var(--saffron-soft)'
-      : 'var(--iris-soft)';
-    dom.overviewCheckBadge.style.color = onlyStopping ? 'var(--saffron)' : 'var(--iris-text)';
+  // Progress summary bar badge state — unified with planSummaryStatus (ONLY completed gets green ✓!)
+  dom.overviewCheckBadge.dataset.status = summaryStatus;
+  if (summaryStatus === 'running') {
+    dom.overviewCheckBadge.style.background = 'var(--iris-soft)';
+    dom.overviewCheckBadge.style.color = 'var(--iris-text)';
     dom.overviewCheckBadge.innerHTML = '<span class="spin-ring"></span>';
-  } else if (m.failed > 0) {
+  } else if (summaryStatus === 'stopping') {
+    dom.overviewCheckBadge.style.background = 'var(--saffron-soft)';
+    dom.overviewCheckBadge.style.color = 'var(--saffron)';
+    dom.overviewCheckBadge.innerHTML = '<span class="spin-ring"></span>';
+  } else if (summaryStatus === 'failed' || summaryStatus === 'cancelled') {
     dom.overviewCheckBadge.style.background = 'var(--danger-soft)';
     dom.overviewCheckBadge.style.color = 'var(--danger)';
     dom.overviewCheckBadge.textContent = '✕';
-  } else {
+  } else if (summaryStatus === 'interrupted' || summaryStatus === 'revision_requested') {
+    dom.overviewCheckBadge.style.background = 'var(--saffron-soft)';
+    dom.overviewCheckBadge.style.color = 'var(--saffron)';
+    dom.overviewCheckBadge.textContent = '■';
+  } else if (summaryStatus === 'completed') {
     dom.overviewCheckBadge.style.background = 'var(--ok-soft)';
     dom.overviewCheckBadge.style.color = 'var(--ok)';
     dom.overviewCheckBadge.textContent = '✓';
+  } else {
+    dom.overviewCheckBadge.style.background = 'var(--surface-2)';
+    dom.overviewCheckBadge.style.color = 'var(--fg-muted, var(--fg-3))';
+    dom.overviewCheckBadge.textContent = '○';
   }
 
   // Progress summary bar
   let sumHtml = escapeHtml(
-    t(loc, 'overviewProgressDone', { completed: m.completed, total: m.total }),
+    tPlural(loc, 'overviewProgressDone', m.total, { completed: m.completed, total: m.total }),
   );
   if (activeRunning) {
     sumHtml += `<span style="color:var(--iris-text);">${escapeHtml(t(loc, 'progressRunningSuffix', { running: activeRunning }))}</span>`;
@@ -2684,6 +3294,9 @@ function patchOverviewSubView(plan, workerStates) {
   }
   if (m.interrupted) {
     sumHtml += `<span style="color:var(--saffron);">${escapeHtml(t(loc, 'progressInterruptedSuffix', { interrupted: m.interrupted }))}</span>`;
+  }
+  if (m.pending) {
+    sumHtml += `<span style="color:var(--fg-muted, var(--fg-3));">${escapeHtml(t(loc, 'progressPendingSuffix', { pending: m.pending }))}</span>`;
   }
   if (dom.overviewSummaryLine.dataset.sig !== sumHtml) {
     dom.overviewSummaryLine.dataset.sig = sumHtml;
@@ -2698,14 +3311,17 @@ function patchOverviewSubView(plan, workerStates) {
     dom.overviewSummaryStats.textContent = statTxt;
   }
 
+  dom.btnToggleTasks.setAttribute('aria-expanded', state.tasksOpen ? 'true' : 'false');
   dom.tasksAcc.classList.toggle('is-open', state.tasksOpen);
+  dom.tasksAcc.setAttribute('aria-hidden', state.tasksOpen ? 'false' : 'true');
+  dom.tasksAcc.inert = !state.tasksOpen;
   dom.tasksCaret.classList.toggle('is-open', state.tasksOpen);
 
   const ovSig = `${loc}|${plan.id}|${workers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
       const eff = getWorkerEffectiveStatus(plan, st);
-      return `${w.name}:${eff}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${(st?.currentActivity || '').slice(0, 40)}:${(st?.lastMessage || '').length}`;
+      return `${w.name}:${eff}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${st?.turns?.length || 0}:${(st?.currentActivity || '').slice(0, 40)}:${(st?.lastMessage || '').length}`;
     })
     .join('|')}`;
 
@@ -2714,7 +3330,7 @@ function patchOverviewSubView(plan, workerStates) {
 
   dom.lblOverviewThreads.textContent = t(loc, 'overviewThreadsTitle', { count: workers.length });
 
-  // Checklist rows
+  // Checklist rows (keyboard accessible)
   dom.tasksChecklist.innerHTML = workers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
@@ -2723,19 +3339,19 @@ function patchOverviewSubView(plan, workerStates) {
       const av = getWorkerAvatar(w.name, workers);
       const dur = st?.lastDurationMs ? ` · ${formatDurationMs(st.lastDurationMs)}` : '';
       return `
-        <div class="task-check-row dala-trans" data-jump-worker="${escapeHtml(w.name)}">
+        <div class="task-check-row dala-trans" data-jump-worker="${escapeHtml(w.name)}" role="button" tabindex="0">
           <div class="task-check-left">
             ${renderAvatarBadge(av, 22, eff)}
             <span class="mono" style="color:var(--fg);">@${escapeHtml(w.name)}</span>
             <span class="tiny truncate">${escapeHtml(stripMarkdownInline(w.task || w.role || '', 60))}</span>
           </div>
-          <span class="mono tiny" style="color:${sc.text};flex-shrink:0;">${escapeHtml(statusLabel(eff, loc))}${escapeHtml(dur)}</span>
+          <span class="mono tiny" style="color:${sc.text};flex-shrink:0;">${escapeHtml(statusLabel(eff, loc, 'worker'))}${escapeHtml(dur)}</span>
         </div>
       `;
     })
     .join('');
 
-  // Threads list
+  // Threads list (real status/activity pills — NO fake guessed percentages!)
   dom.overviewThreads.innerHTML = workers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
@@ -2745,23 +3361,23 @@ function patchOverviewSubView(plan, workerStates) {
       const oneLine = getWorkerOneLine(plan, w, st, loc);
       const prog = getWorkerProgress(plan, st, loc);
       return `
-        <div class="dala-row-card dala-trans thread-row" data-jump-worker="${escapeHtml(w.name)}">
+        <div class="dala-row-card dala-trans thread-row" data-jump-worker="${escapeHtml(w.name)}" role="button" tabindex="0">
           <div class="thread-left">
             ${renderAvatarBadge(av, 34, eff)}
             <div class="thread-text">
               <div class="thread-head">
                 <span class="thread-name mono">@${escapeHtml(w.name)}</span>
-                <span class="thread-status" style="color:${sc.text};">${escapeHtml(statusLabel(eff, loc))}</span>
+                <span class="thread-status" style="color:${sc.text};">${escapeHtml(statusLabel(eff, loc, 'worker'))}</span>
               </div>
               <div class="thread-oneline">${escapeHtml(oneLine)}</div>
             </div>
           </div>
           <div class="thread-right">
-            <div class="mini-bar-track">
-              <div class="mini-bar-fill" style="width:${prog.pct}%;background:${sc.main};"></div>
-            </div>
-            <span class="thread-meta-val">${escapeHtml(prog.label)}</span>
-            <span class="tiny">›</span>
+            <span class="thread-state-pill is-${escapeHtml(prog.norm)}" data-status="${escapeHtml(eff)}" style="color:${sc.text};background:${sc.bg};border-color:${sc.border};">
+              ${prog.isActive ? '<span class="spin-ring thread-spin" aria-hidden="true"></span>' : `<span aria-hidden="true">${sc.icon}</span>`}
+              <span>${escapeHtml(prog.label)}</span>
+            </span>
+            <span class="tiny" aria-hidden="true">›</span>
           </div>
         </div>
       `;
@@ -2774,7 +3390,7 @@ function patchOverviewSubView(plan, workerStates) {
       ${renderAvatarBadge(COORDINATOR_BEE_CFG, 42, m.running > 0 ? 'running' : 'coordinator', m.running > 0 ? 'st-running' : 'st-coordinator')}
       <div class="team-tile-info">
         <div class="team-tile-name">${escapeHtml(t(loc, 'overviewCoordinatorName'))}</div>
-        <div class="team-tile-sub">${escapeHtml(t(loc, 'overviewCoordinatorSub', { count: workers.length }))}</div>
+        <div class="team-tile-sub">${escapeHtml(tPlural(loc, 'overviewCoordinatorSub', workers.length))}</div>
       </div>
     </div>
   `;
@@ -2786,12 +3402,12 @@ function patchOverviewSubView(plan, workerStates) {
       const sc = statusPalette(eff);
       const av = getWorkerAvatar(w.name, workers);
       return `
-        <div class="dala-row-card dala-trans team-tile is-clickable" data-jump-worker="${escapeHtml(w.name)}">
+        <div class="dala-row-card dala-trans team-tile is-clickable" data-jump-worker="${escapeHtml(w.name)}" role="button" tabindex="0">
           ${renderAvatarBadge(av, 42, eff)}
           <div class="team-tile-info">
             <div class="team-tile-top">
               <span class="team-tile-name mono">@${escapeHtml(w.name)}</span>
-              <span class="tiny" style="color:${sc.text};flex-shrink:0;">· ${escapeHtml(statusLabel(eff, loc))}</span>
+              <span class="tiny" style="color:${sc.text};flex-shrink:0;">· ${escapeHtml(statusLabel(eff, loc, 'worker'))}</span>
             </div>
             <div class="team-tile-sub">${escapeHtml(w.modelDisplayName || w.model)} · ${escapeHtml(w.reasoningEffort || 'high')}</div>
           </div>
@@ -2823,15 +3439,16 @@ function renderStepIcon(kind, ok, level, interrupted = false) {
 function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
   const workedOpen = state.expandedWorked.has(turn.id);
   const thoughtOpen = state.expandedThoughts.has(turn.id);
-  const eff = getWorkerEffectiveStatus(plan, st);
-  const sc = statusPalette(eff);
+  // Use THAT turn's own status so Turn 1 (completed) stays green even when Turn 2 failed!
+  const turnStatus = turn.status || getWorkerEffectiveStatus(plan, st);
+  const sc = statusPalette(turnStatus);
   const workers = plan.workers || [];
   const baseDir = st?.workingDirectory || st?.worktreePath || plan.cwd || '';
   const hasTrace =
     turn.thoughts.length > 0 || turn.steps.length > 0 || Boolean(turn.liveCommand);
 
   return `
-    <div class="native-turn">
+    <div class="native-turn" data-turn-status="${escapeHtml(turnStatus)}">
       ${
         turn.prompt
           ? `
@@ -2854,9 +3471,9 @@ function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
             ? `
           <div class="agent-turn-head">
             <button type="button" class="agent-jump-btn dala-trans" data-open-single="${escapeHtml(w.name)}">
-              ${renderAvatarBadge(getWorkerAvatar(w.name, workers), 28, eff)}
+              ${renderAvatarBadge(getWorkerAvatar(w.name, workers), 28, turnStatus)}
               <span class="mono" style="font-size:12px;font-weight:500;">@${escapeHtml(w.name)}</span>
-              <span class="status-pill" style="background:${sc.bg};color:${sc.text};">${escapeHtml(statusLabel(eff, loc))}</span>
+              <span class="status-pill" data-status="${escapeHtml(turnStatus)}" style="background:${sc.bg};color:${sc.text};">${escapeHtml(statusLabel(turnStatus, loc, 'worker'))}</span>
               <span class="tiny" style="color:var(--saffron);">${escapeHtml(t(loc, 'feedOpenWindow'))}</span>
             </button>
             <span class="tiny mono">${escapeHtml(formatShortTime(turn.ts))}</span>
@@ -2870,24 +3487,24 @@ function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
             hasTrace || turn.isRunning || turn.isStopping
               ? `
             <div>
-              <button type="button" class="acc-toggle-btn dala-trans" data-toggle-worked="${escapeHtml(turn.id)}">
+              <button type="button" class="acc-toggle-btn dala-trans" data-toggle-worked="${escapeHtml(turn.id)}" aria-expanded="${workedOpen ? 'true' : 'false'}">
                 ${turn.isRunning || turn.isStopping ? '<span class="spin-ring"></span>' : ''}
                 <span>${escapeHtml(turn.workedLabel)}</span>
                 <span class="caret-rot${workedOpen ? ' is-open' : ''}">›</span>
               </button>
-              <div class="acc-wrap${workedOpen ? ' is-open' : ''}">
+              <div class="acc-wrap${workedOpen ? ' is-open' : ''}" aria-hidden="${workedOpen ? 'false' : 'true'}"${workedOpen ? '' : ' inert'}>
                 <div class="acc-inner">
                   <div class="worked-timeline">
                     ${
                       turn.thoughts.length
                         ? `
                       <div>
-                        <button type="button" class="acc-toggle-btn dala-trans" data-toggle-thought="${escapeHtml(turn.id)}">
+                        <button type="button" class="acc-toggle-btn dala-trans" data-toggle-thought="${escapeHtml(turn.id)}" aria-expanded="${thoughtOpen ? 'true' : 'false'}">
                           <span style="color:var(--saffron);">✦</span>
                           <span>${escapeHtml(t(loc, 'feedThoughtLabel', { count: turn.thoughts.length }))}</span>
                           <span class="caret-rot${thoughtOpen ? ' is-open' : ''}">›</span>
                         </button>
-                        <div class="acc-wrap${thoughtOpen ? ' is-open' : ''}">
+                        <div class="acc-wrap${thoughtOpen ? ' is-open' : ''}" aria-hidden="${thoughtOpen ? 'false' : 'true'}"${thoughtOpen ? '' : ' inert'}>
                           <div class="acc-inner">
                             <div class="thought-box">${escapeHtml(turn.thoughts.join('\n'))}</div>
                           </div>
@@ -3069,7 +3686,7 @@ function patchFeedSubView(animateBody = false) {
       dom.boardWindowHeader.innerHTML = `
         <div class="board-all-head">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-            <span style="font-weight:500;color:var(--fg);">${escapeHtml(t(loc, 'feedAllHeaderTitle', { count: workers.length }))}</span>
+            <span style="font-weight:500;color:var(--fg);">${escapeHtml(tPlural(loc, 'feedAllHeaderTitle', workers.length))}</span>
             <span class="tiny">${escapeHtml(parts.join(' · '))}</span>
           </div>
           <span class="tiny" style="color:var(--saffron);">${escapeHtml(t(loc, 'feedAllHeaderHint'))}</span>
@@ -3078,13 +3695,18 @@ function patchFeedSubView(animateBody = false) {
     }
   } else if (activeWorker) {
     const eff = getWorkerEffectiveStatus(plan, activeSt);
-    const isRun = normalizeAvatarStatus(eff) === 'running';
+    const norm = normalizeAvatarStatus(eff);
+    const isRun = norm === 'running' || norm === 'stopping';
     const sc = statusPalette(eff);
     const singleStopKey = `${plan.id}:${activeWorker.name}`;
-    const armed = state.stopSingleArmed === singleStopKey;
     const stopping =
+      eff === 'stopping' ||
       state.stoppingKeys.has(singleStopKey) ||
       state.stoppingKeys.has(`${plan.id}:__all__`);
+    if (stopping && state.stopSingleArmed === singleStopKey) {
+      state.stopSingleArmed = null;
+    }
+    const armed = state.stopSingleArmed === singleStopKey && !stopping;
     const durTxt = activeSt?.lastDurationMs ? formatDurationMs(activeSt.lastDurationMs) : '';
     const tokTxt = formatWorkerTokens(activeSt, loc);
     const shortBranch = activeSt?.branch ? activeSt.branch.split('/').pop() : '';
@@ -3100,7 +3722,7 @@ function patchFeedSubView(animateBody = false) {
             <div style="min-width:0;flex:1;">
               <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
                 <span class="mono" style="font-size:12.5px;font-weight:500;color:var(--fg);">@${escapeHtml(activeWorker.name)}</span>
-                <span class="status-pill" style="background:${sc.bg};color:${sc.text};">${sc.icon} ${escapeHtml(statusLabel(eff, loc))}</span>
+                <span class="status-pill" data-status="${escapeHtml(eff)}" style="background:${sc.bg};color:${sc.text};">${sc.icon} ${escapeHtml(statusLabel(eff, loc, 'worker'))}</span>
               </div>
               <div class="board-single-meta">
                 <span>${escapeHtml(activeWorker.modelDisplayName || activeWorker.model)} · ${escapeHtml(activeWorker.reasoningEffort || 'high')}</span>
@@ -3121,11 +3743,11 @@ function patchFeedSubView(animateBody = false) {
                   ? `
                 <span class="stop-confirm-inline motion-enter">
                   <span class="stop-confirm-label">${escapeHtml(t(loc, 'stopSinglePrompt'))}</span>
-                  <button type="button" id="btn-single-stop-yes" class="dala-danger-pill is-solid dala-trans" style="padding:3px 10px;" ${stopping ? 'disabled' : ''}>${escapeHtml(t(loc, 'confirmYes'))}</button>
-                  <button type="button" id="btn-single-stop-no" class="dala-ghost-pill dala-trans" style="padding:3px 10px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
+                  <button type="button" id="btn-single-stop-yes" class="dala-danger-pill is-solid dala-trans btn-confirm-sm" ${stopping ? 'disabled' : ''}>${escapeHtml(t(loc, 'confirmYes'))}</button>
+                  <button type="button" id="btn-single-stop-no" class="dala-ghost-pill dala-trans btn-confirm-sm">${escapeHtml(t(loc, 'confirmCancel'))}</button>
                 </span>
               `
-                  : `<button type="button" id="btn-single-stop-arm" class="dala-danger-pill dala-trans" ${stopping ? 'disabled' : ''} title="${escapeHtml(t(loc, 'workerStopTitle', { name: activeWorker.name }))}">${escapeHtml(t(loc, 'stopSingleBtn'))}</button>`
+                  : `<button type="button" id="btn-single-stop-arm" class="dala-danger-pill dala-trans" ${stopping ? 'disabled' : ''} title="${escapeHtml(t(loc, 'workerStopTitle', { name: activeWorker.name }))}">${escapeHtml(stopping ? t(loc, 'statusStopping') : t(loc, 'stopSingleBtn'))}</button>`
                 : ''
             }
           </div>
@@ -3146,6 +3768,7 @@ function patchFeedSubView(animateBody = false) {
         });
       });
       document.getElementById('btn-single-stop-arm')?.addEventListener('click', () => {
+        if (stopping) return;
         state.stopSingleArmed = singleStopKey;
         patchFeedSubView(false);
       });
@@ -3177,7 +3800,7 @@ function patchFeedStreamOnly(animateBody = false) {
   const isAll = state.boardFilter === 'all';
   const targetWorkers = isAll ? workers : workers.filter((w) => w.name === state.boardFilter);
 
-  const streamSig = `${loc}|${plan.id}|${state.boardFilter}|${state.boardMode}|${[...state.expandedWorked].join(',')}|${[...state.expandedThoughts].join(',')}|${targetWorkers
+  const streamSig = `${loc}|${state.isGlobalView ? 'g' : 'a'}|${plan.id}|${state.boardFilter}|${state.boardMode}|${[...state.expandedWorked].join(',')}|${[...state.expandedThoughts].join(',')}|${targetWorkers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
       const evs = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
@@ -3192,7 +3815,7 @@ function patchFeedStreamOnly(animateBody = false) {
         ? `${lastTr.turnIndex || turns.length}|${lastTr.status || ''}|${lastTr.completedAt || ''}|${(lastTr.response || '').length}|${lastTr.error || ''}`
         : '';
       const lastMsg = st?.lastMessage || '';
-      return `${w.name}:${st?.status || ''}:${evs.length}:${firstEvTs}:${tailEvSig}:${turns.length}:${lastTrSig}:${lastMsg.length}:${lastMsg.slice(-24)}:${st?.currentActivity || ''}:${st?.error || st?.lastError || ''}`;
+      return `${w.name}:${st?.status || ''}:${Boolean(st?.sessionReclaimedAt)}:${evs.length}:${firstEvTs}:${tailEvSig}:${turns.length}:${lastTrSig}:${lastMsg.length}:${lastMsg.slice(-24)}:${st?.currentActivity || ''}:${st?.error || st?.lastError || ''}`;
     })
     .join('|')}`;
 
@@ -3206,7 +3829,9 @@ function patchFeedStreamOnly(animateBody = false) {
     const blocks = [];
     for (const w of targetWorkers) {
       const st = workerStates.find((x) => x.workerName === w.name);
-      const turns = buildWorkerTurnsViewModel(plan, w, st, loc);
+      const turns = buildWorkerTurnsViewModel(plan, w, st, loc, {
+        isGlobalView: state.isGlobalView,
+      });
       for (const tr of turns) {
         blocks.push(renderNativeTurnHtml(plan, w, st, tr, isAll, loc));
       }
@@ -3232,11 +3857,11 @@ function patchFeedStreamOnly(animateBody = false) {
                     ? 'var(--saffron)'
                     : r.status === 'ok'
                       ? 'var(--ok)'
-                      : 'var(--fg-3)';
+                      : 'var(--fg-muted, var(--fg-3))';
               return `
-                <div class="raw-log-row dala-trans${exp ? ' is-expanded' : ''}" data-raw-key="${escapeHtml(r.key)}">
+                <div class="raw-log-row dala-trans${exp ? ' is-expanded' : ''}" data-raw-key="${escapeHtml(r.key)}" role="button" tabindex="0" aria-expanded="${exp ? 'true' : 'false'}">
                   <span class="tiny" style="flex-shrink:0;">${escapeHtml(formatShortTime(r.ts))}</span>
-                  ${isAll ? `<span style="color:${av.color};flex-shrink:0;">@${escapeHtml(r.workerName)}</span>` : ''}
+                  ${isAll ? `<span style="display:inline-flex;align-items:center;gap:5px;color:var(--fg);font-weight:500;flex-shrink:0;"><span class="raw-worker-dot" style="background:${av.color};" aria-hidden="true"></span>@${escapeHtml(r.workerName)}</span>` : ''}
                   <span class="raw-log-text">${escapeHtml(r.text)}</span>
                   <span style="color:${badgeColor};flex-shrink:0;">${escapeHtml(r.badge)}</span>
                 </div>
@@ -3263,8 +3888,14 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
       return effW === 'running' || effW === 'stopping';
     });
     const jumpW = failedW || runW || workers[0];
-    const jumpKind = failedW ? 'f' : runW ? 'r' : 'w';
-    const jumpKey = failedW ? 'feedJumpFailed' : runW ? 'feedJumpRunning' : 'feedJumpWorker';
+    const jumpKind = failedW ? (state.isGlobalView ? 'fg' : 'f') : runW ? 'r' : 'w';
+    const jumpKey = failedW
+      ? state.isGlobalView
+        ? 'feedJumpFailedReadonly'
+        : 'feedJumpFailed'
+      : runW
+        ? 'feedJumpRunning'
+        : 'feedJumpWorker';
     const footSig = `all|${loc}|${plan.id}|${jumpW?.name || ''}|${jumpKind}`;
     if (dom.boardFooter.dataset.sig === footSig) return;
     dom.boardFooter.dataset.sig = footSig;
@@ -3462,13 +4093,13 @@ function patchMembersSubView() {
               </div>
               <div class="member-head-right">
                 ${durTxt || tokTxt ? `<span class="tiny mono">${escapeHtml([durTxt, tokTxt].filter(Boolean).join(' · '))}</span>` : ''}
-                <span style="color:${sc.text};font-weight:500;">${sc.icon} ${escapeHtml(statusLabel(eff, loc))}</span>
+                <span style="color:${sc.text};font-weight:500;">${sc.icon} ${escapeHtml(statusLabel(eff, loc, 'worker'))}</span>
               </div>
             </div>
             <div class="member-oneline">${escapeHtml(oneLine)}</div>
           </div>
 
-          <div class="acc-wrap${open ? ' is-open' : ''}">
+          <div class="acc-wrap${open ? ' is-open' : ''}" aria-hidden="${open ? 'false' : 'true'}"${open ? '' : ' inert'}>
             <div class="acc-inner">
               <div class="member-body">
                 <div class="member-body-top">
@@ -3524,23 +4155,36 @@ function patchMembersSubView() {
 // =========================================================================
 // TAB 4: ORGANIC BEE-AVATAR CONSTELLATION GRAPH (100% Steady Nodes!)
 // =========================================================================
-function computeOrganicPositions(plan, workerStates, W, H, reseed = false) {
+function getGraphWorkerRing(plan, st) {
+  const norm = normalizeAvatarStatus(getWorkerEffectiveStatus(plan, st));
+  return norm === 'running' || norm === 'stopping' ? 'inner' : 'outer';
+}
+
+function computeOrganicPositions(plan, workerStates, W, H, reseed = false, preserveDragged = false) {
   if (reseed) graphPhysics.seedOffset += 0.92;
   const workers = plan.workers || [];
   const cx = W / 2;
   const cy = H / 2;
 
+  const prevNodes = preserveDragged ? new Map(graphPhysics.nodes) : new Map();
   const running = workers.filter(
-    (w) => normalizeAvatarStatus(getWorkerEffectiveStatus(plan, workerStates.find((x) => x.workerName === w.name))) === 'running',
+    (w) => getGraphWorkerRing(plan, workerStates.find((x) => x.workerName === w.name)) === 'inner',
   );
   const others = workers.filter(
-    (w) => normalizeAvatarStatus(getWorkerEffectiveStatus(plan, workerStates.find((x) => x.workerName === w.name))) !== 'running',
+    (w) => getGraphWorkerRing(plan, workerStates.find((x) => x.workerName === w.name)) !== 'inner',
   );
 
   const raw = new Map();
+  const pinnedNames = new Set();
   const innerRx = Math.min(W * 0.25, 195);
   const innerRy = Math.min(H * 0.27, 130);
   running.forEach((w, idx) => {
+    const prev = prevNodes.get(w.name);
+    if (preserveDragged && prev?.dragged) {
+      raw.set(w.name, { x: prev.x, y: prev.y });
+      pinnedNames.add(w.name);
+      return;
+    }
     const a = graphPhysics.seedOffset + idx * ((Math.PI * 2) / Math.max(running.length, 1)) + 0.35;
     const jitterR = 0.92 + ((idx * 37) % 17) / 100;
     raw.set(w.name, {
@@ -3552,6 +4196,12 @@ function computeOrganicPositions(plan, workerStates, W, H, reseed = false) {
   const outerRx = Math.min(W * 0.40, 325);
   const outerRy = Math.min(H * 0.39, 185);
   others.forEach((w, idx) => {
+    const prev = prevNodes.get(w.name);
+    if (preserveDragged && prev?.dragged) {
+      raw.set(w.name, { x: prev.x, y: prev.y });
+      pinnedNames.add(w.name);
+      return;
+    }
     const a = graphPhysics.seedOffset + 0.85 + idx * ((Math.PI * 2) / Math.max(others.length, 1));
     const jitterR = 0.88 + ((idx * 53) % 21) / 100;
     raw.set(w.name, {
@@ -3569,17 +4219,23 @@ function computeOrganicPositions(plan, workerStates, W, H, reseed = false) {
 
   for (let iter = 0; iter < 42; iter++) {
     for (let i = 0; i < names.length; i++) {
-      const a = raw.get(names[i]);
-      const dcx = a.x - cx;
-      const dcy = a.y - cy;
-      const dc = Math.hypot(dcx, dcy) || 1;
-      if (dc < centerMinDist) {
-        const push = (centerMinDist - dc) * 0.28;
-        a.x += (dcx / dc) * push;
-        a.y += (dcy / dc) * push;
+      const nameA = names[i];
+      const a = raw.get(nameA);
+      const aPinned = pinnedNames.has(nameA);
+      if (!aPinned) {
+        const dcx = a.x - cx;
+        const dcy = a.y - cy;
+        const dc = Math.hypot(dcx, dcy) || 1;
+        if (dc < centerMinDist) {
+          const push = (centerMinDist - dc) * 0.28;
+          a.x += (dcx / dc) * push;
+          a.y += (dcy / dc) * push;
+        }
       }
       for (let j = i + 1; j < names.length; j++) {
-        const b = raw.get(names[j]);
+        const nameB = names[j];
+        const b = raw.get(nameB);
+        const bPinned = pinnedNames.has(nameB);
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const d = Math.hypot(dx, dy) || 1;
@@ -3587,10 +4243,14 @@ function computeOrganicPositions(plan, workerStates, W, H, reseed = false) {
           const push = (minGap - d) * 0.26;
           const ux = dx / d;
           const uy = dy / d;
-          a.x -= ux * push;
-          a.y -= uy * push;
-          b.x += ux * push;
-          b.y += uy * push;
+          if (!aPinned) {
+            a.x -= ux * push;
+            a.y -= uy * push;
+          }
+          if (!bPinned) {
+            b.x += ux * push;
+            b.y += uy * push;
+          }
         }
       }
       a.x = Math.max(padX, Math.min(W - padX, a.x));
@@ -3601,8 +4261,51 @@ function computeOrganicPositions(plan, workerStates, W, H, reseed = false) {
   graphPhysics.nodes.clear();
   for (const w of workers) {
     const p = raw.get(w.name) || { x: cx, y: cy };
-    graphPhysics.nodes.set(w.name, { x: p.x, y: p.y, dragged: false });
+    const ring = getGraphWorkerRing(plan, workerStates.find((x) => x.workerName === w.name));
+    graphPhysics.nodes.set(w.name, {
+      x: p.x,
+      y: p.y,
+      dragged: pinnedNames.has(w.name),
+      ring,
+    });
   }
+}
+
+function positionGraphTooltip(nodeEl, stageEl, stageW, stageH) {
+  if (!nodeEl || !stageEl) return;
+  const tip = nodeEl.querySelector('.hive-tooltip');
+  if (!tip) return;
+  const pad = 8;
+  const W = Math.max(180, stageEl.clientWidth || stageW || 340);
+  const H = Math.max(200, stageEl.clientHeight || stageH || 400);
+  const maxTipW = Math.max(150, W - pad * 2);
+  tip.style.maxWidth = `${maxTipW}px`;
+
+  const stageRect = stageEl.getBoundingClientRect();
+  const nodeRect = nodeEl.getBoundingClientRect();
+  const tipW = Math.min(maxTipW, Math.max(150, tip.offsetWidth || 210));
+  const tipH = Math.max(64, tip.offsetHeight || 92);
+
+  const nodeLeftInStage = nodeRect.width ? nodeRect.left - stageRect.left : parseFloat(nodeEl.style.left) - 42;
+  const nodeTopInStage = nodeRect.height ? nodeRect.top - stageRect.top : parseFloat(nodeEl.style.top) - 36;
+  const nodeW = nodeRect.width || 84;
+  const nodeH = nodeRect.height || 72;
+
+  const rawStageLeft = nodeLeftInStage + nodeW / 2 - tipW / 2;
+  const clampedStageLeft = Math.max(pad, Math.min(rawStageLeft, W - tipW - pad));
+  const localLeft = clampedStageLeft - nodeLeftInStage;
+
+  const preferAboveTop = nodeTopInStage - tipH - 10;
+  const preferBelowTop = nodeTopInStage + nodeH + 10;
+  const rawStageTop = preferAboveTop >= pad ? preferAboveTop : preferBelowTop;
+  const clampedStageTop = Math.max(pad, Math.min(rawStageTop, Math.max(pad, H - tipH - pad)));
+  const localTop = clampedStageTop - nodeTopInStage;
+
+  tip.classList.add('is-clamped');
+  tip.style.left = `${Math.round(localLeft)}px`;
+  tip.style.top = `${Math.round(localTop)}px`;
+  tip.style.bottom = 'auto';
+  tip.style.transform = 'none';
 }
 
 function patchGraphSubView(forceRelayout = false) {
@@ -3613,11 +4316,20 @@ function patchGraphSubView(forceRelayout = false) {
   const workers = plan.workers || [];
 
   const rect = dom.graphStage.getBoundingClientRect();
-  const W = Math.max(340, Math.round(rect.width || graphPhysics.stageW || 640));
-  const H = Math.max(400, Math.round(rect.height || 460));
+  const W = Math.max(280, Math.round(rect.width || graphPhysics.stageW || 640));
+  const H = Math.max(380, Math.round(rect.height || 460));
   const planChanged = graphPhysics.planId !== plan.id;
   const widthChanged = Math.abs(W - graphPhysics.stageW) > 28;
   const countChanged = graphPhysics.nodes.size !== workers.length;
+  const ringChanged =
+    !planChanged &&
+    !countChanged &&
+    workers.some((w) => {
+      const prev = graphPhysics.nodes.get(w.name);
+      if (!prev || prev.dragged) return false;
+      const nextRing = getGraphWorkerRing(plan, workerStates.find((x) => x.workerName === w.name));
+      return prev.ring && prev.ring !== nextRing;
+    });
 
   const sig = `${loc}|${plan.id}|${W}x${H}|${forceRelayout ? Math.random() : 'steady'}|${workers
     .map((w) => {
@@ -3628,7 +4340,14 @@ function patchGraphSubView(forceRelayout = false) {
     })
     .join('|')}`;
 
-  if (!forceRelayout && !planChanged && !widthChanged && !countChanged && dom.graphStage.dataset.sig === sig) {
+  if (
+    !forceRelayout &&
+    !planChanged &&
+    !widthChanged &&
+    !countChanged &&
+    !ringChanged &&
+    dom.graphStage.dataset.sig === sig
+  ) {
     return;
   }
   dom.graphStage.dataset.sig = sig;
@@ -3637,7 +4356,9 @@ function patchGraphSubView(forceRelayout = false) {
   graphPhysics.stageH = H;
 
   if (forceRelayout || planChanged || widthChanged || countChanged) {
-    computeOrganicPositions(plan, workerStates, W, H, forceRelayout);
+    computeOrganicPositions(plan, workerStates, W, H, forceRelayout, false);
+  } else if (ringChanged) {
+    computeOrganicPositions(plan, workerStates, W, H, false, true);
   }
 
   const cx = W / 2;
@@ -3645,12 +4366,12 @@ function patchGraphSubView(forceRelayout = false) {
   const m = collectPlanMetrics(plan, workerStates);
 
   const ambientTris = [
-    { x: 0.10, y: 0.16, c: '#8052ff', s: 7, r: 12 },
-    { x: 0.88, y: 0.14, c: '#ffb829', s: 6, r: 44 },
-    { x: 0.14, y: 0.84, c: '#22b89a', s: 7, r: -18 },
-    { x: 0.90, y: 0.82, c: '#8052ff', s: 6, r: 28 },
-    { x: 0.62, y: 0.10, c: '#5cc8ff', s: 5, r: 70 },
-    { x: 0.34, y: 0.90, c: '#ffb829', s: 5, r: -35 },
+    { x: 0.10, y: 0.16, c: 'var(--graph-edge-running, var(--iris))', s: 7, r: 12 },
+    { x: 0.88, y: 0.14, c: 'var(--graph-edge-stopping, var(--saffron))', s: 6, r: 44 },
+    { x: 0.14, y: 0.84, c: 'var(--graph-edge-completed, var(--ok))', s: 7, r: -18 },
+    { x: 0.90, y: 0.82, c: 'var(--graph-edge-running, var(--iris))', s: 6, r: 28 },
+    { x: 0.62, y: 0.10, c: 'var(--iris-text)', s: 5, r: 70 },
+    { x: 0.34, y: 0.90, c: 'var(--graph-edge-stopping, var(--saffron))', s: 5, r: -35 },
   ]
     .map((tr) => {
       const px = (tr.x * W).toFixed(1);
@@ -3661,8 +4382,8 @@ function patchGraphSubView(forceRelayout = false) {
 
   dom.graphStage.innerHTML = `
     <svg id="hive-edges-svg" class="hive-edges-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.25, 195)}" ry="${Math.min(H * 0.27, 130)}" fill="none" stroke="rgba(128,82,255,0.14)" stroke-width="1" stroke-dasharray="4 6" />
-      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.40, 325)}" ry="${Math.min(H * 0.39, 185)}" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="1" stroke-dasharray="3 8" />
+      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.25, 195)}" ry="${Math.min(H * 0.27, 130)}" fill="none" stroke="var(--graph-ring-inner, var(--iris-border))" stroke-width="1" stroke-dasharray="4 6" />
+      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.40, 325)}" ry="${Math.min(H * 0.39, 185)}" fill="none" stroke="var(--graph-ring-outer, var(--border-2))" stroke-width="1" stroke-dasharray="3 8" />
       ${ambientTris}
       <g id="hive-edge-group"></g>
     </svg>
@@ -3671,7 +4392,7 @@ function patchGraphSubView(forceRelayout = false) {
       <div class="hive-halo">
         ${renderAvatarBadge(COORDINATOR_BEE_CFG, 60, m.running > 0 ? 'running' : 'coordinator', m.running > 0 ? 'st-running' : 'st-coordinator')}
       </div>
-      <div class="hive-node-pill" style="border-color:rgba(255,184,41,0.42);">
+      <div class="hive-node-pill" style="border-color:var(--graph-hub-border, var(--saffron-border));">
         <span style="font-weight:500;">${escapeHtml(t(loc, 'graphCoordinatorTitle'))}</span>
         <span style="color:var(--saffron);">${m.completed}/${m.total}</span>
       </div>
@@ -3697,13 +4418,14 @@ function patchGraphSubView(forceRelayout = false) {
         const durTxt = st?.lastDurationMs ? formatDurationMs(st.lastDurationMs) : '';
         const tokTxt = formatWorkerTokens(st, loc);
         const shortName = w.name.length > 14 ? `${w.name.slice(0, 13)}…` : w.name;
+        const stLabelText = statusLabel(eff, loc, 'worker');
 
         return `
-          <div class="hive-node${tipBelow ? ' tip-below' : ''}" data-hive-node="${escapeHtml(w.name)}" style="left:${pos.x.toFixed(1)}px;top:${pos.y.toFixed(1)}px;">
+          <div class="hive-node${tipBelow ? ' tip-below' : ''}" data-hive-node="${escapeHtml(w.name)}" role="button" tabindex="0" aria-label="@${escapeHtml(w.name)} (${escapeHtml(stLabelText)})" style="left:${pos.x.toFixed(1)}px;top:${pos.y.toFixed(1)}px;">
             <div class="hive-tooltip">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
                 <span class="mono" style="font-weight:500;color:var(--fg);">@${escapeHtml(w.name)}</span>
-                <span style="color:${sc.text};">${sc.icon} ${escapeHtml(statusLabel(eff, loc))}</span>
+                <span style="color:${sc.text};">${sc.icon} ${escapeHtml(stLabelText)}</span>
               </div>
               <div class="tiny" style="color:var(--fg-2);">${escapeHtml(stripMarkdownInline(w.task || w.role || '', 72))}</div>
               <div class="tiny mono">${escapeHtml(w.modelDisplayName || w.model)} · ${escapeHtml(w.reasoningEffort || 'high')}${durTxt ? ` · ${escapeHtml(durTxt)}` : ''}</div>
@@ -3733,7 +4455,7 @@ function patchGraphSubView(forceRelayout = false) {
       const eff = getWorkerEffectiveStatus(plan, st);
       const norm = normalizeAvatarStatus(eff);
       const sc = statusPalette(eff);
-      const isRun = norm === 'running';
+      const isRun = norm === 'running' || norm === 'stopping';
       const isHov = graphPhysics.hoveredName === w.name;
       const dx = phys.x - cx;
       const dy = phys.y - cy;
@@ -3749,23 +4471,37 @@ function patchGraphSubView(forceRelayout = false) {
               ? 'stroke-dasharray="3 5"'
               : '';
       html.push(
-        `<path d="M ${cx} ${cy} Q ${qx.toFixed(1)} ${qy.toFixed(1)}, ${phys.x.toFixed(1)} ${phys.y.toFixed(1)}" fill="none" stroke="${sc.main}" stroke-width="${isHov ? '2.2' : isRun ? '1.6' : '1.25'}" opacity="${isHov ? '1' : isRun ? '0.78' : '0.46'}" ${dashAttr} />`,
+        `<path d="M ${cx} ${cy} Q ${qx.toFixed(1)} ${qy.toFixed(1)}, ${phys.x.toFixed(1)} ${phys.y.toFixed(1)}" fill="none" stroke="${sc.edge || sc.main}" stroke-width="${isHov ? '2.2' : isRun ? '1.6' : '1.25'}" opacity="${isHov ? '1' : isRun ? '0.78' : '0.46'}" ${dashAttr} />`,
       );
     });
     edgeGroup.innerHTML = html.join('');
   };
   drawSteadyEdges();
 
-  // Steady hover + smooth pointer drag + click to open worker chat window
+  // Steady hover + keyboard activation + clamped tooltip + smooth pointer drag
   dom.graphStage.querySelectorAll('[data-hive-node]').forEach((el) => {
     const name = el.dataset.hiveNode;
-    el.addEventListener('pointerenter', () => {
+    positionGraphTooltip(el, dom.graphStage, W, H);
+    const onActivateVisual = () => {
       graphPhysics.hoveredName = name;
+      positionGraphTooltip(el, dom.graphStage, W, H);
       drawSteadyEdges();
-    });
-    el.addEventListener('pointerleave', () => {
-      graphPhysics.hoveredName = null;
-      drawSteadyEdges();
+    };
+    const onDeactivateVisual = () => {
+      if (graphPhysics.hoveredName === name) {
+        graphPhysics.hoveredName = null;
+        drawSteadyEdges();
+      }
+    };
+    el.addEventListener('pointerenter', onActivateVisual);
+    el.addEventListener('pointerleave', onDeactivateVisual);
+    el.addEventListener('focus', onActivateVisual);
+    el.addEventListener('blur', onDeactivateVisual);
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        jumpToWorkerChat(name);
+      }
     });
     el.addEventListener('pointerdown', (e) => {
       e.preventDefault();
@@ -3788,6 +4524,7 @@ function patchGraphSubView(forceRelayout = false) {
         el.style.left = `${phys.x.toFixed(1)}px`;
         el.style.top = `${phys.y.toFixed(1)}px`;
         el.classList.toggle('tip-below', phys.y < 140);
+        positionGraphTooltip(el, dom.graphStage, W, H);
         drawSteadyEdges();
       };
       const onUp = () => {
@@ -4040,7 +4777,8 @@ function patchCodexStatusCard() {
         if (a.code === 'auth_missing') {
           msg = t(loc, 'codexAlertAuthMissing');
         } else if (a.code === 'quota_critical') {
-          const winName = formatQuotaWindowName({ kind: a.windowKind }, loc);
+          const baseWin = formatQuotaWindowName({ kind: a.windowKind }, loc);
+          const winName = a.limitName ? `${a.limitName} · ${baseWin}` : baseWin;
           const resetStr = formatResetRelative(a.resetsAt, loc) || formatPlanTimeShort(a.resetsAt) || '—';
           msg = t(loc, 'codexAlertQuotaCritical', {
             win: winName,
@@ -4048,7 +4786,8 @@ function patchCodexStatusCard() {
             reset: resetStr,
           });
         } else if (a.code === 'quota_low') {
-          const winName = formatQuotaWindowName({ kind: a.windowKind }, loc);
+          const baseWin = formatQuotaWindowName({ kind: a.windowKind }, loc);
+          const winName = a.limitName ? `${a.limitName} · ${baseWin}` : baseWin;
           const resetStr = formatResetRelative(a.resetsAt, loc) || formatPlanTimeShort(a.resetsAt) || '—';
           msg = t(loc, 'codexAlertQuotaLow', {
             win: winName,
@@ -4073,7 +4812,7 @@ function patchCodexStatusCard() {
   if (dev.modelsCacheExists) {
     const mcTime = formatPlanTimeShort(dev.modelsCacheFetchedAt);
     pills.push(
-      `${t(loc, 'codexCacheLabel', { count: dev.modelsCount || 0 })}${mcTime ? ` · ${mcTime}` : ''}`,
+      `${tPlural(loc, 'codexCacheLabel', dev.modelsCount || 0)}${mcTime ? ` · ${mcTime}` : ''}`,
     );
   }
   if (typeof dev.diskFreeBytes === 'number' && dev.diskFreeBytes > 0) {
@@ -4121,10 +4860,7 @@ async function refreshCodexStatusAction(isManual = true) {
   state.codexRefreshing = true;
   patchCodexStatusCard();
   try {
-    const res = await app.callServerTool({
-      name: 'app_refresh_codex_status',
-      arguments: {},
-    });
+    const res = await callTool('app_refresh_codex_status', {});
     const cs = res?.structuredContent?.codexStatus;
     if (cs && state.dashboard) {
       state.dashboard.codexStatus = cs;
@@ -4181,16 +4917,21 @@ function patchSettingsScopeBar() {
     }
   }
 
-  if (!showScopeBar) return;
+  if (!showScopeBar) {
+    state.resetOverridesArmed = false;
+    if (dom.scopeResetConfirm) dom.scopeResetConfirm.hidden = true;
+    return;
+  }
 
   const overrideActive = Boolean(sc.overrideActive);
   const overrideCount = Array.isArray(sc.overriddenKeys)
     ? sc.overriddenKeys.length
     : Object.keys(sc.settingsOverride || {}).length;
+  const effectiveOverrideCount = Math.max(1, overrideCount);
 
   dom.settingsScopeBadge.className = `settings-scope-badge${overrideActive ? ' is-override' : ''}`;
   dom.settingsScopeBadge.textContent = overrideActive
-    ? t(loc, 'settingsScopeOverrideBadge', { count: Math.max(1, overrideCount) })
+    ? tPlural(loc, 'settingsScopeOverrideBadge', effectiveOverrideCount)
     : t(loc, 'settingsScopeInheritBadge');
 
   const isGlobalTab = state.settingsScope !== 'conversation';
@@ -4199,7 +4940,9 @@ function patchSettingsScopeBar() {
   dom.btnScopeConversation.className = `pill-seg-btn dala-trans${!isGlobalTab ? ' active-iris' : ''}`;
   dom.btnScopeConversation.textContent = `${!isGlobalTab ? '✓ ' : ''}${t(loc, 'settingsScopeConv')}`;
 
-  dom.btnResetConvOverrides.hidden = !overrideActive;
+  // Show Reset Overrides button ONLY inside the Session Overrides tab (`conversation` scope)
+  const showResetBtn = overrideActive && !isGlobalTab;
+  dom.btnResetConvOverrides.hidden = !showResetBtn;
   const renderedCid = sc.boundConversationId || null;
   const canResetConv =
     !state.switchingContext &&
@@ -4207,6 +4950,24 @@ function patchSettingsScopeBar() {
     renderedCid === state.boundConversationId;
   dom.btnResetConvOverrides.dataset.lockedDisabled = canResetConv ? '0' : '1';
   dom.btnResetConvOverrides.disabled = state.busy || !canResetConv;
+
+  if (!showResetBtn || !canResetConv) {
+    state.resetOverridesArmed = false;
+  }
+  const showResetConfirm = showResetBtn && state.resetOverridesArmed;
+  dom.scopeResetConfirm.hidden = !showResetConfirm;
+  if (showResetConfirm) {
+    dom.scopeResetConfirmText.textContent = tPlural(
+      loc,
+      'settingsResetConfirmPrompt',
+      effectiveOverrideCount,
+    );
+    dom.btnResetConvConfirm.textContent = t(loc, 'confirmYes');
+    dom.btnResetConvConfirm.dataset.lockedDisabled = canResetConv ? '0' : '1';
+    dom.btnResetConvConfirm.disabled = state.busy || !canResetConv;
+    dom.btnResetConvCancel.textContent = t(loc, 'confirmCancel');
+  }
+
   dom.settingsScopeHint.textContent = isGlobalTab
     ? t(loc, 'settingsScopeGlobalHint')
     : t(loc, 'settingsScopeConvHint');
@@ -4499,6 +5260,8 @@ function patchReclaimSettings() {
   // Safe inline two-step confirmation accordion
   if (!state.reclaimPending || isWorking) {
     dom.rcConfirmAcc.classList.remove('is-open');
+    dom.rcConfirmAcc.setAttribute('aria-hidden', 'true');
+    dom.rcConfirmAcc.inert = true;
     dom.rcConfirmBox.replaceChildren(); // revoke the previous confirmation and its keyboard action
     return;
   }
@@ -4545,6 +5308,8 @@ function patchReclaimSettings() {
     patchReclaimSettings();
   });
   dom.rcConfirmAcc.classList.add('is-open');
+  dom.rcConfirmAcc.setAttribute('aria-hidden', 'false');
+  dom.rcConfirmAcc.inert = false;
 }
 
 // =========================================================================
@@ -4569,10 +5334,7 @@ async function runProactiveReclaim(mode = 'safe') {
     if (state.dashboard?.activePlan?.id) {
       args.protectPlanId = state.dashboard.activePlan.id;
     }
-    const res = await app.callServerTool({
-      name: 'codex_reclaim_resources',
-      arguments: args,
-    });
+    const res = await callTool('codex_reclaim_resources', args);
     if (res?.isError) throw new Error(res.content?.[0]?.text || 'Reclaim failed');
 
     const sc = res?.structuredContent;
@@ -4646,9 +5408,10 @@ async function sendFollowupAction(planId, workerName, expectedConversationId = u
   patchFeedSubView(false);
 
   try {
-    const res = await app.callServerTool({
-      name: 'codex_worker_send',
-      arguments: { planId, workerName, message: draft },
+    const res = await callTool('codex_worker_send', {
+      planId,
+      workerName,
+      message: draft,
     });
     if (res?.isError) throw new Error(res.content?.[0]?.text || 'Follow-up failed');
     state.followupDrafts.set(key, '');
@@ -4702,10 +5465,7 @@ async function stopWorkerAction(planId, workerName, opts = {}) {
   try {
     const args = { planId };
     if (workerName) args.workerName = workerName;
-    const res = await app.callServerTool({
-      name: 'codex_worker_stop',
-      arguments: args,
-    });
+    const res = await callTool('codex_worker_stop', args);
     if (res?.isError) throw new Error(res.content?.[0]?.text || 'Stop failed');
     const loc = getLocale();
     const hasPendingStop = Boolean(
@@ -4764,10 +5524,7 @@ async function saveSettingsPatch(patch, okMsgBuilder, animateModels = false) {
     : patch;
 
   try {
-    const res = await app.callServerTool({
-      name: 'codex_set_settings',
-      arguments: args,
-    });
+    const res = await callTool('codex_set_settings', args);
     if (res?.isError) throw new Error(res.content?.[0]?.text || 'Save failed');
 
     // Guard against cross-session / cross-surface stale save responses & suppress stale toasts
@@ -4851,13 +5608,10 @@ async function resetConversationOverridesAction() {
   const saveToken = ++activeSaveToken;
   setBusy(true);
   try {
-    const res = await app.callServerTool({
-      name: 'codex_set_settings',
-      arguments: {
-        scope: 'conversation',
-        conversationId: renderedCid,
-        resetConversationOverrides: true,
-      },
+    const res = await callTool('codex_set_settings', {
+      scope: 'conversation',
+      conversationId: renderedCid,
+      resetConversationOverrides: true,
     });
     if (res?.isError) throw new Error(res.content?.[0]?.text || 'Reset failed');
 
@@ -5011,10 +5765,7 @@ let dashboardRequestId = 0;
 async function loadState(isSilent = false, isMissingFallback = false) {
   const requestId = ++dashboardRequestId;
   try {
-    const res = await app.callServerTool({
-      name: 'app_get_dashboard_state',
-      arguments: buildScopedArgs(),
-    });
+    const res = await callTool('app_get_dashboard_state', buildScopedArgs());
     if (requestId !== dashboardRequestId) return;
     if (res?.isError) {
       throw new Error(res.content?.[0]?.text || 'Dashboard sync failed');
@@ -5024,8 +5775,23 @@ async function loadState(isSilent = false, isMissingFallback = false) {
       throw new Error('Empty dashboard state response');
     }
 
+    state.hasLoadedOnce = true;
+    state.loadingInitial = false;
+    state.loadError = '';
     state.switchingContext = false;
     state.consecutivePollErrors = 0;
+
+    const nextDashLocale =
+      sc.globalSettings?.locale || sc.settings?.locale
+        ? normalizeLocale(sc.globalSettings?.locale || sc.settings?.locale)
+        : null;
+    if (nextDashLocale && state.lastDashboardLocale && nextDashLocale !== state.lastDashboardLocale) {
+      state.localeOverride = null;
+    }
+    if (nextDashLocale) {
+      state.lastDashboardLocale = nextDashLocale;
+    }
+
     state.dashboard = sc;
     if (state.surface === 'aux_pane' && sc.boundConversationId && !state.boundConversationId) {
       state.boundConversationId = sc.boundConversationId;
@@ -5099,9 +5865,15 @@ async function loadState(isSilent = false, isMissingFallback = false) {
     }
   } catch (err) {
     if (requestId === dashboardRequestId) {
+      state.loadingInitial = false;
       state.switchingContext = false;
+      const errMsg = err?.message || String(err);
+      if (!state.dashboard) {
+        state.loadError = errMsg;
+        patchMonitorViews();
+      }
       if (!isSilent) {
-        showToast(t(getLocale(), 'toastSyncFailed', { error: err?.message || err }), 'error');
+        showToast(t(getLocale(), 'toastSyncFailed', { error: errMsg }), 'error');
       }
       if (hasActiveRunningWork(state.dashboard)) {
         state.consecutivePollErrors = Math.min(state.consecutivePollErrors + 1, 5);
@@ -5268,6 +6040,22 @@ app.onhostcontextchanged = (ctx) => {
     applyThemeToDocument(ctx.theme);
   }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx?.locale) {
+    const nextLoc = normalizeLocale(ctx.locale);
+    const prevHostLoc = state.hostLocale;
+    const prevEffLoc = getLocale();
+    state.hostLocale = nextLoc;
+    if (prevHostLoc && nextLoc !== prevHostLoc) {
+      state.localeOverride = nextLoc;
+      if (state.mounted) patchAll();
+    } else if (
+      !(state.dashboard?.globalSettings?.locale || state.dashboard?.settings?.locale) &&
+      nextLoc !== prevEffLoc &&
+      state.mounted
+    ) {
+      patchAll();
+    }
+  }
 
   const explicitSurface = normalizeSurface(ctx?.surface || ctx?.entrypoint);
   const hostCidPatch = extractConversationIdPatchFromHostContext(ctx);
@@ -5346,6 +6134,23 @@ app.onhostcontextchanged = (ctx) => {
 
 async function init() {
   mountShellOnce();
+  patchMonitorViews();
+
+  // A1 Sidecar aux_pane runtime: zero-click automatic conversation binding (skip MCP app.connect)
+  if (isSidecarRuntime()) {
+    state.isSidecar = true;
+    bindSidecarHostEvents();
+    state.hostDeclaredSurface = 'aux_pane';
+    applySurfaceState('aux_pane');
+    const urlCid =
+      typeof window !== 'undefined' && typeof URLSearchParams !== 'undefined'
+        ? new URLSearchParams(window.location?.search || '').get('conversationId')
+        : null;
+    state.boundConversationId = normalizeCid(window.sidecar?.conversationId || urlCid);
+    await loadState(false);
+    return;
+  }
+
   await app.connect();
   const ctx = app.getHostContext();
   if (ctx?.theme) {
@@ -5353,6 +6158,13 @@ async function init() {
     applyThemeToDocument(ctx.theme);
   }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx?.locale) {
+    state.hostLocale = normalizeLocale(ctx.locale);
+    if (!state.dashboard && state.mounted) {
+      patchStaticI18n();
+      patchMonitorViews();
+    }
+  }
 
   const caps = app.getHostCapabilities() || {};
   const explicitSurface = normalizeSurface(ctx?.surface || ctx?.entrypoint);
@@ -5384,5 +6196,11 @@ async function init() {
 }
 
 init().catch((err) => {
-  showToast(t(getLocale(), 'toastConnectFailed', { error: err?.message || err }), 'error');
+  state.loadingInitial = false;
+  const errMsg = err?.message || String(err);
+  if (!state.dashboard) {
+    state.loadError = errMsg;
+    patchMonitorViews();
+  }
+  showToast(t(getLocale(), 'toastConnectFailed', { error: errMsg }), 'error');
 });

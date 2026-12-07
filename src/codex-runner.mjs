@@ -10,7 +10,9 @@ import { pickEffortForRole } from './router.mjs';
 import {
   DEFAULT_LEASE_MS,
   generateInstanceId,
+  isProcessAlive,
   isWorkerLeaseAlive,
+  isWorkerWorkingDirResumable,
 } from './store.mjs';
 
 const MAX_RECENT_EVENTS = 50;
@@ -20,6 +22,7 @@ const DEFAULT_WAIT_TIMEOUT_SEC = 45;
 const MAX_WAIT_TIMEOUT_SEC = 45;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 const DEFAULT_STOP_TIMEOUT_MS = 4_000;
+const DEFAULT_STOP_POLL_INTERVAL_MS = 400;
 const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 const moduleRequire = createRequire(import.meta.url);
@@ -121,15 +124,51 @@ function runGit(args, cwd, timeoutMs = 15000) {
   });
 }
 
-export function detectGitRepoRoot(cwd) {
-  if (!cwd || !fs.existsSync(cwd)) return null;
+export function inspectGitRepoRoot(cwd) {
+  if (!cwd || !fs.existsSync(cwd)) {
+    return {
+      repoRoot: null,
+      reason: 'directory_missing',
+      detail: `Directory "${cwd || ''}" does not exist.`,
+    };
+  }
   const top = runGit(['rev-parse', '--show-toplevel'], cwd, 5000);
-  if (top.status !== 0 || !top.stdout?.trim()) return null;
+  if (top.error || top.status !== 0 || !top.stdout?.trim()) {
+    const rawDetail = compactText(
+      top.stderr || top.stdout || top.error?.message || 'not a git repository',
+      260,
+    );
+    return {
+      repoRoot: null,
+      reason: /dubious ownership|safe\.directory/i.test(rawDetail)
+        ? 'dubious_ownership'
+        : 'rev_parse_failed',
+      detail: rawDetail,
+    };
+  }
   const repoRoot = path.resolve(top.stdout.trim());
   // Worktrees require at least one commit (valid HEAD)
   const head = runGit(['rev-parse', '--verify', 'HEAD'], repoRoot, 5000);
-  if (head.status !== 0) return null;
-  return repoRoot;
+  if (head.error || head.status !== 0) {
+    const rawDetail = compactText(
+      head.stderr || head.stdout || head.error?.message || 'repository has no valid HEAD commit',
+      260,
+    );
+    return {
+      repoRoot: null,
+      reason: 'no_head_commit',
+      detail: `Repository "${repoRoot}" has no valid HEAD commit (${rawDetail})`,
+    };
+  }
+  return {
+    repoRoot,
+    reason: null,
+    detail: null,
+  };
+}
+
+export function detectGitRepoRoot(cwd) {
+  return inspectGitRepoRoot(cwd).repoRoot;
 }
 
 export function detectGitChangedFiles(cwd) {
@@ -327,9 +366,22 @@ export function sanitizeWorktreeSegment(raw, fallback = 'x') {
 }
 
 export function prepareWorkerWorkspace({ plan, worker, worktreesDir }) {
-  const planCwd = plan.cwd && fs.existsSync(plan.cwd)
-    ? path.resolve(plan.cwd)
-    : process.cwd();
+  const rawPlanCwd =
+    plan?.cwd !== undefined && plan?.cwd !== null ? String(plan.cwd).trim() : '';
+  let planCwd;
+  if (rawPlanCwd) {
+    planCwd = path.resolve(rawPlanCwd);
+    if (!fs.existsSync(planCwd)) {
+      const err = new Error(
+        `WORKING_DIRECTORY_MISSING: Explicit working directory "${planCwd}" does not exist on disk. Refusing to fall back to process.cwd().`,
+      );
+      err.code = 'WORKING_DIRECTORY_MISSING';
+      err.missingPath = planCwd;
+      throw err;
+    }
+  } else {
+    planCwd = process.cwd();
+  }
 
   const wsMode = worker.workspace || 'share';
   if (wsMode === 'inherit') {
@@ -342,12 +394,16 @@ export function prepareWorkerWorkspace({ plan, worker, worktreesDir }) {
     };
   }
 
-  const repoRoot = detectGitRepoRoot(planCwd);
+  const gitCheck = inspectGitRepoRoot(planCwd);
+  const repoRoot = gitCheck.repoRoot;
   if (!repoRoot) {
+    const gitDetail = gitCheck.detail ? ` Git error: ${gitCheck.detail}.` : '';
     const err = new Error(
-      `WORKTREE_CREATION_FAILED: Worker "${worker.name}" requested isolated workspace (${wsMode}), but "${planCwd}" is not a Git repository with commits. Refusing to fall back to main cwd (set workspace: "inherit" to run directly in cwd).`,
+      `WORKTREE_CREATION_FAILED: Worker "${worker.name}" requested isolated workspace (${wsMode}) in "${planCwd}", but Git worktree preparation failed.${gitDetail} Refusing to fall back to main cwd (set workspace: "inherit" to run directly in cwd).`,
     );
     err.code = 'WORKTREE_CREATION_FAILED';
+    err.gitReason = gitCheck.reason;
+    err.gitDetail = gitCheck.detail;
     throw err;
   }
 
@@ -364,10 +420,15 @@ export function prepareWorkerWorkspace({ plan, worker, worktreesDir }) {
   if (fs.existsSync(path.join(worktreePath, '.git'))) {
     const curBranch = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, 5000);
     if (curBranch.error || curBranch.status !== 0) {
+      const detail = compactText(
+        curBranch.stderr || curBranch.stdout || curBranch.error?.message || 'git rev-parse failed',
+        220,
+      );
       const err = new Error(
-        `WORKTREE_CREATION_FAILED: Existing worktree at "${worktreePath}" for worker "${worker.name}" is corrupted or unreadable.`,
+        `WORKTREE_CREATION_FAILED: Existing worktree at "${worktreePath}" for worker "${worker.name}" is corrupted or unreadable (${detail}).`,
       );
       err.code = 'WORKTREE_CREATION_FAILED';
+      err.gitDetail = detail;
       throw err;
     }
     const branch = curBranch.stdout?.trim() || baseBranch;
@@ -1233,6 +1294,7 @@ export class CodexSwarmRunner {
     ownerInstanceId = null,
     leaseMs = DEFAULT_LEASE_MS,
     heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+    stopPollIntervalMs = DEFAULT_STOP_POLL_INTERVAL_MS,
   }) {
     this.store = store;
     this.getCatalog = getCatalog;
@@ -1247,6 +1309,10 @@ export class CodexSwarmRunner {
       Number.isFinite(Number(heartbeatIntervalMs)) && Number(heartbeatIntervalMs) > 0
         ? Number(heartbeatIntervalMs)
         : DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.stopPollIntervalMs =
+      Number.isFinite(Number(stopPollIntervalMs)) && Number(stopPollIntervalMs) > 0
+        ? Number(stopPollIntervalMs)
+        : DEFAULT_STOP_POLL_INTERVAL_MS;
     this.events = new EventEmitter();
     this.events.setMaxListeners(100);
     /** @type {Map<string, { planId: string, workerName: string, controller: AbortController, promise: Promise<any> | null, startedAt: number }>} */
@@ -1412,6 +1478,8 @@ export class CodexSwarmRunner {
             ownerInstanceId: this.ownerInstanceId,
             ownerPid: process.pid,
             heartbeatAt: nowIso,
+            stopRequestedAt: null,
+            stopRequestedBy: null,
             currentActivity: 'Starting Codex thread...',
             lastMessage: '',
             finishedAt: null,
@@ -1518,13 +1586,11 @@ export class CodexSwarmRunner {
               effectiveWorkspace === 'branch',
           );
           if (requiresIsolatedWorktree) {
-            const wtExists = Boolean(
-              existing.worktreePath && fs.existsSync(existing.worktreePath),
-            );
-            const cwdExists = Boolean(
-              existing.workingDirectory && fs.existsSync(existing.workingDirectory),
-            );
-            if (existing.worktreeReclaimedAt || !wtExists || !cwdExists) {
+            if (
+              !existing.worktreePath ||
+              !existing.workingDirectory ||
+              !isWorkerWorkingDirResumable(existing, worker)
+            ) {
               const err = new Error(
                 `WORKTREE_MISSING: Isolated worktree for worker "${workerName}" no longer exists (${existing.worktreePath || existing.workingDirectory || 'reclaimed'}). Refusing to fall back to main repository.`,
               );
@@ -1533,12 +1599,42 @@ export class CodexSwarmRunner {
             }
             resolvedWorkingDirectory = existing.workingDirectory;
           } else {
-            resolvedWorkingDirectory =
-              existing.workingDirectory && fs.existsSync(existing.workingDirectory)
-                ? existing.workingDirectory
-                : plan.cwd && fs.existsSync(plan.cwd)
-                  ? path.resolve(plan.cwd)
-                  : process.cwd();
+            const recordedCwd =
+              existing.workingDirectory !== undefined &&
+              existing.workingDirectory !== null
+                ? String(existing.workingDirectory).trim()
+                : '';
+            const explicitPlanCwd =
+              plan.cwd !== undefined && plan.cwd !== null
+                ? String(plan.cwd).trim()
+                : '';
+            if (recordedCwd) {
+              if (
+                !isWorkerWorkingDirResumable(existing, worker) ||
+                !fs.existsSync(recordedCwd)
+              ) {
+                const err = new Error(
+                  `WORKING_DIRECTORY_MISSING: Recorded working directory "${recordedCwd}" for worker "${workerName}" does not exist on disk. Refusing to fall back to process.cwd().`,
+                );
+                err.code = 'WORKING_DIRECTORY_MISSING';
+                err.missingPath = recordedCwd;
+                throw err;
+              }
+              resolvedWorkingDirectory = recordedCwd;
+            } else if (explicitPlanCwd) {
+              const resolvedPlanCwd = path.resolve(explicitPlanCwd);
+              if (!fs.existsSync(resolvedPlanCwd)) {
+                const err = new Error(
+                  `WORKING_DIRECTORY_MISSING: Explicit working directory "${resolvedPlanCwd}" for worker "${workerName}" does not exist on disk. Refusing to fall back to process.cwd().`,
+                );
+                err.code = 'WORKING_DIRECTORY_MISSING';
+                err.missingPath = resolvedPlanCwd;
+                throw err;
+              }
+              resolvedWorkingDirectory = resolvedPlanCwd;
+            } else {
+              resolvedWorkingDirectory = process.cwd();
+            }
           }
 
           concreteEffort = this.ensureConcreteEffort({
@@ -1557,6 +1653,8 @@ export class CodexSwarmRunner {
           });
 
           return {
+            stopRequestedAt: null,
+            stopRequestedBy: null,
             currentActivity: 'Resuming thread...',
             lastMessage: '',
             recentEvents,
@@ -1638,9 +1736,34 @@ export class CodexSwarmRunner {
 
     const promise = (async () => {
       let heartbeatTimer = null;
+      let stopPollTimer = null;
+      const turnStartedAtMs = startedAt;
+      let remoteStopRequestedBy = null;
+      const checkRemoteStopRequest = () => {
+        if (controller.signal.aborted) return true;
+        try {
+          const diskState = this.store.getWorkerState(plan.id, worker.name);
+          if (!diskState || !diskState.stopRequestedAt) return false;
+          const reqMs = Date.parse(diskState.stopRequestedAt);
+          if (Number.isFinite(reqMs) && reqMs >= turnStartedAtMs) {
+            remoteStopRequestedBy =
+              String(diskState.stopRequestedBy || 'remote instance').trim() ||
+              'remote instance';
+            controller.abort(
+              new Error(`Stop requested by remote instance (${remoteStopRequestedBy})`),
+            );
+            return true;
+          }
+        } catch {
+          // ignore transient read error while polling stop flag
+        }
+        return false;
+      };
+
       try {
         heartbeatTimer = setInterval(() => {
           if (this.activeRuns.get(key) !== runEntry) return;
+          if (checkRemoteStopRequest()) return;
           try {
             this.store.upsertWorkerState(plan.id, worker.name, {
               ownerInstanceId: this.ownerInstanceId,
@@ -1653,6 +1776,14 @@ export class CodexSwarmRunner {
         }, this.heartbeatIntervalMs);
         if (typeof heartbeatTimer.unref === 'function') {
           heartbeatTimer.unref();
+        }
+
+        stopPollTimer = setInterval(() => {
+          if (this.activeRuns.get(key) !== runEntry) return;
+          checkRemoteStopRequest();
+        }, this.stopPollIntervalMs);
+        if (typeof stopPollTimer.unref === 'function') {
+          stopPollTimer.unref();
         }
 
         const existing = this.store.getWorkerState(plan.id, worker.name) || {};
@@ -1699,7 +1830,7 @@ export class CodexSwarmRunner {
         };
 
         const flushProgress = (force = false) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || checkRemoteStopRequest()) return;
           const now = Date.now();
           if (!force && now - lastFlushAt < DISK_FLUSH_THROTTLE_MS) return;
           lastFlushAt = now;
@@ -1719,6 +1850,10 @@ export class CodexSwarmRunner {
         };
 
         try {
+          checkRemoteStopRequest();
+          if (controller.signal.aborted) {
+            throw controller.signal.reason || new Error('Aborted');
+          }
           const codex = this.buildCodexClient(worker.serviceTier || 'default');
           const threadOptions = {
             model: worker.model,
@@ -1755,10 +1890,16 @@ export class CodexSwarmRunner {
 
           try {
             while (true) {
+              if (checkRemoteStopRequest()) {
+                throw controller.signal.reason || new Error('Aborted');
+              }
               const nextPromise = iterator.next();
               nextPromise.catch(() => {});
               const step = await Promise.race([nextPromise, abortPromise]);
               if (step.done) break;
+              if (checkRemoteStopRequest()) {
+                throw controller.signal.reason || new Error('Aborted');
+              }
               const ev = step.value;
               const summary = summarizeSdkEvent(ev);
               if (!summary) continue;
@@ -1832,13 +1973,20 @@ export class CodexSwarmRunner {
             ? 'failed'
             : 'completed';
         const finalActivity = aborted
-          ? 'Stopped by user'
+          ? remoteStopRequestedBy
+            ? 'Stop requested by remote instance'
+            : 'Stopped by user'
           : turnError
             ? `Failed: ${compactText(turnError, 90)}`
             : 'Completed';
 
         if (aborted) {
-          pushEvent('cancelled', 'Worker stopped by user');
+          pushEvent(
+            'cancelled',
+            remoteStopRequestedBy
+              ? `Stop requested by remote instance (${remoteStopRequestedBy})`
+              : 'Worker stopped by user',
+          );
         } else if (turnError) {
           const hasTurnErrorInWindow = [...turnErrorEntries.values()].some((ref) =>
             recentEvents.includes(ref),
@@ -1849,41 +1997,61 @@ export class CodexSwarmRunner {
         }
 
         const completedAt = new Date().toISOString();
-        const latest = this.store.getWorkerState(plan.id, worker.name) || {};
-        const turns = Array.isArray(latest.turns) ? [...latest.turns] : [];
-        turns.push({
-          turnIndex: turns.length + 1,
-          ts: new Date(startedAt).toISOString(),
-          resumed: Boolean(resumeThreadId),
-          prompt: truncateTurnText(prompt, MAX_TURN_TEXT_CHARS),
-          response: truncateTurnText(turnResponse, MAX_TURN_TEXT_CHARS),
-          promptPreview: compactText(prompt, 120),
-          durationMs,
-          ok: finalStatus === 'completed',
-          status: finalStatus,
-          usage: turnUsage,
-          lastMessagePreview: compactText(turnResponse, 200),
-          error: aborted ? null : turnError,
-          completedAt,
-        });
+        const persistFinalState = () => {
+          const latest = this.store.getWorkerState(plan.id, worker.name) || {};
+          const turns = Array.isArray(latest.turns) ? [...latest.turns] : [];
+          turns.push({
+            turnIndex: turns.length + 1,
+            ts: new Date(startedAt).toISOString(),
+            resumed: Boolean(resumeThreadId),
+            prompt: truncateTurnText(prompt, MAX_TURN_TEXT_CHARS),
+            response: truncateTurnText(turnResponse, MAX_TURN_TEXT_CHARS),
+            promptPreview: compactText(prompt, 120),
+            durationMs,
+            ok: finalStatus === 'completed',
+            status: finalStatus,
+            usage: turnUsage,
+            lastMessagePreview: compactText(turnResponse, 200),
+            error: aborted ? null : turnError,
+            completedAt,
+          });
 
-        const finalState = this.store.upsertWorkerState(plan.id, worker.name, {
-          status: finalStatus,
-          ownerInstanceId: null,
-          ownerPid: null,
-          heartbeatAt: null,
-          threadId,
-          currentActivity: finalActivity,
-          lastMessage: turnResponse,
-          changedFiles: [...changedFilesSet],
-          usage: turnUsage,
-          totalUsage,
-          turns,
-          lastDurationMs: durationMs,
-          finishedAt: completedAt,
-          recentEvents,
-          error: aborted ? null : turnError,
-        });
+          return this.store.upsertWorkerState(plan.id, worker.name, {
+            status: finalStatus,
+            ownerInstanceId: null,
+            ownerPid: null,
+            heartbeatAt: null,
+            stopRequestedAt: null,
+            stopRequestedBy: null,
+            threadId,
+            currentActivity: finalActivity,
+            lastMessage: turnResponse,
+            changedFiles: [...changedFilesSet],
+            usage: turnUsage,
+            totalUsage,
+            turns,
+            lastDurationMs: durationMs,
+            finishedAt: completedAt,
+            recentEvents,
+            error: aborted ? null : turnError,
+          });
+        };
+
+        let finalState;
+        try {
+          finalState = this.store.withWorkerLeaseLock(
+            plan.id,
+            worker.name,
+            persistFinalState,
+            { timeoutMs: 2000 },
+          );
+        } catch (lockErr) {
+          if (lockErr && lockErr.code === 'FILE_LOCK_TIMEOUT') {
+            finalState = persistFinalState();
+          } else {
+            throw lockErr;
+          }
+        }
 
         if (this.activeRuns.get(key) === runEntry) {
           this.activeRuns.delete(key);
@@ -1896,6 +2064,10 @@ export class CodexSwarmRunner {
         });
         return finalState;
       } finally {
+        if (stopPollTimer) {
+          clearInterval(stopPollTimer);
+          stopPollTimer = null;
+        }
         if (heartbeatTimer) {
           clearInterval(heartbeatTimer);
           heartbeatTimer = null;
@@ -1907,6 +2079,73 @@ export class CodexSwarmRunner {
     })();
 
     runEntry.promise = promise;
+  }
+
+  #recoverExpiredDeadRemoteWorkers(planId, localActiveSet = new Set()) {
+    const states = this.store.listWorkerStates(planId);
+    const recovered = [];
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    for (const quickSt of states) {
+      if (!quickSt || localActiveSet.has(quickSt.workerName)) continue;
+      if (quickSt.status !== 'running' && quickSt.status !== 'stopping') continue;
+      if (isWorkerLeaseAlive(quickSt, { leaseMs: this.leaseMs, nowMs })) continue;
+      if (!quickSt.ownerPid || isProcessAlive(quickSt.ownerPid)) continue;
+
+      try {
+        const didRecover = this.store.withWorkerLeaseLock(
+          planId,
+          quickSt.workerName,
+          () => {
+            const st = this.store.getWorkerState(planId, quickSt.workerName);
+            if (!st || (st.status !== 'running' && st.status !== 'stopping')) {
+              return false;
+            }
+            if (isWorkerLeaseAlive(st, { leaseMs: this.leaseMs, nowMs: Date.now() })) {
+              return false;
+            }
+            if (!st.ownerPid || isProcessAlive(st.ownerPid)) {
+              return false;
+            }
+            const recentEvents = Array.isArray(st.recentEvents)
+              ? st.recentEvents.slice(-(MAX_RECENT_EVENTS - 1))
+              : [];
+            recentEvents.push({
+              ts: nowIso,
+              type: 'interrupted',
+              text: `Worker lease expired and owner process (pid ${st.ownerPid}) is no longer running`,
+            });
+            this.store.upsertWorkerState(planId, quickSt.workerName, {
+              status: 'interrupted',
+              ownerInstanceId: null,
+              ownerPid: null,
+              heartbeatAt: null,
+              stopRequestedAt: null,
+              stopRequestedBy: null,
+              currentActivity: 'Interrupted (owner process exited)',
+              error:
+                st.error ||
+                `Worker interrupted after remote owner process (pid ${st.ownerPid}) exited unexpectedly (resume via codex_worker_send if threadId exists).`,
+              recentEvents,
+              finishedAt: st.finishedAt || nowIso,
+              interruptedAt: nowIso,
+            });
+            return true;
+          },
+          { timeoutMs: 500 },
+        );
+        if (didRecover) {
+          recovered.push(quickSt.workerName);
+        }
+      } catch (err) {
+        if (err && err.code === 'FILE_LOCK_TIMEOUT') {
+          continue;
+        }
+        throw err;
+      }
+    }
+    return recovered;
   }
 
   /**
@@ -1990,17 +2229,22 @@ export class CodexSwarmRunner {
     };
 
     const initialLocal = this.getActiveWorkerNames(planId);
+    const initialLocalSet = new Set(initialLocal);
+    const recoveredInitial = this.#recoverExpiredDeadRemoteWorkers(
+      planId,
+      initialLocalSet,
+    );
     const initialRemote = getRemoteLiveStates(
       this.store.listWorkerStates(planId),
-      new Set(initialLocal),
+      initialLocalSet,
     );
     const trackedRemote = new Set(initialRemote.map((st) => st.workerName));
 
     if (initialLocal.length === 0 && trackedRemote.size === 0) {
       return buildSnapshot({
         timedOut: false,
-        triggeredBy: null,
-        triggeredStatus: null,
+        triggeredBy: recoveredInitial[0] || null,
+        triggeredStatus: recoveredInitial.length > 0 ? 'interrupted' : null,
       });
     }
 
@@ -2063,7 +2307,14 @@ export class CodexSwarmRunner {
             }
             if (!isWorkerLeaseAlive(st, { leaseMs: this.leaseMs })) {
               trackedRemote.delete(workerName);
-              if (this.getActiveWorkerNames(planId).length === 0 && trackedRemote.size === 0) {
+              const recovered = this.#recoverExpiredDeadRemoteWorkers(
+                planId,
+                new Set(this.getActiveWorkerNames(planId)),
+              );
+              if (
+                recovered.includes(workerName) ||
+                (this.getActiveWorkerNames(planId).length === 0 && trackedRemote.size === 0)
+              ) {
                 finish({
                   timedOut: false,
                   triggeredBy: workerName,
@@ -2149,14 +2400,61 @@ export class CodexSwarmRunner {
         }
 
         let st = this.store.getWorkerState(plan.id, w.name);
-        const ownedRemotely = Boolean(
-          !active &&
-            st &&
-            (st.status === 'running' || st.status === 'stopping') &&
-            st.ownerInstanceId &&
-            st.ownerInstanceId !== this.ownerInstanceId &&
-            isWorkerLeaseAlive(st, { leaseMs: this.leaseMs }),
-        );
+        const isTerminalStatus = (status) =>
+          status === 'cancelled' ||
+          status === 'completed' ||
+          status === 'failed' ||
+          status === 'interrupted';
+        const isOwnedRemotely = (state) =>
+          Boolean(
+            !active &&
+              state &&
+              (state.status === 'running' || state.status === 'stopping') &&
+              state.ownerInstanceId &&
+              state.ownerInstanceId !== this.ownerInstanceId &&
+              isWorkerLeaseAlive(state, { leaseMs: this.leaseMs }),
+          );
+
+        let ownedRemotely = isOwnedRemotely(st);
+        if (ownedRemotely) {
+          wasRunning = true;
+          const reqNowIso = new Date().toISOString();
+          st = this.store.withWorkerLeaseLock(plan.id, w.name, () => {
+            const fresh = this.store.getWorkerState(plan.id, w.name);
+            if (!fresh || isTerminalStatus(fresh.status)) {
+              return fresh;
+            }
+            if (!isOwnedRemotely(fresh)) {
+              return fresh;
+            }
+            return this.store.upsertWorkerState(plan.id, w.name, {
+              status: 'stopping',
+              stopRequestedAt: reqNowIso,
+              stopRequestedBy: this.ownerInstanceId,
+              currentActivity: 'Stop requested (waiting for remote instance)...',
+            });
+          });
+
+          if (st && !isTerminalStatus(st.status)) {
+            const deadline = Date.now() + waitMs;
+            while (Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 150));
+              const fresh = this.store.getWorkerState(plan.id, w.name);
+              if (fresh) st = fresh;
+              if (!st || isTerminalStatus(st.status)) {
+                break;
+              }
+              if (!isWorkerLeaseAlive(st, { leaseMs: this.leaseMs })) {
+                break;
+              }
+            }
+          }
+
+          ownedRemotely = isOwnedRemotely(st);
+          if (ownedRemotely) {
+            timedOut = true;
+          }
+        }
 
         if (timedOut || ownedRemotely) {
           timedOut = true;
@@ -2164,7 +2462,7 @@ export class CodexSwarmRunner {
             st = this.store.upsertWorkerState(plan.id, w.name, {
               status: 'stopping',
               currentActivity: ownedRemotely
-                ? 'Running in another MCP instance (cannot abort locally)'
+                ? 'Stop requested (waiting for remote instance)...'
                 : 'Stopping (waiting for process exit)...',
             });
           }
@@ -2177,6 +2475,8 @@ export class CodexSwarmRunner {
             ownerInstanceId: null,
             ownerPid: null,
             heartbeatAt: null,
+            stopRequestedAt: null,
+            stopRequestedBy: null,
             currentActivity: 'Stopped by user',
             finishedAt: st.finishedAt || new Date().toISOString(),
             error: null,

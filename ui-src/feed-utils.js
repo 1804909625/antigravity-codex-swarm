@@ -629,7 +629,7 @@ function partitionEventsByTurns(events, turns, hasActiveRunningTurn) {
 /**
  * Build structured turn view-models for a worker to render in the Authentic Native Conversation Window.
  */
-export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
+export function buildWorkerTurnsViewModel(plan, worker, st, locale, options = {}) {
   const effStatus = st?.status || (plan?.status === 'launched' ? 'pending' : plan?.status || 'pending');
   const isRunning = effStatus === 'running';
   const isStopping = effStatus === 'stopping';
@@ -638,6 +638,20 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
   const events = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
   const files = Array.isArray(st?.changedFiles) ? st.changedFiles : [];
   const buckets = partitionEventsByTurns(events, turns, hasActiveTurn);
+  const isGlobalView = Boolean(options?.isGlobalView);
+  const hasResumableThread = Boolean(st?.threadId && !st?.sessionReclaimedAt);
+  const buildInterruptedBanner = (shortTid) => {
+    if (!isGlobalView && hasResumableThread) {
+      return t(locale, 'feedInterruptedHint', { tid: shortTid });
+    }
+    if (isGlobalView && hasResumableThread) {
+      return t(locale, 'feedInterruptedHintGlobal', { tid: shortTid });
+    }
+    if (st?.sessionReclaimedAt) {
+      return t(locale, 'feedInterruptedHintReclaimed');
+    }
+    return t(locale, 'feedInterruptedHintNoThread');
+  };
   const out = [];
 
   for (let i = 0; i < turns.length; i++) {
@@ -660,6 +674,7 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
     const filteredSteps = filterDuplicateErrorSteps(steps, errorBanner);
     out.push({
       id: `${plan.id}:${worker.name}:t${tr.turnIndex || i + 1}`,
+      status: turnStatus,
       ts: tr.ts || tr.completedAt || '',
       senderLabel: tr.resumed ? t(locale, 'feedSenderFollowup') : t(locale, 'feedSenderDispatch'),
       prompt: extractReadablePrompt(tr.prompt || tr.promptPreview, tr.resumed ? '' : worker.task, tr.resumed),
@@ -673,13 +688,13 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
       errorBanner,
       interruptedBanner:
         isLast && (effStatus === 'cancelled' || effStatus === 'interrupted')
-          ? t(locale, 'feedInterruptedHint', { tid: shortTid })
+          ? buildInterruptedBanner(shortTid)
           : '',
       markdownHtml: renderCleanMarkdown(tr.response || (isLast ? st?.lastMessage : '') || ''),
     });
   }
 
-  // Add active running/stopping turn (or initial pending turn when no turns have completed yet)
+  // Add active running/stopping turn (or legacy/initial turn when no turns[] have been recorded yet)
   if (hasActiveTurn || turns.length === 0) {
     const bucketIdx = hasActiveTurn ? turns.length : 0;
     const turnEvents = buckets[bucketIdx] || [];
@@ -707,9 +722,11 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
     const errorBanner =
       !hasActiveTurn && effStatus === 'failed' ? st?.error || st?.lastError || '' : '';
     const filteredSteps = filterDuplicateErrorSteps(steps, errorBanner);
+    const liveTurnStatus = isRunning ? 'running' : isStopping ? 'stopping' : effStatus;
 
     out.push({
       id: `${plan.id}:${worker.name}:live${turns.length + 1}`,
+      status: liveTurnStatus,
       ts: turnEvents[0]?.ts || st?.updatedAt || plan?.launchedAt || '',
       senderLabel: isFollowup ? t(locale, 'feedSenderFollowup') : t(locale, 'feedSenderDispatch'),
       prompt: activePrompt,
@@ -723,7 +740,9 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
             ? t(locale, 'feedFailedAfter', { dur: formatDurationMs(st?.lastDurationMs || 0) })
             : effStatus === 'cancelled' || effStatus === 'interrupted'
               ? t(locale, 'feedStoppedAt', { dur: formatDurationMs(st?.lastDurationMs || 0) })
-              : t(locale, 'statusPending'),
+              : effStatus === 'completed' || effStatus === 'waiting'
+                ? t(locale, 'feedWorkedFor', { dur: formatDurationMs(st?.lastDurationMs || 0) })
+                : t(locale, 'statusPending'),
       steps: filteredSteps,
       thoughts,
       liveCommand,
@@ -731,7 +750,7 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
       errorBanner,
       interruptedBanner:
         !hasActiveTurn && (effStatus === 'cancelled' || effStatus === 'interrupted')
-          ? t(locale, 'feedInterruptedHint', { tid: shortTid })
+          ? buildInterruptedBanner(shortTid)
           : '',
       markdownHtml: renderCleanMarkdown(st?.lastMessage || ''),
     });

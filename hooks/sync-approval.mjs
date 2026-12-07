@@ -264,6 +264,25 @@ export function syncApprovalFromHookPayload(payload, { dataDir } = {}) {
   }
 
   const store = new CodexSwarmStore(dataDir);
+
+  try {
+    const rawWorkspacePaths =
+      payload.workspacePaths ?? payload.workspace_paths ?? [];
+    const workspacePaths = Array.isArray(rawWorkspacePaths)
+      ? rawWorkspacePaths
+      : typeof rawWorkspacePaths === 'string' && rawWorkspacePaths.trim()
+        ? [rawWorkspacePaths.trim()]
+        : [];
+    const cwd = String(payload.cwd || workspacePaths[0] || '').trim();
+    store.recordLastActiveConversation({
+      conversationId,
+      cwd,
+      workspacePaths,
+    });
+  } catch {
+    // Non-fatal: active conversation tracking must never break approval sync
+  }
+
   const plan = store.getConversationLatestPlan(conversationId);
   if (!plan || plan.status !== 'awaiting_approval') {
     return { changed: false, reason: 'no_pending_plan' };
@@ -310,11 +329,20 @@ export function syncApprovalFromHookPayload(payload, { dataDir } = {}) {
     };
   }
 
-  const updated = store.approvePlan(plan.id, {
-    decision,
-    actor: 'hook',
-    note: `Synced automatically via ${payload.hookEventName || 'hook'}`,
+  const updated = store.withPlanLock(plan.id, () => {
+    const freshPlan = store.getPlan(plan.id);
+    if (!freshPlan || freshPlan.status !== 'awaiting_approval') {
+      return null;
+    }
+    return store.approvePlan(plan.id, {
+      decision,
+      actor: 'hook',
+      note: `Synced automatically via ${payload.hookEventName || 'hook'}`,
+    });
   });
+  if (!updated) {
+    return { changed: false, reason: 'no_pending_plan', planId: plan.id };
+  }
 
   return {
     changed: true,

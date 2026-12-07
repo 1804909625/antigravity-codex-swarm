@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import {
   cleanupWorkerWorktree,
   inspectWorktreeState,
@@ -9,6 +10,7 @@ import { normalizeReclaimTtlHours } from './router.mjs';
 import {
   DEFAULT_LEASE_MS,
   hasWorkerLeaseMetadata,
+  isExecutedMemoryPlan,
   isWorkerLeaseAlive,
 } from './store.mjs';
 
@@ -20,6 +22,14 @@ export const UUID_RE =
 const DELETE_TIMEOUT_MS = 10_000;
 const STARTUP_DELAY_MS = 3_000;
 const PERIODIC_INTERVAL_MS = 15 * 60 * 1000;
+const FRESH_DRAFT_GRACE_MS = 15 * 60 * 1000;
+const WORKER_RECLAIM_LOCK_OPTIONS = { timeoutMs: 2000, staleMs: 30_000 };
+const UNLAUNCHED_DRAFT_STATUSES = new Set([
+  'awaiting_approval',
+  'approved',
+  'cancelled',
+  'revision_requested',
+]);
 
 export function isValidUuid(value) {
   return UUID_RE.test(String(value || '').trim());
@@ -206,6 +216,34 @@ export class CodexResourceReclaimer {
     return false;
   }
 
+  #isFreshActiveDraft(plan, nowMs) {
+    if (plan.status !== 'awaiting_approval' && plan.status !== 'approved') {
+      return false;
+    }
+    const createdMs = Date.parse(plan.createdAt || '') || 0;
+    const updatedMs = Date.parse(plan.updatedAt || '') || 0;
+    const draftLatestMs = Math.max(createdMs, updatedMs);
+    return draftLatestMs > 0 && nowMs - draftLatestMs < FRESH_DRAFT_GRACE_MS;
+  }
+
+  #withSortedWorkerLocks(planId, workerNames, fn, lockOptions = WORKER_RECLAIM_LOCK_OPTIONS) {
+    const uniqueSorted = [
+      ...new Set(workerNames.map((n) => String(n || '').trim()).filter(Boolean)),
+    ].sort();
+    const acquireAt = (index) => {
+      if (index >= uniqueSorted.length) {
+        return fn();
+      }
+      return this.store.withWorkerLeaseLock(
+        planId,
+        uniqueSorted[index],
+        () => acquireAt(index + 1),
+        lockOptions,
+      );
+    };
+    return acquireAt(0);
+  }
+
   /**
    * Compute live counts for the Home Page "History & Cleanup" panel.
    */
@@ -213,6 +251,7 @@ export class CodexResourceReclaimer {
     const protectedSet = new Set(
       (Array.isArray(protectedPlanIds) ? protectedPlanIds : []).filter(Boolean),
     );
+    const nowMs = this.nowFn();
     const plans = this.store.listAllPlans();
     let reclaimableSessions = 0;
     let reclaimableWorktrees = 0;
@@ -278,12 +317,20 @@ export class CodexResourceReclaimer {
         }
       }
 
+      const isUnlaunchedEmptyDraft =
+        UNLAUNCHED_DRAFT_STATUSES.has(plan.status) &&
+        states.length === 0 &&
+        !isExecutedMemoryPlan(plan, states);
+      const isStaleActiveDraft =
+        isUnlaunchedEmptyDraft && !this.#isFreshActiveDraft(plan, nowMs);
+
       const planFinished =
         !planHasActive &&
         !planHasDirty &&
         (plan.status === 'cancelled' ||
           plan.status === 'revision_requested' ||
-          (plan.status === 'launched' && planHasFinishedWorkers));
+          (plan.status === 'launched' && planHasFinishedWorkers) ||
+          isStaleActiveDraft);
       if (planFinished && !protectedSet.has(plan.id)) {
         reclaimablePlans++;
       }
@@ -307,8 +354,9 @@ export class CodexResourceReclaimer {
    * - Never touches running/active workers (including live remote-instance leases).
    * - Never scans ~/.codex/sessions; only calls `codex delete --force <UUID>` for registered worker UUIDs.
    * - Protects dirty/unknown worktrees unless `forceDirtyWorktrees: true` is explicitly passed.
-   * - When `dirtyWorktreesOnly: true` (and `forceAllFinished` is false), ONLY cleans dirty worktrees
-   *   of finished workers without deleting Codex sessions, clean worktrees, or plan histories.
+   * - When `dirtyWorktreesOnly: true`, ONLY cleans dirty worktrees of finished workers
+   *   without deleting Codex sessions, clean worktrees, or plan histories.
+   * - Rejects conflicting `dirtyWorktreesOnly: true` + `forceAllFinished: true` with `CONFLICTING_RECLAIM_FLAGS`.
    */
   async reclaim({
     mode = 'manual',
@@ -320,6 +368,14 @@ export class CodexResourceReclaimer {
     protectPlanId = null,
     protectedPlanIds = [],
   } = {}) {
+    if (dirtyWorktreesOnly === true && forceAllFinished === true) {
+      const err = new Error(
+        'Cannot combine dirtyWorktreesOnly=true with forceAllFinished=true',
+      );
+      err.code = 'CONFLICTING_RECLAIM_FLAGS';
+      throw err;
+    }
+
     if (this.isRunning) {
       return {
         skipped: true,
@@ -373,18 +429,18 @@ export class CodexResourceReclaimer {
     };
 
     const reposToPrune = new Set();
+    const explicitTargetIds = new Set();
+    if (planId) explicitTargetIds.add(String(planId));
+    if (Array.isArray(planIds)) {
+      for (const id of planIds) {
+        if (id) explicitTargetIds.add(String(id));
+      }
+    }
 
     try {
       let plans = [];
       if (planId || Array.isArray(planIds)) {
-        const targetIds = new Set();
-        if (planId) targetIds.add(String(planId));
-        if (Array.isArray(planIds)) {
-          for (const id of planIds) {
-            if (id) targetIds.add(String(id));
-          }
-        }
-        for (const id of targetIds) {
+        for (const id of explicitTargetIds) {
           const single = this.store.getPlan(id);
           if (single) plans.push(single);
         }
@@ -427,170 +483,209 @@ export class CodexResourceReclaimer {
         }
 
         for (const st of states) {
-          if (this.isWorkerActive(plan.id, st.workerName, st)) {
-            summary.skippedRunning++;
-            planHasActiveOrPending = true;
-            continue;
-          }
+          const workerName = String(st?.workerName || '').trim();
+          if (!workerName) continue;
 
-          if (!isWorkerFinished(st)) {
-            planHasActiveOrPending = true;
-            continue;
-          }
+          try {
+            this.store.withWorkerLeaseLock(
+              plan.id,
+              workerName,
+              () => {
+                const fresh = this.store.getWorkerState(plan.id, workerName);
+                if (!fresh) {
+                  return;
+                }
 
-          if (isDirtyOnlyMode) {
-            if (!st.worktreePath || st.worktreeReclaimedAt) {
-              continue;
-            }
-            const wt = inspectWorktreeState(st.worktreePath, {
-              repoRoot: st.repoRoot,
-              branch: st.branch,
-              worktreesRoot: this.store.worktreesDir,
-            });
-            if (!wt.exists || !wt.dirty) {
-              continue;
-            }
-            if (wt.state === 'unknown' && !forceDirtyWorktrees) {
-              summary.skippedDirtyWorktrees++;
-              planHasRemainingWorktree = true;
-              continue;
-            }
-            if (skipDirty) {
-              summary.skippedDirtyWorktrees++;
-              planHasRemainingWorktree = true;
-              continue;
-            }
-            const cleanRes = cleanupWorkerWorktree({
-              repoRoot: st.repoRoot,
-              worktreePath: st.worktreePath,
-              branch: st.branch,
-              worktreesRoot: this.store.worktreesDir,
-              force: true,
-            });
-            if (st.repoRoot) reposToPrune.add(st.repoRoot);
-            if (cleanRes.worktreeRemoved) {
-              this.store.upsertWorkerState(plan.id, st.workerName, {
-                worktreePath: null,
-                worktreeCleaned: true,
-                worktreeReclaimedAt: nowIso,
-                reclaimError: null,
-              });
-              summary.reclaimedWorktrees++;
-            } else {
-              const errMsg = cleanRes.errors.join('; ') || 'Failed to remove worktree';
-              this.store.upsertWorkerState(plan.id, st.workerName, {
-                reclaimError: errMsg,
-              });
-              summary.failedWorktrees++;
-              summary.errors.push(`${plan.id}/${st.workerName} worktree: ${errMsg}`);
-              planHasRemainingWorktree = true;
-            }
-            continue;
-          }
+                if (
+                  fresh.status === 'running' ||
+                  fresh.status === 'stopping' ||
+                  this.isWorkerActive(plan.id, workerName, fresh)
+                ) {
+                  summary.skippedRunning++;
+                  planHasActiveOrPending = true;
+                  return;
+                }
 
-          const finishedMs =
-            Date.parse(st.finishedAt || st.updatedAt || plan.updatedAt || plan.createdAt || '') ||
-            0;
-          if (finishedMs > latestPlanFinishedMs) {
-            latestPlanFinishedMs = finishedMs;
-          }
+                if (!isWorkerFinished(fresh)) {
+                  planHasActiveOrPending = true;
+                  return;
+                }
 
-          const expired =
-            forceAllFinished || (finishedMs > 0 && finishedMs <= workerCutoffMs);
-          if (!expired) {
-            summary.skippedNotExpired++;
-            if (st.threadId && isValidUuid(st.threadId) && !st.sessionReclaimedAt) {
-              planHasUnreclaimedSession = true;
-            }
-            if (st.worktreePath && !st.worktreeReclaimedAt) {
-              planHasRemainingWorktree = true;
-            }
-            continue;
-          }
+                if (isDirtyOnlyMode) {
+                  if (!fresh.worktreePath || fresh.worktreeReclaimedAt) {
+                    return;
+                  }
+                  const wt = inspectWorktreeState(fresh.worktreePath, {
+                    repoRoot: fresh.repoRoot,
+                    branch: fresh.branch,
+                    worktreesRoot: this.store.worktreesDir,
+                  });
+                  if (!wt.exists || !wt.dirty) {
+                    return;
+                  }
+                  if (wt.state === 'unknown' && !forceDirtyWorktrees) {
+                    summary.skippedDirtyWorktrees++;
+                    planHasRemainingWorktree = true;
+                    return;
+                  }
+                  if (skipDirty) {
+                    summary.skippedDirtyWorktrees++;
+                    planHasRemainingWorktree = true;
+                    return;
+                  }
+                  const cleanRes = cleanupWorkerWorktree({
+                    repoRoot: fresh.repoRoot,
+                    worktreePath: fresh.worktreePath,
+                    branch: fresh.branch,
+                    worktreesRoot: this.store.worktreesDir,
+                    force: true,
+                  });
+                  if (fresh.repoRoot) reposToPrune.add(fresh.repoRoot);
+                  if (cleanRes.worktreeRemoved) {
+                    this.store.upsertWorkerState(plan.id, workerName, {
+                      worktreePath: null,
+                      worktreeCleaned: true,
+                      worktreeReclaimedAt: nowIso,
+                      reclaimError: null,
+                    });
+                    summary.reclaimedWorktrees++;
+                  } else {
+                    const errMsg =
+                      cleanRes.errors.join('; ') || 'Failed to remove worktree';
+                    this.store.upsertWorkerState(plan.id, workerName, {
+                      reclaimError: errMsg,
+                    });
+                    summary.failedWorktrees++;
+                    summary.errors.push(`${plan.id}/${workerName} worktree: ${errMsg}`);
+                    planHasRemainingWorktree = true;
+                  }
+                  return;
+                }
 
-          let currentState = st;
+                const finishedMs =
+                  Date.parse(
+                    fresh.finishedAt ||
+                      fresh.updatedAt ||
+                      plan.updatedAt ||
+                      plan.createdAt ||
+                      '',
+                  ) || 0;
+                if (finishedMs > latestPlanFinishedMs) {
+                  latestPlanFinishedMs = finishedMs;
+                }
 
-          // Step A: Reclaim registered Codex session UUID (strictly serial)
-          if (
-            currentState.threadId &&
-            isValidUuid(currentState.threadId) &&
-            !currentState.sessionReclaimedAt
-          ) {
-            const delRes = this.deleteSessionFn(currentState.threadId);
-            const attempts = Number(currentState.reclaimAttempts || 0) + 1;
-            if (delRes?.ok) {
-              currentState = this.store.upsertWorkerState(plan.id, st.workerName, {
-                sessionReclaimedAt: nowIso,
-                reclaimError: null,
-                reclaimAttempts: attempts,
-              });
-              summary.reclaimedSessions++;
-              if (delRes.alreadyGone) summary.alreadyGoneSessions++;
-            } else {
-              const errMsg = delRes?.error || 'Failed to delete Codex session';
-              currentState = this.store.upsertWorkerState(plan.id, st.workerName, {
-                reclaimError: errMsg,
-                reclaimAttempts: attempts,
-              });
-              summary.failedSessions++;
-              summary.errors.push(`${plan.id}/${st.workerName} session: ${errMsg}`);
-              planHasUnreclaimedSession = true;
-            }
-          }
+                const expired =
+                  forceAllFinished || (finishedMs > 0 && finishedMs <= workerCutoffMs);
+                if (!expired) {
+                  summary.skippedNotExpired++;
+                  if (
+                    fresh.threadId &&
+                    isValidUuid(fresh.threadId) &&
+                    !fresh.sessionReclaimedAt
+                  ) {
+                    planHasUnreclaimedSession = true;
+                  }
+                  if (fresh.worktreePath && !fresh.worktreeReclaimedAt) {
+                    planHasRemainingWorktree = true;
+                  }
+                  return;
+                }
 
-          // Step B: Reclaim Worktree (protecting uncommitted changes, unmerged commits, & unknown states unless forceDirtyWorktrees)
-          if (currentState.worktreePath && !currentState.worktreeReclaimedAt) {
-            const wt = inspectWorktreeState(currentState.worktreePath, {
-              repoRoot: currentState.repoRoot,
-              branch: currentState.branch,
-              worktreesRoot: this.store.worktreesDir,
-            });
-            const isConfirmedManagedDirty = wt.state === 'dirty';
-            const isUnknownState = wt.state === 'unknown';
-            const canForceDirty = Boolean(
-              forceDirtyWorktrees || (!skipDirty && isConfirmedManagedDirty),
+                let currentState = fresh;
+
+                // Step A: Reclaim registered Codex session UUID (strictly serial, under worker lock)
+                if (
+                  currentState.threadId &&
+                  isValidUuid(currentState.threadId) &&
+                  !currentState.sessionReclaimedAt
+                ) {
+                  const delRes = this.deleteSessionFn(currentState.threadId);
+                  const attempts = Number(currentState.reclaimAttempts || 0) + 1;
+                  if (delRes?.ok) {
+                    currentState = this.store.upsertWorkerState(plan.id, workerName, {
+                      sessionReclaimedAt: nowIso,
+                      reclaimError: null,
+                      reclaimAttempts: attempts,
+                    });
+                    summary.reclaimedSessions++;
+                    if (delRes.alreadyGone) summary.alreadyGoneSessions++;
+                  } else {
+                    const errMsg = delRes?.error || 'Failed to delete Codex session';
+                    currentState = this.store.upsertWorkerState(plan.id, workerName, {
+                      reclaimError: errMsg,
+                      reclaimAttempts: attempts,
+                    });
+                    summary.failedSessions++;
+                    summary.errors.push(`${plan.id}/${workerName} session: ${errMsg}`);
+                    planHasUnreclaimedSession = true;
+                  }
+                }
+
+                // Step B: Reclaim Worktree (protecting uncommitted changes, unmerged commits, & unknown states unless forceDirtyWorktrees)
+                if (currentState.worktreePath && !currentState.worktreeReclaimedAt) {
+                  const wt = inspectWorktreeState(currentState.worktreePath, {
+                    repoRoot: currentState.repoRoot,
+                    branch: currentState.branch,
+                    worktreesRoot: this.store.worktreesDir,
+                  });
+                  const isConfirmedManagedDirty = wt.state === 'dirty';
+                  const isUnknownState = wt.state === 'unknown';
+                  const canForceDirty = Boolean(
+                    forceDirtyWorktrees || (!skipDirty && isConfirmedManagedDirty),
+                  );
+
+                  if (!wt.exists) {
+                    if (currentState.repoRoot) reposToPrune.add(currentState.repoRoot);
+                    currentState = this.store.upsertWorkerState(plan.id, workerName, {
+                      worktreePath: null,
+                      worktreeCleaned: true,
+                      worktreeReclaimedAt: nowIso,
+                    });
+                  } else if (isUnknownState && !forceDirtyWorktrees) {
+                    summary.skippedDirtyWorktrees++;
+                    planHasRemainingWorktree = true;
+                  } else if (wt.dirty && !canForceDirty) {
+                    summary.skippedDirtyWorktrees++;
+                    planHasRemainingWorktree = true;
+                  } else {
+                    const cleanRes = cleanupWorkerWorktree({
+                      repoRoot: currentState.repoRoot,
+                      worktreePath: currentState.worktreePath,
+                      branch: currentState.branch,
+                      worktreesRoot: this.store.worktreesDir,
+                      force: canForceDirty,
+                    });
+                    if (currentState.repoRoot) reposToPrune.add(currentState.repoRoot);
+                    if (cleanRes.worktreeRemoved) {
+                      currentState = this.store.upsertWorkerState(plan.id, workerName, {
+                        worktreePath: null,
+                        worktreeCleaned: true,
+                        worktreeReclaimedAt: nowIso,
+                        reclaimError: null,
+                      });
+                      summary.reclaimedWorktrees++;
+                    } else {
+                      const errMsg =
+                        cleanRes.errors.join('; ') || 'Failed to remove worktree';
+                      currentState = this.store.upsertWorkerState(plan.id, workerName, {
+                        reclaimError: errMsg,
+                      });
+                      summary.failedWorktrees++;
+                      summary.errors.push(`${plan.id}/${workerName} worktree: ${errMsg}`);
+                      planHasRemainingWorktree = true;
+                    }
+                  }
+                }
+              },
+              WORKER_RECLAIM_LOCK_OPTIONS,
             );
-
-            if (!wt.exists) {
-              if (currentState.repoRoot) reposToPrune.add(currentState.repoRoot);
-              currentState = this.store.upsertWorkerState(plan.id, st.workerName, {
-                worktreePath: null,
-                worktreeCleaned: true,
-                worktreeReclaimedAt: nowIso,
-              });
-            } else if (isUnknownState && !forceDirtyWorktrees) {
-              summary.skippedDirtyWorktrees++;
-              planHasRemainingWorktree = true;
-            } else if (wt.dirty && !canForceDirty) {
-              summary.skippedDirtyWorktrees++;
-              planHasRemainingWorktree = true;
-            } else {
-              const cleanRes = cleanupWorkerWorktree({
-                repoRoot: currentState.repoRoot,
-                worktreePath: currentState.worktreePath,
-                branch: currentState.branch,
-                worktreesRoot: this.store.worktreesDir,
-                force: canForceDirty,
-              });
-              if (currentState.repoRoot) reposToPrune.add(currentState.repoRoot);
-              if (cleanRes.worktreeRemoved) {
-                currentState = this.store.upsertWorkerState(plan.id, st.workerName, {
-                  worktreePath: null,
-                  worktreeCleaned: true,
-                  worktreeReclaimedAt: nowIso,
-                  reclaimError: null,
-                });
-                summary.reclaimedWorktrees++;
-              } else {
-                const errMsg = cleanRes.errors.join('; ') || 'Failed to remove worktree';
-                currentState = this.store.upsertWorkerState(plan.id, st.workerName, {
-                  reclaimError: errMsg,
-                });
-                summary.failedWorktrees++;
-                summary.errors.push(`${plan.id}/${st.workerName} worktree: ${errMsg}`);
-                planHasRemainingWorktree = true;
-              }
+          } catch (err) {
+            if (err && err.code === 'FILE_LOCK_TIMEOUT') {
+              summary.skippedRunning++;
+              planHasActiveOrPending = true;
+              continue;
             }
+            throw err;
           }
         }
 
@@ -598,11 +693,18 @@ export class CodexResourceReclaimer {
           continue;
         }
 
-        // Step C: Clean old fully-reclaimed plan & worker history files
+        // Step C: Clean old fully-reclaimed plan & worker history files (and stale unlaunched empty drafts)
+        const explicitlyTargeted = explicitTargetIds.has(plan.id);
+        const isUnlaunchedEmptyDraft =
+          UNLAUNCHED_DRAFT_STATUSES.has(plan.status) &&
+          states.length === 0 &&
+          !isExecutedMemoryPlan(plan, states);
+        const isFreshActiveDraft = this.#isFreshActiveDraft(plan, nowMs);
         const planEligibleByStatus =
           plan.status === 'cancelled' ||
           plan.status === 'revision_requested' ||
-          (plan.status === 'launched' && !planHasActiveOrPending);
+          (plan.status === 'launched' && !planHasActiveOrPending) ||
+          (isUnlaunchedEmptyDraft && (!isFreshActiveDraft || explicitlyTargeted));
         const planExpired =
           (mode === 'manual' && forceAllFinished) ||
           (latestPlanFinishedMs > 0 && latestPlanFinishedMs <= planCutoffMs);
@@ -615,11 +717,138 @@ export class CodexResourceReclaimer {
           !planHasRemainingWorktree &&
           !protectedSet.has(plan.id)
         ) {
-          const delRes = this.store.deletePlanAndWorkerFiles(plan.id);
-          if (delRes && delRes.removed === true) {
-            summary.reclaimedPlans++;
-          } else if (delRes && delRes.error) {
-            summary.errors.push(`${plan.id} plan: ${delRes.error}`);
+          const lockNames = [
+            ...new Set([
+              ...rosterNames,
+              ...states
+                .map((s) => String(s?.workerName || '').trim())
+                .filter(Boolean),
+            ]),
+          ].sort();
+          const workerDirPath =
+            lockNames.length > 0
+              ? path.dirname(this.store.workerStatePath(plan.id, lockNames[0]))
+              : null;
+          const workerDirExistedBefore = Boolean(
+            workerDirPath && fs.existsSync(workerDirPath),
+          );
+          let planDeleted = false;
+
+          try {
+            this.store.withPlanLock(
+              plan.id,
+              () => {
+                this.#withSortedWorkerLocks(
+                  plan.id,
+                  lockNames,
+                  () => {
+                    const freshPlan = this.store.getPlan(plan.id);
+                    if (!freshPlan) return;
+                    const freshStates = this.store.listWorkerStates(plan.id);
+                    const freshStateByName = new Map();
+                    for (const ws of freshStates) {
+                      if (ws?.workerName) {
+                        freshStateByName.set(ws.workerName, ws);
+                      }
+                    }
+                    const freshRosterNames = (
+                      Array.isArray(freshPlan.workers) ? freshPlan.workers : []
+                    )
+                      .map((w) => String(w?.name || '').trim())
+                      .filter(Boolean);
+                    const lockedSet = new Set(lockNames);
+                    for (const name of [
+                      ...freshRosterNames,
+                      ...freshStateByName.keys(),
+                    ]) {
+                      if (!lockedSet.has(name)) {
+                        return;
+                      }
+                    }
+
+                    const freshIsUnlaunchedEmptyDraft =
+                      UNLAUNCHED_DRAFT_STATUSES.has(freshPlan.status) &&
+                      freshStates.length === 0 &&
+                      !isExecutedMemoryPlan(freshPlan, freshStates);
+                    const freshIsFreshActiveDraft = this.#isFreshActiveDraft(
+                      freshPlan,
+                      nowMs,
+                    );
+
+                    if (freshPlan.status === 'launched') {
+                      if (
+                        freshRosterNames.length === 0 &&
+                        freshStates.length === 0
+                      ) {
+                        return;
+                      }
+                      for (const wName of freshRosterNames) {
+                        if (!freshStateByName.has(wName)) {
+                          return;
+                        }
+                      }
+                    } else if (
+                      freshPlan.status !== 'cancelled' &&
+                      freshPlan.status !== 'revision_requested' &&
+                      !(
+                        freshIsUnlaunchedEmptyDraft &&
+                        (!freshIsFreshActiveDraft || explicitlyTargeted)
+                      )
+                    ) {
+                      return;
+                    }
+
+                    for (const ws of freshStates) {
+                      if (
+                        ws.status === 'running' ||
+                        ws.status === 'stopping' ||
+                        this.isWorkerActive(plan.id, ws.workerName, ws)
+                      ) {
+                        summary.skippedRunning++;
+                        return;
+                      }
+                      if (!isWorkerFinished(ws)) {
+                        return;
+                      }
+                      if (
+                        ws.threadId &&
+                        isValidUuid(ws.threadId) &&
+                        !ws.sessionReclaimedAt
+                      ) {
+                        return;
+                      }
+                      if (ws.worktreePath && !ws.worktreeReclaimedAt) {
+                        return;
+                      }
+                    }
+
+                    const delRes = this.store.deletePlanAndWorkerFiles(plan.id);
+                    if (delRes && delRes.removed === true) {
+                      summary.reclaimedPlans++;
+                      planDeleted = true;
+                    } else if (delRes && delRes.error) {
+                      summary.errors.push(`${plan.id} plan: ${delRes.error}`);
+                    }
+                  },
+                  WORKER_RECLAIM_LOCK_OPTIONS,
+                );
+              },
+              WORKER_RECLAIM_LOCK_OPTIONS,
+            );
+          } catch (err) {
+            if (err && err.code === 'FILE_LOCK_TIMEOUT') {
+              summary.skippedRunning++;
+            } else {
+              throw err;
+            }
+          } finally {
+            if (!planDeleted && workerDirPath && !workerDirExistedBefore) {
+              try {
+                fs.rmdirSync(workerDirPath);
+              } catch {
+                // ignore if non-empty or already removed
+              }
+            }
           }
         }
       }

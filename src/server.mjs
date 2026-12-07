@@ -27,6 +27,8 @@ import {
 import {
   CodexSwarmStore,
   CONVERSATION_OVERRIDABLE_KEYS,
+  isExecutedMemoryPlan,
+  isWorkerWorkingDirResumable,
   normalizeConversationId,
 } from './store.mjs';
 
@@ -286,8 +288,41 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '2.6.0',
+    version: '2.6.1',
   });
+
+  function readStrictEffectiveSettingsOrError(cid) {
+    try {
+      return { ok: true, eff: store.getEffectiveSettings(cid, { strict: true }) };
+    } catch (err) {
+      const code = err?.code || '';
+      if (code === 'CONVERSATION_READ_FAILED' || code === 'CONVERSATION_CORRUPT') {
+        return {
+          ok: false,
+          response: {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: `${code}: Failed to read conversation settings for "${cid}" (${err.message}). Refusing to fall back to global defaults; please retry or repair the conversation settings record.`,
+              },
+            ],
+            structuredContent: {
+              errorCode: code,
+              conversationId: cid || null,
+              retryable: true,
+              error: err.message,
+            },
+          },
+        };
+      }
+      throw err;
+    }
+  }
+
+  function hasValidPlanIdStem(planId) {
+    return Boolean(String(planId || '').replace(/[^a-zA-Z0-9_-]/g, ''));
+  }
 
   function getCatalog(includeHidden) {
     const settings = store.getSettings();
@@ -405,10 +440,12 @@ export function createCodexSwarmServer({
     const states = store.listWorkerStates(p.id);
     const stateByName = new Map(states.map((x) => [x.workerName, x]));
     const workers = Array.isArray(p.workers) ? p.workers : [];
+    const executed = Boolean(isExecutedMemoryPlan(p, states));
     let completedCount = 0;
     let runningCount = 0;
     let stoppingCount = 0;
     let failedCount = 0;
+    let resumableCount = 0;
     const workersSummary = [];
     for (const w of workers) {
       const st = stateByName.get(w.name) || null;
@@ -421,6 +458,16 @@ export function createCodexSwarmServer({
       } else if (effStatus === 'failed' || effStatus === 'interrupted') {
         failedCount++;
       }
+      const isActive = effStatus === 'running' || effStatus === 'stopping';
+      const isResumable = Boolean(
+        st &&
+          st.threadId &&
+          !st.sessionReclaimedAt &&
+          !st.reclaimedAt &&
+          isWorkerWorkingDirResumable(st, w) &&
+          !isActive,
+      );
+      if (isResumable) resumableCount++;
       workersSummary.push({
         name: w.name,
         role: w.role || 'coder',
@@ -428,12 +475,22 @@ export function createCodexSwarmServer({
         modelDisplayName:
           st?.modelDisplayName || w.modelDisplayName || st?.model || w.model || '',
         status: effStatus,
+        resumable: isResumable,
         durationMs: computeWorkerDurationMs(st),
         currentActivity: compactInlineText(st?.currentActivity || '', 140),
         error: st?.error ? compactInlineText(st.error, 200) : null,
         changedFilesCount: Array.isArray(st?.changedFiles) ? st.changedFiles.length : 0,
       });
     }
+    const hasResumableThread = resumableCount > 0;
+    const memoryState =
+      runningCount > 0
+        ? 'active'
+        : resumableCount > 0
+          ? 'resumable'
+          : executed
+            ? 'archived'
+            : 'draft';
     return {
       id: p.id,
       conversationId: p.conversationId || '',
@@ -447,6 +504,10 @@ export function createCodexSwarmServer({
       runningCount,
       stoppingCount,
       failedCount,
+      executed,
+      resumableCount,
+      hasResumableThread,
+      memoryState,
       workersSummary,
       createdAt: p.createdAt || null,
       updatedAt: p.updatedAt || null,
@@ -465,6 +526,7 @@ export function createCodexSwarmServer({
           realCid,
           planCount: 0,
           activeCount: 0,
+          resumableCount: 0,
           latestUpdatedAt: null,
           latestTitle: '',
           latestCwd: '',
@@ -475,6 +537,7 @@ export function createCodexSwarmServer({
       group.plans.push(sp);
       group.planCount++;
       group.activeCount += Number(sp.runningCount || 0);
+      group.resumableCount += Number(sp.resumableCount || 0);
       const ts = sp.updatedAt || sp.createdAt || null;
       const isNewer =
         ts &&
@@ -503,6 +566,8 @@ export function createCodexSwarmServer({
         conversationId: group.conversationId,
         planCount: group.planCount,
         activeCount: group.activeCount,
+        resumableCount: group.resumableCount,
+        hasResumableThread: group.resumableCount > 0,
         latestUpdatedAt: group.latestUpdatedAt,
         latestTitle: group.latestTitle || 'Codex Swarm Task',
         latestCwd: group.latestCwd || '',
@@ -533,7 +598,15 @@ export function createCodexSwarmServer({
 
     if (normalizedSurface === 'global') {
       const effectiveAgentPool = resolveAgentAllowedPool(catalog, globalSettings);
-      const allSummarizedPlans = store.listAllPlans().map(summarizeRecentPlan);
+      const allSummarizedPlans = store
+        .listAllPlans()
+        .map(summarizeRecentPlan)
+        .filter(
+          (sp) =>
+            sp.executed ||
+            sp.status === 'awaiting_approval' ||
+            sp.status === 'approved',
+        );
       const recentPlans = allSummarizedPlans.slice(0, 20);
       const globalSessions = buildGlobalSessions(allSummarizedPlans);
 
@@ -586,16 +659,38 @@ export function createCodexSwarmServer({
       if (effectiveCid) {
         const eff = store.getEffectiveSettings(effectiveCid);
         const effectiveAgentPool = resolveAgentAllowedPool(catalog, eff.settings);
-        const conversationPlans = store
-          .listPlansForConversation(effectiveCid, 20)
+        const executedPlans = store
+          .listPlansForConversation(effectiveCid, 20, { executedOnly: true })
           .map(summarizeRecentPlan);
-        const workerStates = scoped.activePlan
-          ? store.listWorkerStates(scoped.activePlan.id)
+
+        let activePlan = scoped.activePlan;
+        if (
+          !cleanPlanId &&
+          activePlan &&
+          !['awaiting_approval', 'approved'].includes(activePlan.status) &&
+          !isExecutedMemoryPlan(activePlan, store.listWorkerStates(activePlan.id)) &&
+          executedPlans.length > 0
+        ) {
+          activePlan = store.getPlan(executedPlans[0].id) || activePlan;
+        }
+
+        const conversationPlans = [...executedPlans];
+        if (
+          activePlan &&
+          (activePlan.status === 'awaiting_approval' ||
+            activePlan.status === 'approved') &&
+          !conversationPlans.some((p) => p.id === activePlan.id)
+        ) {
+          conversationPlans.unshift(summarizeRecentPlan(activePlan));
+        }
+
+        const workerStates = activePlan
+          ? store.listWorkerStates(activePlan.id)
           : [];
         const rawMemory = store.getConversationMemory(effectiveCid, { limit: 5 });
         const conversationMemory = Array.isArray(rawMemory) ? rawMemory : [];
         const reclaimStats = reclaimer.getReclaimStats({
-          protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
+          protectedPlanIds: activePlan ? [activePlan.id] : [],
         });
 
         return {
@@ -608,9 +703,10 @@ export function createCodexSwarmServer({
           settingsOverride: eff.settingsOverride,
           overrideActive: eff.overrideActive,
           overriddenKeys: eff.overriddenKeys,
+          overrideReadError: eff.overrideReadError || null,
           catalog,
           effectiveAgentAllowedModels: effectiveAgentPool.slugs,
-          activePlan: scoped.activePlan,
+          activePlan,
           requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
           workerStates,
           conversationPlans,
@@ -660,6 +756,11 @@ export function createCodexSwarmServer({
 
       const reclaimStats = reclaimer.getReclaimStats({ protectedPlanIds: [] });
       const availableSessions = store.listAvailableSessions(15);
+      const lastActive =
+        typeof store.getLastActiveConversation === 'function'
+          ? store.getLastActiveConversation()
+          : null;
+      const lastActiveConversationId = lastActive?.conversationId || null;
       return {
         surface: 'aux_pane',
         boundConversationId: null,
@@ -678,6 +779,7 @@ export function createCodexSwarmServer({
         recentPlans: [],
         conversationPlans: [],
         availableSessions,
+        lastActiveConversationId,
         conversationMemory: [],
         reclaimStats,
         codexStatus,
@@ -801,7 +903,6 @@ export function createCodexSwarmServer({
         ui: { resourceUri: APP_URI },
         'com.google.antigravity/ui': {
           entrypoints: [
-            { type: 'aux_pane', title: 'Codex Swarm' },
             { type: 'global', title: 'Codex Swarm' },
           ],
         },
@@ -936,6 +1037,11 @@ export function createCodexSwarmServer({
         `Settings: approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, codex=${settings.defaultCodexModel} (effort=${settings.defaultCodexEffort}), locale=${settings.locale}`,
         `Agent Allowed Pool (${effectiveAllowed.isCustom ? 'custom whitelist' : 'default: all visible'}): ${poolSummary}`,
       ];
+      if (eff.overrideReadError) {
+        lines.push(
+          `Warning: Failed to read conversation settings override (${eff.overrideReadError}); falling back to global display temporarily — plan mutations will fail closed until resolved.`,
+        );
+      }
       if (effectiveRoleOverrides.length > 0) {
         const roDesc = effectiveRoleOverrides
           .map((ro) => {
@@ -1028,6 +1134,7 @@ export function createCodexSwarmServer({
           settingsOverride: eff.settingsOverride,
           overrideActive: eff.overrideActive,
           overriddenKeys: eff.overriddenKeys,
+          overrideReadError: eff.overrideReadError || null,
           conversationId: cid || null,
           conversationMemory,
           effectiveAgentAllowedModels: effectiveAllowed.slugs,
@@ -1064,6 +1171,7 @@ export function createCodexSwarmServer({
           settingsOverride: eff.settingsOverride,
           overrideActive: eff.overrideActive,
           overriddenKeys: eff.overriddenKeys,
+          overrideReadError: eff.overrideReadError || null,
           conversationId: cid || null,
         },
       };
@@ -1637,7 +1745,11 @@ export function createCodexSwarmServer({
     },
     async (args, extra) => {
       const cid = extractConversationId(args, extra);
-      const eff = store.getEffectiveSettings(cid);
+      const effRes = readStrictEffectiveSettingsOrError(cid);
+      if (!effRes.ok) {
+        return effRes.response;
+      }
+      const eff = effRes.eff;
       const settings = eff.settings;
       const catalog = loadCodexCatalog({
         cachePath: modelsCachePath,
@@ -1720,64 +1832,88 @@ export function createCodexSwarmServer({
     },
     async (args, extra) => {
       const cid = extractConversationId(args, extra);
-      const { activePlan: plan } = resolveScopedPlan({
-        planId: args.planId,
-        conversationId: cid,
-      });
-      if (!plan) {
+      if (!hasValidPlanIdStem(args.planId)) {
         return {
           isError: true,
           content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
         };
       }
-      if (plan.status !== 'awaiting_approval') {
-        return {
-          isError: true,
-          content: [
-            {
-              type: 'text',
-              text: `Plan "${args.planId}" is already ${plan.status} and cannot be edited.`,
-            },
-          ],
-        };
-      }
-
-      const settings = store.getEffectiveSettings(plan.conversationId || cid).settings;
       const catalog = loadCodexCatalog({
         cachePath: modelsCachePath,
         includeHidden: true,
       });
-      if (!catalog.ok) {
+
+      try {
+        return store.withPlanLock(args.planId, () => {
+          const { activePlan: plan } = resolveScopedPlan({
+            planId: args.planId,
+            conversationId: cid,
+          });
+          if (!plan) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
+            };
+          }
+          if (plan.status !== 'awaiting_approval') {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text: `Plan "${args.planId}" is already ${plan.status} and cannot be edited.`,
+                },
+              ],
+            };
+          }
+
+          const effRes = readStrictEffectiveSettingsOrError(
+            plan.conversationId || cid,
+          );
+          if (!effRes.ok) {
+            return effRes.response;
+          }
+          const settings = effRes.eff.settings;
+
+          if (!catalog.ok) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: catalog.error }],
+            };
+          }
+
+          const resolved = uniqueWorkers(args.workers, catalog, settings, {
+            respectManualOverride: true,
+          });
+          if (!resolved.ok) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text: `Invalid updated worker specification:\n- ${resolved.errors.join('\n- ')}`,
+                },
+              ],
+            };
+          }
+
+          if (args.swarmTitle) plan.swarmTitle = args.swarmTitle;
+          if (args.approvalMode) plan.approvalMode = args.approvalMode;
+          plan.workers = resolved.workers;
+          const saved = store.savePlan(plan);
+
+          return {
+            content: [{ type: 'text', text: formatPlanMarkdownTable(saved) }],
+            structuredContent: { plan: saved },
+          };
+        });
+      } catch (err) {
         return {
           isError: true,
-          content: [{ type: 'text', text: catalog.error }],
+          content: [{ type: 'text', text: err?.message || String(err) }],
+          ...(err?.code ? { structuredContent: { errorCode: err.code } } : {}),
         };
       }
-
-      const resolved = uniqueWorkers(args.workers, catalog, settings, {
-        respectManualOverride: true,
-      });
-      if (!resolved.ok) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: 'text',
-              text: `Invalid updated worker specification:\n- ${resolved.errors.join('\n- ')}`,
-            },
-          ],
-        };
-      }
-
-      if (args.swarmTitle) plan.swarmTitle = args.swarmTitle;
-      if (args.approvalMode) plan.approvalMode = args.approvalMode;
-      plan.workers = resolved.workers;
-      const saved = store.savePlan(plan);
-
-      return {
-        content: [{ type: 'text', text: formatPlanMarkdownTable(saved) }],
-        structuredContent: { plan: saved },
-      };
     },
   );
 
@@ -1811,92 +1947,139 @@ export function createCodexSwarmServer({
     },
     async (args, extra) => {
       const cid = extractConversationId(args, extra);
-      const { activePlan: existing } = resolveScopedPlan({
-        planId: args.planId,
-        conversationId: cid,
-      });
-      if (!existing) {
+      if (!hasValidPlanIdStem(args.planId)) {
         return {
           isError: true,
           content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
         };
       }
 
-      const expectedUpdatedAt =
-        args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== null
-          ? String(args.expectedUpdatedAt).trim()
-          : '';
-      if (
-        expectedUpdatedAt &&
-        args.decision === 'approve' &&
-        existing.status === 'awaiting_approval' &&
-        existing.updatedAt &&
-        existing.updatedAt !== expectedUpdatedAt
-      ) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: 'text',
-              text: `PLAN_REVISION_CONFLICT: Plan "${args.planId}" was updated remotely (expected updatedAt=${expectedUpdatedAt}, current updatedAt=${existing.updatedAt}). Reload the latest roster before approving.`,
-            },
-          ],
-          structuredContent: {
-            errorCode: 'PLAN_REVISION_CONFLICT',
-            planId: existing.id,
-            expectedUpdatedAt,
-            currentUpdatedAt: existing.updatedAt,
-            plan: existing,
-          },
-        };
-      }
+      const preloadedCatalog = args.workers
+        ? loadCodexCatalog({
+            cachePath: modelsCachePath,
+            includeHidden: true,
+          })
+        : null;
 
-      // B3: ONLY apply/save args.workers while plan is still awaiting_approval
-      if (args.workers && existing.status === 'awaiting_approval') {
-        const settings = store.getEffectiveSettings(
-          existing.conversationId || cid,
-        ).settings;
-        const catalog = loadCodexCatalog({
-          cachePath: modelsCachePath,
-          includeHidden: true,
-        });
-        if (!catalog.ok) {
-          return {
-            isError: true,
-            content: [{ type: 'text', text: catalog.error }],
-          };
-        }
-        const resolved = uniqueWorkers(args.workers, catalog, settings, {
-          respectManualOverride: true,
-        });
-        if (!resolved.ok) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: 'text',
-                text: `Invalid worker specification:\n- ${resolved.errors.join('\n- ')}`,
-              },
-            ],
-          };
-        }
-        existing.workers = resolved.workers;
-        store.savePlan(existing);
-      }
-
-      let updated;
+      let lockOutcome;
       try {
-        updated = store.approvePlan(args.planId, {
-          decision: args.decision,
-          actor: args.actor || 'user',
-          note: args.note || '',
+        lockOutcome = store.withPlanLock(args.planId, () => {
+          const { activePlan: existing } = resolveScopedPlan({
+            planId: args.planId,
+            conversationId: cid,
+          });
+          if (!existing) {
+            return {
+              errorResponse: {
+                isError: true,
+                content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
+              },
+            };
+          }
+
+          const expectedUpdatedAt =
+            args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== null
+              ? String(args.expectedUpdatedAt).trim()
+              : '';
+          if (
+            expectedUpdatedAt &&
+            args.decision === 'approve' &&
+            existing.status === 'awaiting_approval' &&
+            existing.updatedAt &&
+            existing.updatedAt !== expectedUpdatedAt
+          ) {
+            return {
+              errorResponse: {
+                isError: true,
+                content: [
+                  {
+                    type: 'text',
+                    text: `PLAN_REVISION_CONFLICT: Plan "${args.planId}" was updated remotely (expected updatedAt=${expectedUpdatedAt}, current updatedAt=${existing.updatedAt}). Reload the latest roster before approving.`,
+                  },
+                ],
+                structuredContent: {
+                  errorCode: 'PLAN_REVISION_CONFLICT',
+                  planId: existing.id,
+                  expectedUpdatedAt,
+                  currentUpdatedAt: existing.updatedAt,
+                  plan: existing,
+                },
+              },
+            };
+          }
+
+          const effRes = readStrictEffectiveSettingsOrError(
+            existing.conversationId || cid,
+          );
+          if (!effRes.ok) {
+            return { errorResponse: effRes.response };
+          }
+          const settings = effRes.eff.settings;
+
+          // B3: ONLY apply/save args.workers while plan is still awaiting_approval
+          if (args.workers && existing.status === 'awaiting_approval') {
+            const catalog =
+              preloadedCatalog ||
+              loadCodexCatalog({
+                cachePath: modelsCachePath,
+                includeHidden: true,
+              });
+            if (!catalog.ok) {
+              return {
+                errorResponse: {
+                  isError: true,
+                  content: [{ type: 'text', text: catalog.error }],
+                },
+              };
+            }
+            const resolved = uniqueWorkers(args.workers, catalog, settings, {
+              respectManualOverride: true,
+            });
+            if (!resolved.ok) {
+              return {
+                errorResponse: {
+                  isError: true,
+                  content: [
+                    {
+                      type: 'text',
+                      text: `Invalid worker specification:\n- ${resolved.errors.join('\n- ')}`,
+                    },
+                  ],
+                },
+              };
+            }
+            existing.workers = resolved.workers;
+            store.savePlan(existing);
+          }
+
+          try {
+            const updated = store.approvePlan(args.planId, {
+              decision: args.decision,
+              actor: args.actor || 'user',
+              note: args.note || '',
+            });
+            return { updated };
+          } catch (err) {
+            return {
+              errorResponse: {
+                isError: true,
+                content: [{ type: 'text', text: err.message }],
+              },
+            };
+          }
         });
       } catch (err) {
         return {
           isError: true,
-          content: [{ type: 'text', text: err.message }],
+          content: [{ type: 'text', text: err?.message || String(err) }],
+          ...(err?.code ? { structuredContent: { errorCode: err.code } } : {}),
         };
       }
+
+      if (lockOutcome.errorResponse) {
+        return lockOutcome.errorResponse;
+      }
+      const updated = lockOutcome.updated;
 
       if (args.decision === 'approve' && args.launch === true) {
         let launched;
@@ -2278,20 +2461,43 @@ export function createCodexSwarmServer({
       },
     },
     async (args = {}) => {
+      if (args.dirtyWorktreesOnly === true && args.forceAllFinished === true) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: 'CONFLICTING_RECLAIM_FLAGS: Cannot combine dirtyWorktreesOnly=true with forceAllFinished=true.',
+            },
+          ],
+          structuredContent: {
+            errorCode: 'CONFLICTING_RECLAIM_FLAGS',
+          },
+        };
+      }
       const protectedPlanIds = args.protectPlanId ? [args.protectPlanId] : [];
       const planIds = Array.isArray(args.planIds)
         ? args.planIds.map((id) => String(id || '').trim()).filter(Boolean)
         : null;
-      const result = await reclaimer.reclaim({
-        mode: 'manual',
-        forceAllFinished: Boolean(args.forceAllFinished),
-        forceDirtyWorktrees: Boolean(args.forceDirtyWorktrees),
-        dirtyWorktreesOnly: Boolean(args.dirtyWorktreesOnly),
-        planId: args.planId || null,
-        planIds,
-        protectPlanId: args.protectPlanId || null,
-        protectedPlanIds,
-      });
+      let result;
+      try {
+        result = await reclaimer.reclaim({
+          mode: 'manual',
+          forceAllFinished: Boolean(args.forceAllFinished),
+          forceDirtyWorktrees: Boolean(args.forceDirtyWorktrees),
+          dirtyWorktreesOnly: Boolean(args.dirtyWorktreesOnly),
+          planId: args.planId || null,
+          planIds,
+          protectPlanId: args.protectPlanId || null,
+          protectedPlanIds,
+        });
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || String(err) }],
+          ...(err?.code ? { structuredContent: { errorCode: err.code } } : {}),
+        };
+      }
       const reclaimStats = reclaimer.getReclaimStats({ protectedPlanIds });
 
       if (result.skipped) {
