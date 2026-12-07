@@ -2207,3 +2207,205 @@ test('v2.7.1 U1/U6/GFM/CompactLog/ObjectError unit checks + WCAG AA focus/chevro
     }
   }
 });
+
+// ============================================================================
+// 9. v2.7.3 Plan A: Sidecar Zero-Polling Completion Auto-Wake (End-to-End)
+// ============================================================================
+test('v2.7.3 Plan A: Sidecar heartbeat, zero-polling auto-wake on all-settled, idempotency, follow-up wake, dead-PID recovery, retry backoff & offline fallback', async (t) => {
+  const dir = makeTempDir(t, 'v273-autowake');
+  const dataDir = path.join(dir, 'data');
+  const cachePath = makeFakeModelsCache(dir);
+  const { CodexSwarmStore } = await loadSrc('store');
+  const { createCodexSwarmServer } = await loadSrc('server');
+  const { createCodexSwarmSidecarBridge } = await loadSidecar();
+  const cid = 'conv-v273-autowake';
+
+  // Seed an old historical completed plan BEFORE Sidecar starts — must NEVER trigger spurious wake
+  const preStore = new CodexSwarmStore(dataDir);
+  const legacyPlan = preStore.createPlan({
+    conversationId: cid,
+    swarmTitle: 'Historical Completed Plan',
+    goal: 'Old run without autoWake',
+    cwd: dir,
+    approvalMode: 'auto',
+    workers: [{ name: 'old-w', role: 'reviewer', model: 'gpt-5.3-codex', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'Old task' }],
+  });
+  preStore.markPlanLaunched(legacyPlan.id);
+  preStore.upsertWorkerState(legacyPlan.id, 'old-w', { status: 'completed', lastMessage: 'Done long ago' });
+
+  let failOnce = false;
+  const sentWakes = [];
+  const bridge = await createCodexSwarmSidecarBridge({
+    dataDir,
+    modelsCachePath: cachePath,
+    enableAutoWake: true,
+    watchDebounceMs: 40,
+    watchStatIntervalMs: 120,
+    heartbeatIntervalMs: 250,
+    autoWakeScanMs: 120,
+    autoWakeRetryDelaysMs: [80, 120],
+    autoWakeMaxAttempts: 3,
+    leaseMs: 100,
+    getConversationMetadataFn: async (targetCid) => ({
+      response: { conversationMetadata: { metadata: { projectId: `proj-${targetCid}` } } },
+    }),
+    sendMessageFn: async (targetCid, message, opts) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient language server busy');
+      }
+      sentWakes.push({ conversationId: targetCid, message, opts });
+      return { ok: true };
+    },
+  });
+  t.after(async () => {
+    await bridge.close();
+  });
+
+  // 1. Heartbeat is live & never bumps DataDirWatcher rev
+  const aliveCheck = bridge.store.isSidecarAutoWakeAlive();
+  assert.equal(aliveCheck.alive, true, 'Sidecar auto-wake heartbeat must be alive');
+  const revBeforeHb = bridge.getRev().rev;
+  await new Promise((r) => setTimeout(r, 380));
+  assert.equal(bridge.getRev().rev, revBeforeHb, 'sidecar-heartbeat.json refreshes must NOT bump DataDirWatcher rev');
+  assert.equal(sentWakes.length, 0, 'Historical plan without autoWake must NEVER trigger spurious wake');
+
+  // 2. Main MCP server sees autoWakeAvailable=true on codex_swarm_run & arms autoWake idempotently
+  const mcpSrv = createCodexSwarmServer({
+    dataDir,
+    modelsCachePath: cachePath,
+    disableScheduler: true,
+    createCodexClient: () => ({
+      startThread: () => ({
+        id: '00000000-1111-4222-8333-000000000073',
+        runStreamed: async () => ({
+          events: (async function* () {
+            yield { type: 'thread.started', thread_id: '00000000-1111-4222-8333-000000000073' };
+            await new Promise((r) => setTimeout(r, 1500));
+            yield { type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Done' } };
+            yield { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } };
+          })(),
+        }),
+      }),
+      resumeThread: () => ({
+        id: '00000000-1111-4222-8333-000000000073',
+        runStreamed: async () => ({
+          events: (async function* () {
+            await new Promise((r) => setTimeout(r, 1500));
+            yield { type: 'item.completed', item: { id: 'm2', type: 'agent_message', text: 'Resumed' } };
+            yield { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } };
+          })(),
+        }),
+      }),
+    }),
+  });
+  const [cT, sT] = InMemoryTransport.createLinkedPair();
+  const mcpClient = new Client({ name: 'v273-test-client', version: '2.7.3' });
+  await mcpSrv.server.connect(sT);
+  await mcpClient.connect(cT);
+  const mcp = {
+    call: (name, args) => mcpClient.callTool({ name, arguments: args }),
+  };
+  t.after(async () => {
+    await mcpSrv.runner.shutdownAll().catch(() => {});
+    await mcpClient.close().catch(() => {});
+    await mcpSrv.server.close().catch(() => {});
+    await cT.close().catch(() => {});
+    await sT.close().catch(() => {});
+  });
+
+  // Create a 2-worker plan manually in store to deterministically control worker completion order
+  const plan = bridge.store.createPlan({
+    conversationId: cid,
+    swarmTitle: 'Two Worker Auto-Wake Test',
+    goal: 'Verify auto-wake fires once when ALL workers finish',
+    cwd: dir,
+    approvalMode: 'auto',
+    workers: [
+      { name: 'w1', role: 'reviewer', model: 'gpt-5.3-codex', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'Task 1' },
+      { name: 'w2', role: 'verifier', model: 'gpt-5.3-codex', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'Task 2' },
+    ],
+  });
+  bridge.store.markPlanLaunched(plan.id);
+  bridge.store.upsertWorkerState(plan.id, 'w1', {
+    status: 'running',
+    ownerInstanceId: 'remote-owner',
+    ownerPid: process.pid,
+    heartbeatAt: new Date().toISOString(),
+    threadId: '00000000-1111-4222-8333-000000000001',
+  });
+  bridge.store.upsertWorkerState(plan.id, 'w2', {
+    status: 'running',
+    ownerInstanceId: 'remote-owner',
+    ownerPid: process.pid,
+    heartbeatAt: new Date().toISOString(),
+    threadId: '00000000-1111-4222-8333-000000000002',
+  });
+
+  // Calling codex_swarm_run while live remote workers exist arms generation=1 & reports autoWakeAvailable=true
+  const runRes1 = await mcp.call('codex_swarm_run', { conversationId: cid, planId: plan.id });
+  assert.equal(runRes1.structuredContent.autoWakeAvailable, true);
+  assert.match(runRes1.content[0].text, /Sidecar auto-wake is ACTIVE/i);
+  assert.equal(bridge.store.getPlan(plan.id).autoWake.generation, 1);
+
+  // Idempotent replay keeps generation=1
+  await mcp.call('codex_swarm_run', { conversationId: cid, planId: plan.id });
+  assert.equal(bridge.store.getPlan(plan.id).autoWake.generation, 1);
+
+  // Worker 1 finishes while Worker 2 is still running -> MUST NOT wake prematurely
+  bridge.store.upsertWorkerState(plan.id, 'w1', { status: 'completed', lastMessage: 'w1 done' });
+  await bridge.autoWake.scanNow();
+  assert.equal(sentWakes.length, 0, 'Must NOT wake while w2 is still running');
+
+  // Worker 2 finishes (with transient failure on attempt 1 -> backoff retry succeeds on attempt 2!)
+  failOnce = true;
+  bridge.store.upsertWorkerState(plan.id, 'w2', { status: 'completed', lastMessage: 'w2 done' });
+  const deadline1 = Date.now() + 3000;
+  while (sentWakes.length < 1 && Date.now() < deadline1) {
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  assert.equal(sentWakes.length, 1, 'Sidecar must wake exactly once after transient retry succeeds');
+  assert.equal(sentWakes[0].conversationId, cid);
+  assert.equal(sentWakes[0].opts.projectId, `proj-${cid}`);
+  assert.match(sentWakes[0].message, new RegExp(plan.id));
+  assert.match(sentWakes[0].message, /codex_worker_status/);
+  const afterWake1 = bridge.store.getPlan(plan.id).autoWake;
+  assert.equal(afterWake1.armed, false);
+  assert.equal(afterWake1.triggeredGeneration, 1);
+
+  // Re-scanning or replaying codex_swarm_run after already settled+woken MUST NOT double-wake
+  await mcp.call('codex_swarm_run', { conversationId: cid, planId: plan.id });
+  await bridge.autoWake.scanNow();
+  assert.equal(sentWakes.length, 1, 'Settled plan replay must never double-wake');
+
+  // 3. Follow-up turn (generation=2) + dead-PID lease recovery wakes automatically!
+  bridge.store.upsertWorkerState(plan.id, 'w2', {
+    status: 'running',
+    ownerInstanceId: 'crashed-mcp',
+    ownerPid: 999999,
+    heartbeatAt: new Date(Date.now() - 10_000).toISOString(),
+  });
+  bridge.store.armPlanAutoWake(plan.id, { reason: 'followup', forceBump: true });
+  assert.equal(bridge.store.getPlan(plan.id).autoWake.generation, 2);
+  await bridge.autoWake.scanNow();
+  assert.equal(sentWakes.length, 2, 'Dead-PID expired follow-up must recover to interrupted and wake once');
+  assert.equal(bridge.store.getWorkerState(plan.id, 'w2').status, 'interrupted');
+  assert.equal(bridge.store.getPlan(plan.id).autoWake.triggeredGeneration, 2);
+
+  // 4. Sidecar UI bridge codex_worker_send MUST NOT arm main-chat auto-wake
+  bridge.store.upsertWorkerState(plan.id, 'w1', { status: 'completed', threadId: '00000000-1111-4222-8333-000000000001' });
+  const sidecarSend = await bridge.handleToolCall({
+    name: 'codex_worker_send',
+    arguments: { planId: plan.id, workerName: 'w1', message: 'Sidecar manual followup' },
+    conversationId: cid,
+  });
+  // Even if worker send ran or errored (no real codex binary), Sidecar bridge never arms autoWake
+  assert.notEqual(sidecarSend.structuredContent?.autoWakeAvailable, true);
+  assert.equal(bridge.store.getPlan(plan.id).autoWake.armed, false);
+
+  // 5. Closing Sidecar marks heartbeat stopped -> offline fallback sets autoWakeAvailable=false
+  await bridge.close();
+  assert.equal(preStore.isSidecarAutoWakeAlive().alive, false, 'Stopped Sidecar heartbeat must report alive=false');
+  const runOffline = await mcp.call('codex_swarm_run', { conversationId: cid, planId: plan.id });
+  assert.equal(runOffline.structuredContent.autoWakeAvailable, false);
+});

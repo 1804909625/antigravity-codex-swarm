@@ -101,8 +101,8 @@ The inline card handles all three outcomes natively (and fallback text replies i
    - Immediately call in parallel (with zero confirmation chatter):
      - `update_steps` (tracking live execution, verification & summary)
      - `codex_swarm_run{planId}` (100% idempotent — ensures all workers are started without duplicating already-running workers)
-   - **HARD REQUIREMENT — Auto-Open Sidecar Launch Notice (SAME Turn)**: In the **SAME turn** that you call `codex_swarm_run{planId}` (before calling `codex_swarm_wait`), you **MUST** output a concise 1-line launch status to the user containing `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` so the right-side workbench opens/surfaces immediately (strictly forbidden to jump silently straight into `codex_swarm_wait` without outputting this link!).
-   - Then proceed directly to **Step 4**.
+   - **HARD REQUIREMENT — Auto-Open Sidecar Launch Notice (SAME Turn)**: In the **SAME turn** that you call `codex_swarm_run{planId}`, you **MUST** output a concise 1-line launch status to the user containing `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` so the right-side workbench opens/surfaces immediately (strictly forbidden to jump silently straight into `codex_swarm_wait` without outputting this link!).
+   - Then follow **Step 4** (zero-polling Sidecar auto-wake when `autoWakeAvailable === true`; fallback `codex_swarm_wait` only when `autoWakeAvailable === false`).
 2. **Rejected WITH Revision Feedback (`拒绝` -> filled feedback -> `按意见修改并重新申请 ↑`)**:
    - The card has already marked the previous plan `revision_requested` and sent you the user's exact revision requirements.
    - Strictly revise the worker roster (count, models, efforts, workspaces, or task briefs) to satisfy every requirement in the user's feedback.
@@ -125,12 +125,16 @@ The inline card handles all three outcomes natively (and fallback text replies i
 
 ---
 
-## Step 4: Collect Results via Event-Driven `codex_swarm_wait` & Follow-Up Turns
+## Step 4: Zero-Polling Sidecar Auto-Wake & Result Collection
 
-1. Call **`codex_swarm_wait{planId}`** (default/max `45`s, event-driven — zero polling/sleep; wakes immediately the instant any running worker completes or fails).
-2. Repeat `codex_swarm_wait{planId}` until `settled === true` (all workers finished). Inspect each worker's `status`, `threadId`, `lastMessage`, `changedFiles`, `worktreePath`, `branch`, `usage`, and `error`.
+1. **Primary path (`autoWakeAvailable === true` from `codex_swarm_run` / `codex_plan_approve` / `codex_worker_send`)**:
+   - **DO NOT loop `codex_swarm_wait`!** After outputting the concise 1-line launch status with `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)`, **STOP AND END YOUR TURN IMMEDIATELY** (zero polling turns, zero wasted main-agent tokens while Codex workers run).
+   - The resident Sidecar watches worker files in the background and automatically wakes this conversation with a completion notice naming `planId` the instant **all** workers finish/fail/stop.
+   - As soon as you are woken by that completion notice (or if `settled === true` already), call **`codex_worker_status{conversationId, planId}`** ONCE to inspect every worker's `status`, `threadId`, `lastMessage`, `changedFiles`, `worktreePath`, `branch`, `usage`, and `error`, then proceed immediately to **Step 5**.
+2. **Fallback path (`autoWakeAvailable === false` — Sidecar not running)**:
+   - Call **`codex_swarm_wait{planId}`** (default/max `45`s, event-driven) and repeat until `settled === true`.
 3. **Follow-up turns / review fixes**: To ask a worker to fix review findings, run an extra check, or iterate while preserving full context, call:
-   - `codex_worker_send{planId, workerName, message}` (resumes the worker's exact `threadId` via `codex.resumeThread()`), then call `codex_swarm_wait{planId}` to collect the updated output.
+   - `codex_worker_send{planId, workerName, message}` (resumes the worker's exact `threadId` via `codex.resumeThread()`). If `autoWakeAvailable === true`, end your turn and wait for Sidecar auto-wake; otherwise call `codex_swarm_wait{planId}`.
 4. **Live inspection or emergency stop**:
    - Use `codex_worker_status{conversationId, planId}` for on-demand status snapshots.
    - Use `codex_worker_stop{planId, workerName?, cleanupWorktree?}` to immediately abort a worker (or all workers) via `AbortController`.

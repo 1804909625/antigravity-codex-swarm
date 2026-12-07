@@ -35,7 +35,7 @@ import {
   normalizePlanStatus,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '2.7.2' }, {});
+const app = new App({ name: 'Codex Swarm', version: '2.7.3' }, {});
 
 const FEED_FILTER_ALL = '__all__';
 function isFeedFilterAll(filterVal = state.boardFilter) {

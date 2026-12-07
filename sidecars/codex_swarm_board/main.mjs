@@ -6,7 +6,12 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { resolveSharedPluginDataDir } from '../../src/data-dir.mjs';
 import { createCodexSwarmServer } from '../../src/server.mjs';
-import { normalizeConversationId } from '../../src/store.mjs';
+import {
+  isProcessAlive,
+  isWorkerLeaseAlive,
+  normalizeConversationId,
+  TERMINAL_WORKER_STATUSES,
+} from '../../src/store.mjs';
 
 export { resolveSharedPluginDataDir };
 
@@ -22,6 +27,11 @@ const DEFAULT_WATCH_STAT_INTERVAL_MS = 1000;
 const DEFAULT_SSE_HEARTBEAT_MS = 25_000;
 const DEFAULT_SSE_MAX_CLIENTS = 2;
 const DEFAULT_SSE_MAX_CONNECTION_MS = 45_000;
+const DEFAULT_SIDECAR_HEARTBEAT_MS = 10_000;
+const DEFAULT_AUTOWAKE_SCAN_MS = 2_000;
+const DEFAULT_AUTOWAKE_MAX_ATTEMPTS = 3;
+const DEFAULT_AUTOWAKE_RETRY_DELAYS_MS = [2_000, 5_000, 15_000];
+const DEFAULT_AUTOWAKE_MAX_ARMED_AGE_MS = 24 * 60 * 60 * 1000;
 const WATCHED_SUBDIRS = ['plans', 'workers', 'conversations'];
 
 export const UI_ALLOWED_TOOLS = new Set([
@@ -40,6 +50,7 @@ function isIgnoredWatchFile(relPath) {
   if (!norm) return false;
   if (norm === 'locks' || norm.startsWith('locks/')) return true;
   if (norm === 'worktrees' || norm.startsWith('worktrees/')) return true;
+  if (norm.toLowerCase() === 'sidecar-heartbeat.json') return true;
   if (/\.lock$/i.test(norm)) return true;
   if (/\.tmp(?:\.[^/]+)?$/i.test(norm)) return true;
   return false;
@@ -419,6 +430,433 @@ export class DataDirWatcher {
   }
 }
 
+function extractProjectIdFromMetadata(raw) {
+  if (!raw || typeof raw !== 'object') return '';
+  const metaEvent =
+    raw?.response?.conversationMetadata ||
+    raw?.response?.conversation_metadata ||
+    raw?.payload?.conversationMetadata ||
+    raw?.payload?.conversation_metadata ||
+    raw?.conversationMetadata ||
+    raw?.conversation_metadata ||
+    null;
+  const meta = metaEvent?.metadata || raw?.metadata || null;
+  const pid = meta?.projectId || meta?.project_id || '';
+  return typeof pid === 'string' ? pid.trim() : '';
+}
+
+export function formatPlanAutoWakeMessage(plan, workerStates = [], locale = 'zh-CN') {
+  const isEn = String(locale || '').toLowerCase().startsWith('en');
+  const workers = Array.isArray(plan?.workers) ? plan.workers : [];
+  const byName = new Map(
+    (Array.isArray(workerStates) ? workerStates : []).map((s) => [s.workerName, s]),
+  );
+  let completed = 0;
+  let failed = 0;
+  let cancelled = 0;
+  let interrupted = 0;
+  for (const w of workers) {
+    const st = byName.get(w.name);
+    const status = String(st?.status || '').trim();
+    if (status === 'completed') completed++;
+    else if (status === 'failed') failed++;
+    else if (status === 'cancelled') cancelled++;
+    else if (status === 'interrupted') interrupted++;
+  }
+  const total = workers.length || workerStates.length;
+  const title = String(plan?.swarmTitle || plan?.id || 'Codex Swarm').trim();
+  if (isEn) {
+    const parts = [`${completed}/${total} completed`];
+    if (failed > 0) parts.push(`${failed} failed`);
+    if (cancelled > 0) parts.push(`${cancelled} stopped`);
+    if (interrupted > 0) parts.push(`${interrupted} interrupted`);
+    return `Codex Swarm plan settled (planId: ${plan.id} | ${title} | ${parts.join(', ')}). Call codex_worker_status{planId: "${plan.id}"} now to read all worker outputs, verify/integrate any worktrees, and deliver the final summary.`;
+  }
+  const parts = [`完成 ${completed}/${total}`];
+  if (failed > 0) parts.push(`失败 ${failed}`);
+  if (cancelled > 0) parts.push(`已停止 ${cancelled}`);
+  if (interrupted > 0) parts.push(`已中断 ${interrupted}`);
+  return `Codex Swarm 子代理已全部结束（planId: ${plan.id}｜${title}｜${parts.join('，')}）。请立即调用 codex_worker_status{planId: "${plan.id}"} 读取全部子代理结果，完成验证与 worktree 合并（如有）并向用户汇总交付。`;
+}
+
+/**
+ * Watches armed plans via DataDirWatcher + lightweight periodic fallback and
+ * automatically wakes the owning Antigravity conversation via `SidecarApp.sendMessage()`
+ * once every worker in the plan settles (zero main-agent polling turns).
+ */
+export class PlanAutoWakeManager {
+  constructor({
+    store,
+    watcher,
+    sendMessageFn,
+    getConversationMetadataFn = null,
+    nowFn = null,
+    scanIntervalMs = DEFAULT_AUTOWAKE_SCAN_MS,
+    retryDelaysMs = DEFAULT_AUTOWAKE_RETRY_DELAYS_MS,
+    maxAttempts = DEFAULT_AUTOWAKE_MAX_ATTEMPTS,
+    maxArmedAgeMs = DEFAULT_AUTOWAKE_MAX_ARMED_AGE_MS,
+    leaseMs,
+  } = {}) {
+    this.store = store;
+    this.watcher = watcher;
+    this.sendMessageFn = sendMessageFn;
+    this.getConversationMetadataFn = getConversationMetadataFn;
+    this.nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
+    this.scanIntervalMs =
+      Number.isFinite(Number(scanIntervalMs)) && Number(scanIntervalMs) > 0
+        ? Number(scanIntervalMs)
+        : DEFAULT_AUTOWAKE_SCAN_MS;
+    this.retryDelaysMs =
+      Array.isArray(retryDelaysMs) && retryDelaysMs.length > 0
+        ? retryDelaysMs
+        : DEFAULT_AUTOWAKE_RETRY_DELAYS_MS;
+    this.maxAttempts =
+      Number.isFinite(Number(maxAttempts)) && Number(maxAttempts) >= 1
+        ? Math.floor(Number(maxAttempts))
+        : DEFAULT_AUTOWAKE_MAX_ATTEMPTS;
+    this.maxArmedAgeMs =
+      Number.isFinite(Number(maxArmedAgeMs)) && Number(maxArmedAgeMs) > 0
+        ? Number(maxArmedAgeMs)
+        : DEFAULT_AUTOWAKE_MAX_ARMED_AGE_MS;
+    this.leaseMs = leaseMs;
+
+    this.closed = false;
+    this.hasPotentialArmedPlan = true;
+    this.inFlightPlans = new Set();
+    this.retryNotBefore = new Map();
+    this.projectIdCache = new Map();
+    this.scanDebounceTimer = null;
+    this.scanIntervalTimer = null;
+    this.retryTimers = new Map();
+    this.unsubWatcher =
+      watcher && typeof watcher.subscribe === 'function'
+        ? watcher.subscribe(() => {
+            this.hasPotentialArmedPlan = true;
+            this.scheduleScan(120);
+          })
+        : () => {};
+
+    this.scanIntervalTimer = setInterval(() => {
+      if (!this.closed && (this.hasPotentialArmedPlan || this.retryNotBefore.size > 0)) {
+        this.scanNow().catch(() => {});
+      }
+    }, this.scanIntervalMs);
+    if (typeof this.scanIntervalTimer.unref === 'function') {
+      this.scanIntervalTimer.unref();
+    }
+    this.scheduleScan(150);
+  }
+
+  scheduleScan(delayMs = 120) {
+    if (this.closed || this.scanDebounceTimer) return;
+    this.scanDebounceTimer = setTimeout(() => {
+      this.scanDebounceTimer = null;
+      if (!this.closed) {
+        this.scanNow().catch(() => {});
+      }
+    }, Math.max(0, Number(delayMs) || 0));
+    if (typeof this.scanDebounceTimer.unref === 'function') {
+      this.scanDebounceTimer.unref();
+    }
+  }
+
+  #recoverDeadWorkerIfNeeded(planId, st, nowMs) {
+    if (!st || (st.status !== 'running' && st.status !== 'stopping')) {
+      return st;
+    }
+    if (
+      isWorkerLeaseAlive(st, {
+        ...(this.leaseMs !== undefined ? { leaseMs: this.leaseMs } : {}),
+        nowMs,
+      })
+    ) {
+      return st;
+    }
+    if (!st.ownerPid || isProcessAlive(st.ownerPid)) {
+      return st;
+    }
+    try {
+      let recovered = st;
+      this.store.withWorkerLock(
+        planId,
+        st.workerName,
+        () => {
+          const fresh = this.store.getWorkerState(planId, st.workerName);
+          if (!fresh || (fresh.status !== 'running' && fresh.status !== 'stopping')) {
+            recovered = fresh || st;
+            return;
+          }
+          if (
+            isWorkerLeaseAlive(fresh, {
+              ...(this.leaseMs !== undefined ? { leaseMs: this.leaseMs } : {}),
+              nowMs: this.nowFn(),
+            }) ||
+            !fresh.ownerPid ||
+            isProcessAlive(fresh.ownerPid)
+          ) {
+            recovered = fresh;
+            return;
+          }
+          const nowIso = new Date(this.nowFn()).toISOString();
+          const nextRev =
+            (Number.isInteger(fresh.timelineRev) ? fresh.timelineRev : 0) + 1;
+          const recentEvents = Array.isArray(fresh.recentEvents)
+            ? fresh.recentEvents.slice(-39)
+            : [];
+          recentEvents.push({
+            ts: nowIso,
+            updatedAt: nowIso,
+            rev: nextRev,
+            type: 'interrupted',
+            text: `Worker lease expired and owner process (pid ${fresh.ownerPid}) is no longer running`,
+          });
+          recovered = this.store.upsertWorkerState(planId, st.workerName, {
+            status: 'interrupted',
+            ownerInstanceId: null,
+            ownerPid: null,
+            heartbeatAt: null,
+            runId: null,
+            activeTurnId: null,
+            stopRequestedAt: null,
+            stopRequestedBy: null,
+            stopRequestedRunId: null,
+            currentActivity: 'Interrupted (owner process exited)',
+            error:
+              fresh.error ||
+              `Worker interrupted after owner process (pid ${fresh.ownerPid}) exited unexpectedly.`,
+            recentEvents,
+            timelineRev: nextRev,
+            finishedAt: fresh.finishedAt || nowIso,
+            interruptedAt: nowIso,
+          });
+        },
+        { timeoutMs: 400 },
+      );
+      return recovered;
+    } catch {
+      return st;
+    }
+  }
+
+  async #resolveProjectId(conversationId) {
+    if (!conversationId || typeof this.getConversationMetadataFn !== 'function') {
+      return '';
+    }
+    if (this.projectIdCache.has(conversationId)) {
+      return this.projectIdCache.get(conversationId) || '';
+    }
+    try {
+      const meta = await this.getConversationMetadataFn(conversationId);
+      const pid = extractProjectIdFromMetadata(meta);
+      if (pid) {
+        this.projectIdCache.set(conversationId, pid);
+        if (this.projectIdCache.size > 64) {
+          const oldest = this.projectIdCache.keys().next().value;
+          if (oldest) this.projectIdCache.delete(oldest);
+        }
+      }
+      return pid;
+    } catch {
+      return '';
+    }
+  }
+
+  async scanNow() {
+    if (this.closed || typeof this.sendMessageFn !== 'function') return [];
+    let plans = [];
+    try {
+      plans = this.store.listPlans(50);
+    } catch {
+      return [];
+    }
+    const nowMs = this.nowFn();
+    const tasks = [];
+    let sawArmedPlan = false;
+
+    for (const plan of plans) {
+      if (!plan || plan.status !== 'launched') continue;
+      const aw = plan.autoWake;
+      if (!aw || aw.armed !== true) continue;
+      const gen = Number.isInteger(aw.generation) ? aw.generation : 1;
+      const triggeredGen = Number.isInteger(aw.triggeredGeneration)
+        ? aw.triggeredGeneration
+        : 0;
+      if (triggeredGen >= gen) continue;
+      sawArmedPlan = true;
+
+      const cid = normalizeConversationId(plan.conversationId);
+      if (!cid) {
+        try {
+          this.store.disarmPlanAutoWake(plan.id, 'missing_conversation_id', { nowMs });
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+
+      const armedAtMs = Date.parse(aw.armedAt || plan.launchedAt || '');
+      if (Number.isFinite(armedAtMs) && nowMs - armedAtMs > this.maxArmedAgeMs) {
+        try {
+          this.store.disarmPlanAutoWake(plan.id, 'expired', { nowMs });
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+
+      if (this.inFlightPlans.has(plan.id)) continue;
+      const retryAt = this.retryNotBefore.get(plan.id) || 0;
+      if (retryAt > nowMs) continue;
+
+      const workers = Array.isArray(plan.workers) ? plan.workers : [];
+      if (workers.length === 0) continue;
+
+      let rawStates = [];
+      try {
+        rawStates = this.store.listWorkerStates(plan.id);
+      } catch {
+        continue;
+      }
+      const stateMap = new Map(rawStates.map((s) => [s.workerName, s]));
+      let allSettled = true;
+      const settledStates = [];
+      for (const w of workers) {
+        let st = stateMap.get(w.name);
+        if (!st) {
+          allSettled = false;
+          break;
+        }
+        if (st.status === 'running' || st.status === 'stopping') {
+          st = this.#recoverDeadWorkerIfNeeded(plan.id, st, nowMs);
+        }
+        if (!st || !TERMINAL_WORKER_STATUSES.has(st.status)) {
+          allSettled = false;
+          break;
+        }
+        settledStates.push(st);
+      }
+      if (!allSettled) continue;
+
+      tasks.push(this.#deliverWake(plan.id, gen, cid, settledStates));
+    }
+
+    if (!sawArmedPlan && this.inFlightPlans.size === 0 && this.retryNotBefore.size === 0) {
+      this.hasPotentialArmedPlan = false;
+    }
+
+    if (tasks.length === 0) return [];
+    return Promise.allSettled(tasks);
+  }
+
+  async #deliverWake(planId, expectedGen, cid, settledStates) {
+    if (this.closed || this.inFlightPlans.has(planId)) return;
+    this.inFlightPlans.add(planId);
+    try {
+      // Re-read fresh plan right before sending in case codex_swarm_wait / codex_worker_status already disarmed it
+      const freshPlan = this.store.getPlan(planId);
+      const aw = freshPlan?.autoWake;
+      if (
+        !freshPlan ||
+        freshPlan.status !== 'launched' ||
+        !aw ||
+        aw.armed !== true ||
+        aw.generation !== expectedGen ||
+        (Number.isInteger(aw.triggeredGeneration) ? aw.triggeredGeneration : 0) >=
+          expectedGen
+      ) {
+        return;
+      }
+
+      let locale = 'zh-CN';
+      try {
+        locale = this.store.getEffectiveSettings(cid)?.settings?.locale || 'zh-CN';
+      } catch {
+        // default zh-CN
+      }
+
+      const message = formatPlanAutoWakeMessage(freshPlan, settledStates, locale);
+      const projectId = await this.#resolveProjectId(cid);
+      if (this.closed) return;
+
+      await this.sendMessageFn(
+        cid,
+        message,
+        projectId ? { projectId } : {},
+      );
+      this.retryNotBefore.delete(planId);
+      const prevTimer = this.retryTimers.get(planId);
+      if (prevTimer) {
+        clearTimeout(prevTimer);
+        this.retryTimers.delete(planId);
+      }
+      this.store.recordPlanAutoWakeAttempt(planId, expectedGen, {
+        ok: true,
+        maxAttempts: this.maxAttempts,
+        nowMs: this.nowFn(),
+      });
+    } catch (err) {
+      const errMsg = err?.message || String(err);
+      console.error(
+        `[codex-swarm-sidecar] auto-wake failed for ${planId}: ${errMsg}`,
+      );
+      try {
+        const updated = this.store.recordPlanAutoWakeAttempt(planId, expectedGen, {
+          ok: false,
+          error: errMsg,
+          maxAttempts: this.maxAttempts,
+          nowMs: this.nowFn(),
+        });
+        const attempts = updated?.autoWake?.attempts || 1;
+        if (updated?.autoWake?.armed === true && !this.closed) {
+          const delayMs =
+            this.retryDelaysMs[
+              Math.min(attempts - 1, this.retryDelaysMs.length - 1)
+            ] || 5_000;
+          this.retryNotBefore.set(planId, this.nowFn() + delayMs);
+          const oldTimer = this.retryTimers.get(planId);
+          if (oldTimer) clearTimeout(oldTimer);
+          const timer = setTimeout(() => {
+            this.retryTimers.delete(planId);
+            if (!this.closed) this.scanNow().catch(() => {});
+          }, delayMs);
+          if (typeof timer.unref === 'function') timer.unref();
+          this.retryTimers.set(planId, timer);
+        } else {
+          this.retryNotBefore.delete(planId);
+        }
+      } catch {
+        // ignore persistence failure on retry bookkeeping
+      }
+    } finally {
+      this.inFlightPlans.delete(planId);
+    }
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.unsubWatcher();
+    } catch {
+      // ignore
+    }
+    if (this.scanDebounceTimer) {
+      clearTimeout(this.scanDebounceTimer);
+      this.scanDebounceTimer = null;
+    }
+    if (this.scanIntervalTimer) {
+      clearInterval(this.scanIntervalTimer);
+      this.scanIntervalTimer = null;
+    }
+    for (const timer of this.retryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.retryTimers.clear();
+    this.retryNotBefore.clear();
+    this.inFlightPlans.clear();
+  }
+}
+
 function injectSidecarHead(html) {
   if (html.includes('src="/preload.js"')) {
     return html;
@@ -445,6 +883,13 @@ export async function createCodexSwarmSidecarBridge({
   leaseMs,
   watchDebounceMs = DEFAULT_WATCH_DEBOUNCE_MS,
   watchStatIntervalMs = DEFAULT_WATCH_STAT_INTERVAL_MS,
+  enableAutoWake = false,
+  sendMessageFn = null,
+  getConversationMetadataFn = null,
+  heartbeatIntervalMs = DEFAULT_SIDECAR_HEARTBEAT_MS,
+  autoWakeScanMs = DEFAULT_AUTOWAKE_SCAN_MS,
+  autoWakeRetryDelaysMs = DEFAULT_AUTOWAKE_RETRY_DELAYS_MS,
+  autoWakeMaxAttempts = DEFAULT_AUTOWAKE_MAX_ATTEMPTS,
 } = {}) {
   const resolvedPluginRoot = path.resolve(pluginRoot || DEFAULT_PLUGIN_ROOT);
   const resolvedDataDir = resolveSharedPluginDataDir(
@@ -467,6 +912,7 @@ export async function createCodexSwarmSidecarBridge({
     disableScheduler,
     nowFn,
     ownerInstanceId: sidecarInstanceId,
+    isSidecarBridge: true,
     ...(leaseMs !== undefined ? { leaseMs } : {}),
   });
 
@@ -476,17 +922,56 @@ export async function createCodexSwarmSidecarBridge({
     nowFn,
   });
 
+  const autoWakeActive = Boolean(
+    enableAutoWake && typeof sendMessageFn === 'function',
+  );
+  let closed = false;
+  const closeHooks = new Set();
+  let heartbeatTimer = null;
+  let autoWake = null;
+  const writeHeartbeat = (stopped = false) => {
+    serverBundle.store.writeSidecarHeartbeat({
+      instanceId: sidecarInstanceId,
+      pid: process.pid,
+      autoWakeEnabled: autoWakeActive,
+      stopped,
+      version: '2.7.3',
+      nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
+    });
+  };
+  if (autoWakeActive) {
+    writeHeartbeat(false);
+    const hbMs =
+      Number.isFinite(Number(heartbeatIntervalMs)) && Number(heartbeatIntervalMs) > 0
+        ? Number(heartbeatIntervalMs)
+        : DEFAULT_SIDECAR_HEARTBEAT_MS;
+    heartbeatTimer = setInterval(() => {
+      if (!closed) writeHeartbeat(false);
+    }, hbMs);
+    if (typeof heartbeatTimer.unref === 'function') {
+      heartbeatTimer.unref();
+    }
+    autoWake = new PlanAutoWakeManager({
+      store: serverBundle.store,
+      watcher,
+      sendMessageFn,
+      getConversationMetadataFn,
+      nowFn,
+      scanIntervalMs: autoWakeScanMs,
+      retryDelaysMs: autoWakeRetryDelaysMs,
+      maxAttempts: autoWakeMaxAttempts,
+      leaseMs,
+    });
+  }
+
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const mcpClient = new Client(
-    { name: 'codex-swarm-sidecar-bridge', version: '2.7.2' },
+    { name: 'codex-swarm-sidecar-bridge', version: '2.7.3' },
     { capabilities: {} },
   );
 
   await serverBundle.server.connect(serverTransport);
   await mcpClient.connect(clientTransport);
-
-  let closed = false;
-  const closeHooks = new Set();
 
   function onClose(hook) {
     if (typeof hook !== 'function') return () => {};
@@ -612,6 +1097,18 @@ export async function createCodexSwarmSidecarBridge({
   async function close() {
     if (closed) return;
     closed = true;
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (autoWakeActive) {
+      writeHeartbeat(true);
+    }
+    try {
+      autoWake?.close();
+    } catch {
+      // ignore
+    }
     for (const hook of [...closeHooks]) {
       try {
         hook();
@@ -665,6 +1162,7 @@ export async function createCodexSwarmSidecarBridge({
     runner: serverBundle.runner,
     server: serverBundle.server,
     watcher,
+    autoWake,
     getRev: () => watcher.getState(),
     subscribeChanges: (listener) => watcher.subscribe(listener),
     onClose,
@@ -896,6 +1394,11 @@ async function startSidecarServer() {
   const bridge = await createCodexSwarmSidecarBridge({
     dataDir,
     pluginRoot: DEFAULT_PLUGIN_ROOT,
+    enableAutoWake: true,
+    sendMessageFn: (conversationId, message, opts) =>
+      app.sendMessage(conversationId, message, opts),
+    getConversationMetadataFn: (conversationId) =>
+      app.getConversationMetadata(conversationId),
   });
 
   app.page('/', () => {

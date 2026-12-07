@@ -24,7 +24,7 @@ export function normalizeConversationId(raw) {
 const TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY']);
 const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
-const TERMINAL_WORKER_STATUSES = new Set([
+export const TERMINAL_WORKER_STATUSES = new Set([
   'completed',
   'failed',
   'cancelled',
@@ -898,6 +898,7 @@ export class CodexSwarmStore {
     this.locksDir = path.join(this.dataDir, 'locks');
     this.settingsPath = path.join(this.dataDir, 'settings.json');
     this.reclaimStatusPath = path.join(this.dataDir, 'reclaim-status.json');
+    this.sidecarHeartbeatPath = path.join(this.dataDir, 'sidecar-heartbeat.json');
     this.conversationIndexPath = path.join(
       this.dataDir,
       'conversation-index.json',
@@ -2108,6 +2109,58 @@ export class CodexSwarmStore {
     return next;
   }
 
+  writeSidecarHeartbeat({
+    instanceId = '',
+    pid = process.pid,
+    autoWakeEnabled = true,
+    stopped = false,
+    version = '2.7.3',
+    nowMs = Date.now(),
+  } = {}) {
+    const nowIso = new Date(nowMs).toISOString();
+    const payload = {
+      pid: Number(pid) || process.pid,
+      instanceId: String(instanceId || '').trim() || null,
+      autoWakeEnabled: Boolean(autoWakeEnabled && !stopped),
+      stopped: Boolean(stopped),
+      version: String(version || '2.7.3'),
+      updatedAt: nowIso,
+    };
+    try {
+      writeJsonAtomic(this.sidecarHeartbeatPath, payload);
+    } catch {
+      // best-effort heartbeat write; never crash sidecar
+    }
+    return payload;
+  }
+
+  readSidecarHeartbeat() {
+    const readRes = readJsonStrict(this.sidecarHeartbeatPath, { maxAttempts: 3 });
+    if (readRes.status !== 'ok' || !readRes.data || typeof readRes.data !== 'object') {
+      return null;
+    }
+    return readRes.data;
+  }
+
+  isSidecarAutoWakeAlive({ maxAgeMs = 35_000, nowMs = Date.now() } = {}) {
+    const hb = this.readSidecarHeartbeat();
+    if (!hb || hb.autoWakeEnabled !== true || hb.stopped === true) {
+      return { alive: false, heartbeat: hb || null };
+    }
+    const updatedMs = Date.parse(hb.updatedAt || '');
+    if (!Number.isFinite(updatedMs)) {
+      return { alive: false, heartbeat: hb };
+    }
+    if (nowMs - updatedMs > maxAgeMs) {
+      return { alive: false, heartbeat: hb };
+    }
+    const pid = Number(hb.pid);
+    if (!Number.isInteger(pid) || pid <= 0 || !isProcessAlive(pid)) {
+      return { alive: false, heartbeat: hb };
+    }
+    return { alive: true, heartbeat: hb };
+  }
+
   deletePlanAndWorkerFiles(planId) {
     const safeId = String(planId || '').replace(/[^a-zA-Z0-9_-]/g, '');
     if (!safeId) return { removed: false, error: 'Invalid planId' };
@@ -2416,6 +2469,117 @@ export class CodexSwarmStore {
       const plan = this.assertPlanApproved(planId);
       plan.status = 'launched';
       plan.launchedAt = plan.launchedAt || new Date().toISOString();
+      return this.savePlan(plan);
+    });
+  }
+
+  armPlanAutoWake(
+    planId,
+    { reason = 'launch', forceBump = false, nowMs = Date.now() } = {},
+  ) {
+    return this.withPlanLock(planId, () => {
+      const plan = this.getPlan(planId);
+      if (!plan) return null;
+      const cid = normalizeConversationId(plan.conversationId);
+      if (!cid) return plan;
+
+      const prev =
+        plan.autoWake && typeof plan.autoWake === 'object' ? plan.autoWake : {};
+      const prevGen = Number.isInteger(prev.generation) ? prev.generation : 0;
+      const prevTriggered = Number.isInteger(prev.triggeredGeneration)
+        ? prev.triggeredGeneration
+        : 0;
+
+      if (reason === 'launch' && !forceBump) {
+        if (prev.armed === true && prevTriggered < Math.max(1, prevGen)) {
+          return plan;
+        }
+        if (prevTriggered >= 1) {
+          const workers = Array.isArray(plan.workers) ? plan.workers : [];
+          const states = this.listWorkerStates(planId);
+          const byName = new Map(states.map((s) => [s.workerName, s]));
+          const allTerminal =
+            workers.length > 0 &&
+            workers.every((w) => {
+              const st = byName.get(w.name);
+              return st && TERMINAL_WORKER_STATUSES.has(st.status);
+            });
+          if (allTerminal) {
+            return plan;
+          }
+        }
+      }
+
+      const nextGen = prevGen + 1;
+      plan.autoWake = {
+        armed: true,
+        generation: nextGen,
+        armedAt: new Date(nowMs).toISOString(),
+        reason: String(reason || 'launch'),
+        triggeredGeneration: prevTriggered,
+        triggeredAt: prev.triggeredAt || null,
+        attempts: 0,
+        lastError: null,
+        disarmedReason: null,
+      };
+      return this.savePlan(plan);
+    });
+  }
+
+  disarmPlanAutoWake(planId, reason = 'disarmed', { nowMs = Date.now() } = {}) {
+    return this.withPlanLock(planId, () => {
+      const plan = this.getPlan(planId);
+      if (!plan || !plan.autoWake || plan.autoWake.armed !== true) {
+        return plan || null;
+      }
+      plan.autoWake = {
+        ...plan.autoWake,
+        armed: false,
+        disarmedReason: String(reason || 'disarmed'),
+        disarmedAt: new Date(nowMs).toISOString(),
+      };
+      return this.savePlan(plan);
+    });
+  }
+
+  recordPlanAutoWakeAttempt(
+    planId,
+    generation,
+    { ok = false, error = null, maxAttempts = 3, nowMs = Date.now() } = {},
+  ) {
+    return this.withPlanLock(planId, () => {
+      const plan = this.getPlan(planId);
+      if (!plan || !plan.autoWake || typeof plan.autoWake !== 'object') {
+        return plan || null;
+      }
+      const prev = plan.autoWake;
+      if (prev.generation !== generation) {
+        return plan;
+      }
+      const nowIso = new Date(nowMs).toISOString();
+      if (ok) {
+        plan.autoWake = {
+          ...prev,
+          armed: false,
+          triggeredGeneration: generation,
+          triggeredAt: nowIso,
+          lastError: null,
+          disarmedReason: 'sent',
+        };
+      } else {
+        const nextAttempts = (Number.isInteger(prev.attempts) ? prev.attempts : 0) + 1;
+        const exhausted = nextAttempts >= Math.max(1, Number(maxAttempts) || 3);
+        plan.autoWake = {
+          ...prev,
+          armed: !exhausted,
+          attempts: nextAttempts,
+          lastError: String(error || 'auto_wake_send_failed'),
+          lastAttemptAt: nowIso,
+          ...(exhausted
+            ? { disarmedReason: 'max_retries_exceeded', disarmedAt: nowIso }
+            : {}),
+        };
+      }
       return this.savePlan(plan);
     });
   }

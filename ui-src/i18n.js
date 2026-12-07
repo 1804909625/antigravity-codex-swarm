@@ -442,7 +442,7 @@ export const DICTIONARIES = {
     cardRejectSubmitting: '处理中…',
     cardActionError: '操作失败：{error}',
     cardWakeMsgApproved:
-      '已同意并启动 Codex Swarm 计划（planId: {planId}），请打开监控面板并等待所有子代理完成汇总。',
+      '已同意并启动 Codex Swarm 计划（planId: {planId}），请确认启动状态并附上监控面板链接；若 Sidecar 自动唤醒已启用则直接结束本轮等待完结通知，否则使用 codex_swarm_wait 等待汇总。',
     cardWakeMsgRevise:
       '拒绝当前 Codex Swarm 子代理方案（planId: {planId}），请按以下意见修改方案后重新发起确认申请：\n{feedback}',
   },
@@ -892,7 +892,7 @@ export const DICTIONARIES = {
     cardRejectSubmitting: 'Submitting…',
     cardActionError: 'Action failed: {error}',
     cardWakeMsgApproved:
-      'Approved and launched Codex Swarm plan (planId: {planId}). Please open the monitor panel and wait for all workers to complete.',
+      'Approved and launched Codex Swarm plan (planId: {planId}). Confirm launch status with the monitor panel link; if Sidecar auto-wake is active, end your turn and wait for automatic completion wakeup (otherwise use codex_swarm_wait).',
     cardWakeMsgRevise:
       'Rejected Codex Swarm plan (planId: {planId}). Please revise the subagent roster per this feedback and submit a new approval card:\n{feedback}',
   },
