@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | **English (Current)**
 
-> A minimal, direct-connect **Google Antigravity** multi-agent plugin (`v2.7.4`) powered directly by OpenAI's official open-source **`@openai/codex-sdk`** (driving the platform-native Rust `codex` binary with **zero native Swarm bridge and zero Gemini relay shell**). Features a **zero-click auto-bound right-side `aux_pane` Conversation Workbench powered by a built-in plugin Sidecar (short-lived `/api/rev` live sync, zero-polling per-worker state-change auto-wake, 4-view live dashboard, full Codex execution timeline, quota monitor & Settings center)**, **per-conversation independent memory and policy overrides**, a **zero-timeout inline approval & revision card (`✓ Approve & Launch` / `Reject (with revision notes)`)**, **strict fail-closed Git worktree isolation**, **live Codex account & quota monitoring**, and an **archive-first (`7d` default retention, collapsed Advanced drawer in Settings) worktree & session cleanup system**.
+> A minimal, direct-connect **Google Antigravity** multi-agent plugin (`v2.7.7`) powered directly by OpenAI's official open-source **`@openai/codex-sdk`** (driving the platform-native Rust `codex` binary with **zero native Swarm bridge and zero Gemini relay shell**). Features a **zero-click auto-bound right-side `aux_pane` Conversation Workbench powered by a built-in plugin Sidecar (short-lived `/api/rev` live sync, zero-polling per-worker state-change auto-wake, 4-view live dashboard, full Codex execution timeline, quota monitor & Settings center)**, **per-conversation independent memory and policy overrides**, a **zero-timeout inline approval & revision card (`✓ Approve & Launch` / `Reject (with revision notes)`)**, **strict fail-closed Git worktree isolation**, **live Codex account & quota monitoring**, and an **archive-first (`7d` default retention, collapsed Advanced drawer in Settings) worktree & session cleanup system**.
 
 ---
 
@@ -102,7 +102,7 @@ npm install --omit=dev
 
 Prebuilt single-file UI bundles (`ui/app.html`, `ui/approval-card.html`) are committed in the repository. When developing locally or upgrading from source (`ui-src/`, `src/`, `sidecars/`), keep your checkout in a **separate dev clone directory** (for example `D:\dev\antigravity-codex-swarm` or `~/dev/antigravity-codex-swarm` — never equal to or nested with your installed plugins directory) and use the built-in atomic staged sync script `scripts/sync-plugin.mjs`:
 
-- `scripts/sync-plugin.mjs` stages all files into a sibling temporary directory on the same volume as the target, verifies 100% SHA-256 parity, and runs `node --check` on every staged `.mjs`/`.js` file **before touching the installed target directory**;
+- `scripts/sync-plugin.mjs` stages all files inside `os.tmpdir()` (outside `~/.gemini/config/plugins/` so Antigravity's plugin watcher never mis-discovers the staging folder), verifies 100% SHA-256 parity, and runs `node --check` on every staged `.mjs`/`.js` file **before touching the installed target directory**;
 - After publishing, it cleans up removed managed files and now-empty managed subdirectories using `.codex-swarm-manifest.json`, while leaving `node_modules/` untouched and skipping `.git/`.
 
 **Windows (PowerShell 5.1+):**
@@ -119,7 +119,7 @@ node scripts/sync-plugin.mjs --dry-run
 node scripts/sync-plugin.mjs
 if ($LASTEXITCODE -ne 0) { throw "sync-plugin failed" }
 
-# 4. Verify installed version (both should print 2.7.4)
+# 4. Verify installed version (both should print 2.7.7)
 $dst = "$env:USERPROFILE\.gemini\config\plugins\codex-swarm"
 (Get-Content (Join-Path $dst 'plugin.json')  -Raw | ConvertFrom-Json).version
 (Get-Content (Join-Path $dst 'package.json') -Raw | ConvertFrom-Json).version
@@ -159,7 +159,7 @@ node scripts/sync-plugin.mjs --target ~/.gemini/config/plugins/codex-swarm
 
 ```text
 antigravity-codex-swarm/
-├── plugin.json                            # Antigravity plugin manifest (v2.7.4)
+├── plugin.json                            # Antigravity plugin manifest (v2.7.7)
 ├── mcp_config.json                        # stdio MCP server configuration (9 eager core tools)
 ├── hooks.json                             # SessionStart / PreInvocation / PostToolUse active-conversation hook
 ├── hooks/sync-approval.mjs                # Records last-active-conversation.json + full reverse-stream approval sync

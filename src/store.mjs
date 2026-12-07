@@ -1666,7 +1666,14 @@ export class CodexSwarmStore {
       const activeAwaitingPlans = [];
 
       for (const p of plans) {
-        const states = this.listWorkerStates(p.id);
+        let states;
+        try {
+          states = this.listWorkerStates(p.id);
+        } catch {
+          // R24: Isolate corrupt worker JSON in read-only session listing so healthy
+          // sessions remain selectable on the unbound Sidecar home page.
+          continue;
+        }
         const executed = isExecutedMemoryPlan(p, states);
         const isActiveAwaiting =
           !executed &&
@@ -2304,7 +2311,7 @@ export class CodexSwarmStore {
     pid = process.pid,
     autoWakeEnabled = true,
     stopped = false,
-    version = '2.7.4',
+    version = '2.7.7',
     nowMs = Date.now(),
   } = {}) {
     const nowIso = new Date(nowMs).toISOString();
@@ -2313,7 +2320,7 @@ export class CodexSwarmStore {
       instanceId: String(instanceId || '').trim() || null,
       autoWakeEnabled: Boolean(autoWakeEnabled && !stopped),
       stopped: Boolean(stopped),
-      version: String(version || '2.7.4'),
+      version: String(version || '2.7.7'),
       updatedAt: nowIso,
     };
     try {
@@ -2799,6 +2806,29 @@ export class CodexSwarmStore {
           err.code = 'AUTO_WAKE_IN_FLIGHT';
           throw err;
         }
+        // R15 + R16: Enforce manual_retry eligibility atomically inside the plan lock.
+        const disarmed = String(prev.disarmedReason || '');
+        const isAlreadyHandled =
+          disarmed === 'sent' ||
+          disarmed === 'collected_by_status' ||
+          disarmed === 'collected_by_wait' ||
+          disarmed === 'stopped_by_coordinator' ||
+          disarmed === 'missing_conversation_id';
+        const isEligibleRetry =
+          Boolean(plan.autoWake) &&
+          !isAlreadyHandled &&
+          ((prev.armed !== true && disarmed === 'max_retries_exceeded') ||
+            (prev.armed === true &&
+              (Boolean(prev.lastError) ||
+                Boolean(prev.suppressedDeltaKey) ||
+                (prev.attempts || 0) > 0)));
+        if (!isEligibleRetry) {
+          const err = new Error(
+            `Auto-wake for plan "${planId}" is not in a failed or retryable state.`,
+          );
+          err.code = 'AUTO_WAKE_NOT_RETRYABLE';
+          throw err;
+        }
         // Explicit user retry after exhausted wake retries: re-arm without re-notifying
         // already delivered signatures unless every worker is already marked notified.
         nextNotified = { ...prevNotified };
@@ -2887,7 +2917,12 @@ export class CodexSwarmStore {
           ...prev,
           armed: false,
           ...(collectedByCoordinator
-            ? { triggeredGeneration: Math.max(prevTriggered, prevGen) }
+            ? {
+                triggeredGeneration: Math.max(prevTriggered, prevGen),
+                lastError: null,
+                failedDeltaKey: null,
+                suppressedDeltaKey: null,
+              }
             : {}),
           notifiedWorkers: nextNotified,
           inFlightOwner: null,
@@ -2970,7 +3005,12 @@ export class CodexSwarmStore {
         ...prev,
         armed: false,
         ...(collectedByCoordinator
-          ? { triggeredGeneration: Math.max(prevTriggered, prevGen) }
+          ? {
+              triggeredGeneration: Math.max(prevTriggered, prevGen),
+              lastError: null,
+              failedDeltaKey: null,
+              suppressedDeltaKey: null,
+            }
           : {}),
         notifiedWorkers: nextNotified,
         inFlightOwner: null,
@@ -3016,7 +3056,7 @@ export class CodexSwarmStore {
           : [];
       if (
         patchEntries.length > 0 &&
-        (!allSettled || triggeredGen >= expectedGen) &&
+        !allSettled &&
         patchEntries.every(([w, sig]) => aw.notifiedWorkers?.[w] === sig)
       ) {
         return { claimed: false, reason: 'already_notified', plan };
@@ -3119,8 +3159,12 @@ export class CodexSwarmStore {
         return plan || null;
       }
       const prev = plan.autoWake;
-      // V13: Never re-arm a plan that has already been disarmed or bumped to a newer generation!
+      // V13 + R8: Never re-arm a disarmed/superseded plan, and never let an expired
+      // foreign ownerId mutate attempts, armed state, or clear another owner's active lease!
       if (prev.generation !== generation || prev.armed !== true) {
+        return plan;
+      }
+      if (ownerId && prev.inFlightOwner && prev.inFlightOwner !== ownerId) {
         return plan;
       }
       const nowIso = new Date(nowMs).toISOString();

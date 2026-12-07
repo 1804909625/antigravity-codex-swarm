@@ -435,7 +435,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '2.7.4',
+    version: '2.7.7',
   });
 
   function isWorkerSummariesSettled(planObj, workerSummaries) {
@@ -812,9 +812,23 @@ export function createCodexSwarmServer({
         const executedRawPlans = allConvPlans.filter((p) =>
           isExecutedMemoryPlan(p, getCachedWorkerStates(p.id)),
         );
+        // R29: Assign 1-based creation-order turnNumber across ALL executed plans BEFORE
+        // slicing to 20 so conversations with >20 turns display the real turn number (e.g. Turn 21).
+        const executedCreationSorted = [...executedRawPlans].sort((a, b) => {
+          const ta = Date.parse(a.createdAt || a.updatedAt || '') || 0;
+          const tb = Date.parse(b.createdAt || b.updatedAt || '') || 0;
+          if (ta !== tb) return ta - tb;
+          return String(a.id || '').localeCompare(String(b.id || ''));
+        });
+        const turnNumberById = new Map(
+          executedCreationSorted.map((p, idx) => [p.id, idx + 1]),
+        );
         const executedPlans = executedRawPlans
           .slice(0, 20)
-          .map((p) => summarizeRecentPlan(p, getCachedWorkerStates));
+          .map((p) => ({
+            ...summarizeRecentPlan(p, getCachedWorkerStates),
+            turnNumber: turnNumberById.get(p.id) || null,
+          }));
 
         // U8: When no explicit planId is requested, ONLY fall back to the most recent
         // truly executed plan; draft-only conversations (cancelled/revision_requested/
@@ -2177,9 +2191,13 @@ export function createCodexSwarmServer({
               (existing.status === 'approved' || existing.status === 'launched')) ||
               (args.decision === 'cancel' && existing.status === 'cancelled') ||
               (args.decision === 'revise' && existing.status === 'revision_requested'));
+          // R21: Allow same-status note updates (revise on revision_requested, cancel on cancelled)
+          // when expectedUpdatedAt matches current updatedAt, matching store.approvePlan rules.
           const allowedExpectedStatus =
             existing.status === 'awaiting_approval' ||
-            (args.decision === 'cancel' && existing.status === 'approved');
+            (args.decision === 'cancel' &&
+              (existing.status === 'approved' || existing.status === 'cancelled')) ||
+            (args.decision === 'revise' && existing.status === 'revision_requested');
           if (
             expectedUpdatedAt &&
             !decisionAlreadyMatchesStatus &&
@@ -2293,6 +2311,9 @@ export function createCodexSwarmServer({
           } catch {
             latestPlan = updated;
           }
+          if (err?.partialLaunch && Array.isArray(err.startedWorkers) && err.startedWorkers.length > 0) {
+            tryArmPlanAutoWake(updated.id, { reason: 'launch' });
+          }
           return {
             isError: true,
             content: [{ type: 'text', text: err.message }],
@@ -2300,6 +2321,14 @@ export function createCodexSwarmServer({
               errorCode: err?.code || 'LAUNCH_FAILED',
               plan: latestPlan,
               approvedNotLaunched: latestPlan.status === 'approved',
+              ...(err?.partialLaunch
+                ? {
+                    partialLaunch: true,
+                    startedWorkers: err.startedWorkers || [],
+                    unstartedWorkers: err.unstartedWorkers || [],
+                    replayable: Boolean(err.replayable),
+                  }
+                : {}),
             },
           };
         }
@@ -2385,10 +2414,27 @@ export function createCodexSwarmServer({
           retryFailedWorkers: args.retryFailedWorkers ?? false,
         });
       } catch (err) {
+        if (err?.partialLaunch && Array.isArray(err.startedWorkers) && err.startedWorkers.length > 0) {
+          tryArmPlanAutoWake(args.planId, { reason: 'launch' });
+        }
         return {
           isError: true,
           content: [{ type: 'text', text: err.message }],
-          ...(err?.code ? { structuredContent: { errorCode: err.code } } : {}),
+          ...((err?.code || err?.partialLaunch)
+            ? {
+                structuredContent: {
+                  ...(err?.code ? { errorCode: err.code } : {}),
+                  ...(err?.partialLaunch
+                    ? {
+                        partialLaunch: true,
+                        startedWorkers: err.startedWorkers || [],
+                        unstartedWorkers: err.unstartedWorkers || [],
+                        replayable: Boolean(err.replayable),
+                      }
+                    : {}),
+                },
+              }
+            : {}),
         };
       }
 
@@ -2553,6 +2599,18 @@ export function createCodexSwarmServer({
           };
         }
       }
+      if (typeof args.message !== 'string' || !args.message.trim()) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: 'INVALID_MESSAGE: Follow-up message cannot be empty or whitespace-only.',
+            },
+          ],
+          structuredContent: { errorCode: 'INVALID_MESSAGE' },
+        };
+      }
       let workerSummary;
       try {
         workerSummary = runner.sendWorkerMessage(
@@ -2639,10 +2697,24 @@ export function createCodexSwarmServer({
           };
         }
       }
+      // R5: Reject explicit blank/whitespace workerName fail-closed instead of stopping all workers.
+      if (args.workerName !== undefined && !String(args.workerName).trim()) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: 'INVALID_WORKER_NAME: workerName cannot be blank or whitespace-only. Omit workerName to stop all workers.',
+            },
+          ],
+          structuredContent: { errorCode: 'INVALID_WORKER_NAME' },
+        };
+      }
       let res;
       try {
         res = await runner.stopWorkers(args.planId, {
-          workerName: args.workerName || null,
+          workerName:
+            args.workerName !== undefined ? String(args.workerName).trim() : null,
           cleanupWorktree: Boolean(args.cleanupWorktree),
           forceDirtyWorktrees: Boolean(args.forceDirtyWorktrees),
         });
@@ -2650,6 +2722,7 @@ export function createCodexSwarmServer({
         return {
           isError: true,
           content: [{ type: 'text', text: err.message }],
+          ...(err?.code ? { structuredContent: { errorCode: err.code } } : {}),
         };
       }
 
@@ -2701,6 +2774,15 @@ export function createCodexSwarmServer({
         (s) =>
           `- \`${s.workerName}\`: status=${s.status} (wasRunning=${s.wasRunning}${s.cleanup ? `, worktreeRemoved=${s.cleanup.worktreeRemoved}, branchDeleted=${s.cleanup.branchDeleted}${s.cleanup.skippedDirty ? ', skippedDirty=true' : ''}` : ''})`,
       );
+      // R22: Strip internal full worker state blobs before returning public structuredContent.
+      const publicRes = {
+        ...res,
+        stopped: (Array.isArray(res?.stopped) ? res.stopped : []).map((entry) => {
+          if (!entry || typeof entry !== 'object') return entry;
+          const { state: _internalState, ...cleanEntry } = entry;
+          return cleanEntry;
+        }),
+      };
       return {
         content: [
           {
@@ -2708,7 +2790,7 @@ export function createCodexSwarmServer({
             text: `${stopSummary} in plan \`${res.planId}\`:\n${lines.join('\n')}`,
           },
         ],
-        structuredContent: res,
+        structuredContent: publicRes,
       };
     },
   );
@@ -2753,10 +2835,12 @@ export function createCodexSwarmServer({
         typeof runner.getEffectiveWorkerStates === 'function'
           ? runner.getEffectiveWorkerStates(plan.id)
           : store.listWorkerStates(plan.id);
+      let effectivePlan = plan;
       if (!isSidecarBridge && plan.autoWake?.armed === true) {
         try {
-          // V6: Acknowledge ONLY the exact snapshot states actually being returned to the caller!
-          store.markPlanAutoWakeWorkersNotified(
+          // V6 + R6: Acknowledge ONLY the exact snapshot states actually being returned to the caller,
+          // and capture the refreshed plan so returned autoWake/settled reflect post-ack state!
+          const ackedPlan = store.markPlanAutoWakeWorkersNotified(
             plan.id,
             args.workerName ? [args.workerName] : null,
             {
@@ -2766,26 +2850,36 @@ export function createCodexSwarmServer({
               nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
             },
           );
+          if (ackedPlan) effectivePlan = ackedPlan;
         } catch {
           // non-fatal
         }
       }
+      const allFormatted = states.map(formatWorkerSummary);
       const filtered = (args.workerName
         ? states.filter((s) => s.workerName === args.workerName)
         : states
       ).map(formatWorkerSummary);
+      const settled = isWorkerSummariesSettled(effectivePlan, allFormatted);
+      const autoWakeStatus = buildAutoWakeSummary(effectivePlan);
 
       return {
         content: [
           {
             type: 'text',
             text: formatWorkersSummaryText(
-              `Plan \`${plan.id}\` (${plan.swarmTitle}) — status=${plan.status}`,
+              `Plan \`${effectivePlan.id}\` (${effectivePlan.swarmTitle}) — status=${effectivePlan.status}`,
               filtered,
             ),
           },
         ],
-        structuredContent: { plan, workers: filtered, requestedPlanMissing: false },
+        structuredContent: {
+          plan: effectivePlan,
+          workers: filtered,
+          settled,
+          autoWakeStatus,
+          requestedPlanMissing: false,
+        },
       };
     },
   );
@@ -2898,6 +2992,40 @@ export function createCodexSwarmServer({
         ? args.planIds.map((id) => String(id || '').trim()).filter(Boolean)
         : null;
       const requestedPlanId = String(args.planId || '').trim() || null;
+
+      // R4: Explicit scope="plan" requires a single non-blank planId and forbids conflicting planIds.
+      if (args.scope === 'plan' && !requestedPlanId) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: 'INVALID_PLAN_ID: scope="plan" requires a non-empty planId.',
+            },
+          ],
+          structuredContent: {
+            errorCode: 'INVALID_PLAN_ID',
+          },
+        };
+      }
+      if (
+        requestedPlanId &&
+        requestedPlanIds &&
+        requestedPlanIds.some((id) => id !== requestedPlanId)
+      ) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `CONFLICTING_RECLAIM_SCOPE: planId "${requestedPlanId}" conflicts with planIds [${requestedPlanIds.join(', ')}].`,
+            },
+          ],
+          structuredContent: {
+            errorCode: 'CONFLICTING_RECLAIM_SCOPE',
+          },
+        };
+      }
 
       const usePlanScopeWithoutCid =
         !cid &&
@@ -3165,54 +3293,8 @@ export function createCodexSwarmServer({
         };
       }
       const nowMs = typeof nowFn === 'function' ? nowFn() : Date.now();
-      const aw =
-        plan.autoWake && typeof plan.autoWake === 'object' ? plan.autoWake : null;
-      const inFlightUntilMs = Date.parse(aw?.inFlightUntil || '');
-      if (
-        aw?.inFlightOwner &&
-        Number.isFinite(inFlightUntilMs) &&
-        inFlightUntilMs > nowMs
-      ) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: 'text',
-              text: `Auto-wake delivery for plan "${plan.id}" is already in flight.`,
-            },
-          ],
-          structuredContent: {
-            errorCode: 'AUTO_WAKE_IN_FLIGHT',
-            planId: plan.id,
-          },
-        };
-      }
-      const notRetryable =
-        !aw ||
-        aw.disarmedReason === 'sent' ||
-        (aw.armed !== true &&
-          aw.disarmedReason !== 'max_retries_exceeded' &&
-          !aw.lastError) ||
-        (aw.armed === true &&
-          !aw.lastError &&
-          !aw.suppressedDeltaKey &&
-          (aw.attempts || 0) === 0);
-      if (notRetryable) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: 'text',
-              text: `Auto-wake for plan "${plan.id}" is not in a failed or retryable state.`,
-            },
-          ],
-          structuredContent: {
-            errorCode: 'AUTO_WAKE_NOT_RETRYABLE',
-            planId: plan.id,
-          },
-        };
-      }
-
+      // R15 + R16: Perform in-flight & retryable eligibility validation atomically inside
+      // store.armPlanAutoWake's plan lock (single source of truth, eliminating TOCTOU races).
       let updated;
       try {
         updated = store.armPlanAutoWake(plan.id, {

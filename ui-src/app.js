@@ -35,7 +35,7 @@ import {
   normalizePlanStatus,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '2.7.4' }, {});
+const app = new App({ name: 'Codex Swarm', version: '2.7.7' }, {});
 
 const FEED_FILTER_ALL = '__all__';
 function isFeedFilterAll(filterVal = state.boardFilter) {
@@ -77,7 +77,7 @@ const state = {
   isProgrammaticFeedScroll: false,
   pendingSettingsModelScroll: false,
   openGroups: new Set(['__visible__']),
-  stopAllArmed: false,
+  stopAllArmedPlanId: null,
   stopSingleArmed: null, // `${planId}:${workerName}`
   resetOverridesArmed: false,
   reclaimOpen: false,
@@ -103,13 +103,14 @@ const state = {
   localeOverride: null,
   lastDashboardLocale: null,
   hasLoadedOnce: false,
+  contextLoaded: false,
   loadingInitial: true,
   loadError: '',
   dashboard: null,
   followupDrafts: new Map(),
   sendingFollowups: new Set(),
   retryingWorkers: new Set(),
-  autoWakeRetrying: false,
+  retryingAutoWakePlans: new Set(),
   busy: false,
   reclaiming: false,
   codexRefreshing: false,
@@ -809,14 +810,11 @@ function scheduleSidecarStateSync(delayMs = 100) {
 
 function handleSidecarRevAdvance(rev, { allowRefresh = true } = {}) {
   if (typeof rev !== 'number' || !Number.isFinite(rev)) return;
-  // V11 (E2E-4): Only adopt the first observed rev as already-applied baseline if initial
-  // loadState has actually succeeded! If initial load failed (503), trigger recovery sync immediately.
+  // V11 + R26: If lastAppliedSidecarRev is still null (initial snapshot did not pin a
+  // sidecarRev baseline or failed), trigger one catch-up refresh instead of silently
+  // marking the first observed rev as already applied and missing an intermediate update!
   if (state.lastAppliedSidecarRev === null && state.pendingSidecarRev === null) {
     state.lastSeenSidecarRev = rev;
-    if (state.hasLoadedOnce) {
-      state.lastAppliedSidecarRev = rev;
-      return;
-    }
     state.pendingSidecarRev = rev;
     if (allowRefresh) scheduleSidecarStateSync(100);
     return;
@@ -1503,10 +1501,14 @@ function clearTransientMonitorContext({
   clearConversation = false,
 } = {}) {
   cancelScheduledFeedScroll();
-  state.stopAllArmed = false;
+  state.stopAllArmedPlanId = null;
   clearSingleStopArm();
   state.resetOverridesArmed = false;
   state.newerActivePlanNotice = null;
+  if (clearConversation) {
+    state.contextLoaded = false;
+    state.loadError = '';
+  }
   if (clearReclaim) {
     state.reclaimPending = null;
     revokeReclaimConfirmationDom();
@@ -1524,7 +1526,18 @@ function clearTransientMonitorContext({
       autoWakeStatus: null,
       workerStates: [],
       requestedPlanMissing: false,
-      ...(clearConversation ? { boundConversationId: null } : {}),
+      ...(clearConversation
+        ? {
+            boundConversationId: null,
+            conversationPlans: [],
+            recentPlans: [],
+            conversationMemory: [],
+            settingsOverride: {},
+            overrideActive: false,
+            overriddenKeys: [],
+            overrideReadError: null,
+          }
+        : {}),
       ...(clearReclaim ? { reclaimStats: null } : {}),
     };
     if (state.mounted) {
@@ -3462,8 +3475,14 @@ function patchConvPlanPicker() {
     planSummaryStatus(p, p.id === activePlan?.id ? activeMetrics : null);
 
   // Options are ordered by last activity, but editing an old round must preserve its creation-order turn number.
+  // R29: Prefer server-computed 1-based turnNumber (computed across full history before 20-item slice).
   const creationOrder = sortConvPlansByCreationOrder(convPlans);
-  const turnById = new Map(creationOrder.map((plan, index) => [plan.id, index + 1]));
+  const turnById = new Map(
+    creationOrder.map((plan, index) => [
+      plan.id,
+      Number.isInteger(plan.turnNumber) && plan.turnNumber > 0 ? plan.turnNumber : index + 1,
+    ]),
+  );
 
   const latestTurnId = getLatestCreationTurnId(convPlans);
 
@@ -3685,27 +3704,29 @@ function patchHomeHeader() {
   dom.homeRunBadge.dataset.status = summaryStatus;
   dom.homeRunBadgeText.textContent = badgeInfo.text;
 
-  // Stop All with inline two-step confirmation (disabled whenever server status is stopping OR local lock active)
+  // Stop All with inline two-step confirmation (bound strictly to plan.id so auto-refreshing
+  // to a newer Plan B immediately disarms Plan A's confirmation!)
   if (!hasActive) {
-    state.stopAllArmed = false;
+    state.stopAllArmedPlanId = null;
     dom.stopAllArea.innerHTML = '';
     dom.stopAllArea.dataset.sig = '';
     return;
   }
 
   const stoppingAll = state.stoppingKeys.has(`${plan.id}:__all__`) || allActiveStopping;
-  if (stoppingAll) {
-    state.stopAllArmed = false;
+  if (stoppingAll || (state.stopAllArmedPlanId && state.stopAllArmedPlanId !== plan.id)) {
+    state.stopAllArmedPlanId = null;
   }
-  const stopSig = `${plan.id}|${metrics.running}|${metrics.stopping}|${state.stopAllArmed}|${stoppingAll}|${loc}`;
+  const isStopAllArmed = state.stopAllArmedPlanId === plan.id;
+  const stopSig = `${plan.id}|${metrics.running}|${metrics.stopping}|${isStopAllArmed}|${stoppingAll}|${loc}`;
   if (dom.stopAllArea.dataset.sig === stopSig) return;
   dom.stopAllArea.dataset.sig = stopSig;
 
-  if (!state.stopAllArmed) {
+  if (!isStopAllArmed) {
     dom.stopAllArea.innerHTML = `<button type="button" id="btn-stop-all-arm" class="dala-danger-pill dala-trans" ${stoppingAll ? 'disabled' : ''} title="${escapeHtml(t(loc, 'workerStopAllTitle'))}">${escapeHtml(stoppingAll ? t(loc, 'statusStopping') : t(loc, 'workerStopAllBtn'))}</button>`;
     document.getElementById('btn-stop-all-arm')?.addEventListener('click', () => {
       if (stoppingAll) return;
-      state.stopAllArmed = true;
+      state.stopAllArmedPlanId = plan.id;
       patchHomeHeader();
     });
   } else {
@@ -3717,15 +3738,19 @@ function patchHomeHeader() {
       </span>
     `;
     document.getElementById('btn-stop-all-yes')?.addEventListener('click', () => {
-      if (!state.stopAllArmed) return;
-      state.stopAllArmed = false;
+      if (state.stopAllArmedPlanId !== plan.id || state.dashboard?.activePlan?.id !== plan.id) {
+        state.stopAllArmedPlanId = null;
+        patchHomeHeader();
+        return;
+      }
+      state.stopAllArmedPlanId = null;
       stopWorkerAction(plan.id, null, {
         expectedConversationId: state.dashboard?.boundConversationId || null,
         expectedSurface: state.surface,
       });
     });
     document.getElementById('btn-stop-all-no')?.addEventListener('click', () => {
-      state.stopAllArmed = false;
+      state.stopAllArmedPlanId = null;
       patchHomeHeader();
     });
   }
@@ -3738,7 +3763,7 @@ function patchMonitorViews() {
   // Strict empty/error state priority:
   // 1. Loading -> 2. Load Error (with #btn-home-retry) -> 3. Pinned Plan Reclaimed/Missing
   // -> 4. Unbound -> 5. Truly Empty -> 6. Active Plan
-  if (!state.dashboard) {
+  if (!state.dashboard || (!state.contextLoaded && state.loadError)) {
     patchHomeHeader();
     dom.convPlanBar.hidden = true;
     if (dom.newActivePlanBanner) dom.newActivePlanBanner.hidden = true;
@@ -3983,7 +4008,8 @@ function patchOverviewSubView(plan, workerStates) {
           : awOffline
             ? 'off'
             : 'ok';
-    const awSig = `${loc}|${plan.id}|${awStateKey}|${aw?.attempts || 0}|${aw?.lastError || ''}|${aw?.suppressedDeltaKey || ''}|${state.autoWakeRetrying ? '1' : '0'}`;
+    const retryingThisPlan = state.retryingAutoWakePlans.has(plan.id);
+    const awSig = `${loc}|${plan.id}|${awStateKey}|${aw?.attempts || 0}|${aw?.lastError || ''}|${aw?.suppressedDeltaKey || ''}|${retryingThisPlan ? '1' : '0'}`;
     if (!awExhausted && !awSuppressed && !awRetrying && !awOffline) {
       dom.autoWakeBanner.hidden = true;
       dom.autoWakeBanner.dataset.sig = '';
@@ -4007,7 +4033,7 @@ function patchOverviewSubView(plan, workerStates) {
           ${detailTxt ? `<div class="autowake-banner-detail mono">${escapeHtml(detailTxt)}</div>` : ''}
         </div>
         <div class="autowake-banner-actions">
-          ${showRetryBtn ? `<button type="button" id="btn-autowake-retry" class="dala-pill-cta dala-trans" style="padding:4px 12px;" ${state.autoWakeRetrying ? 'disabled' : ''}>${escapeHtml(t(loc, 'autoWakeRetryBtn'))}</button>` : ''}
+          ${showRetryBtn ? `<button type="button" id="btn-autowake-retry" class="dala-pill-cta dala-trans" style="padding:4px 12px;" ${retryingThisPlan ? 'disabled' : ''}>${escapeHtml(t(loc, 'autoWakeRetryBtn'))}</button>` : ''}
           <button type="button" id="btn-autowake-copy" class="dala-ghost-pill dala-trans" style="padding:4px 12px;">${escapeHtml(t(loc, 'autoWakeCopySummaryBtn'))}</button>
         </div>
       `;
@@ -6635,7 +6661,20 @@ function patchReclaimSettings() {
     Number(stats.dirtyWorktreeDetailsTruncated) || 0,
     dirtyDetails.length > 0 ? Math.max(0, dirtyCount - dirtyDetails.length) : 0,
   );
-  const confirmSig = `${state.reclaimPending}|${loc}|${confirmGen}|${confirmCid || ''}|${reclaimScope}|${scopedPlanId || ''}|${scopeLabel}|${protectedPlanTitle}|${stats.reclaimableSessions || 0}|${stats.reclaimableWorktrees || 0}|${reclaimablePlansCount}|${dirtyCount}|${truncatedDirtyCount}|${dirtyDetails.map((d) => `${d.planId || ''}:${d.workerName || ''}:${d.branch || ''}:${d.worktreePath || ''}`).join(',')}`;
+  // R9 + L2: Require explicit confirmedDirtyTargets list (never send wildcard dirty delete on
+  // count-only previews or legacy Sidecars lacking confirmedDirtyTargets support when truncated),
+  // and require a valid scopedPlanId whenever scope === 'plan'.
+  const missingPlanScopeId = reclaimScope === 'plan' && !scopedPlanId;
+  const backendSupportsConfirmedList =
+    stats.supportsConfirmedDirtyTargets === true ||
+    Object.hasOwn(stats, 'dirtyWorktreeDetailsTruncated');
+  const canConfirmSafe = !missingPlanScopeId;
+  const canConfirmDirty =
+    !missingPlanScopeId &&
+    confirmedDirtyTargets.length > 0 &&
+    stats.supportsConfirmedDirtyTargets !== false &&
+    (truncatedDirtyCount === 0 || backendSupportsConfirmedList);
+  const confirmSig = `${state.reclaimPending}|${loc}|${confirmGen}|${confirmCid || ''}|${reclaimScope}|${scopedPlanId || ''}|${scopeLabel}|${protectedPlanTitle}|${stats.reclaimableSessions || 0}|${stats.reclaimableWorktrees || 0}|${reclaimablePlansCount}|${dirtyCount}|${truncatedDirtyCount}|${canConfirmSafe ? '1' : '0'}|${canConfirmDirty ? '1' : '0'}|${dirtyDetails.map((d) => `${d.planId || ''}:${d.workerName || ''}:${d.branch || ''}:${d.worktreePath || ''}`).join(',')}`;
 
   // V22: Skip rewriting confirm box innerHTML when nothing changed so keyboard focus stays intact!
   if (dom.rcConfirmBox.dataset.sig !== confirmSig) {
@@ -6660,12 +6699,13 @@ function patchReclaimSettings() {
           }),
         )}</div>
         <div style="display:flex;align-items:center;gap:8px;">
-          <button type="button" id="rc-do-safe" class="dala-pill-cta dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'reclaimConfirmSafeBtn'))}</button>
+          <button type="button" id="rc-do-safe" class="dala-pill-cta dala-trans" style="padding:6px 14px;" ${canConfirmSafe ? '' : 'disabled'}>${escapeHtml(t(loc, 'reclaimConfirmSafeBtn'))}</button>
           <button type="button" id="rc-do-cancel" class="dala-ghost-pill dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
         </div>
       `;
       document.getElementById('rc-do-safe')?.addEventListener('click', () => {
         if (
+          !canConfirmSafe ||
           confirmGen !== contextGen ||
           confirmCid !== state.boundConversationId ||
           state.switchingContext ||
@@ -6712,12 +6752,13 @@ function patchReclaimSettings() {
         ${dirtyListHtml}
         ${dirtyTruncatedHtml}
         <div style="display:flex;align-items:center;gap:8px;">
-          <button type="button" id="rc-do-dirty" class="dala-danger-pill is-solid dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'reclaimConfirmDirtyBtn'))}</button>
+          <button type="button" id="rc-do-dirty" class="dala-danger-pill is-solid dala-trans" style="padding:6px 14px;" ${canConfirmDirty ? '' : 'disabled'}>${escapeHtml(t(loc, 'reclaimConfirmDirtyBtn'))}</button>
           <button type="button" id="rc-do-cancel" class="dala-ghost-pill dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
         </div>
       `;
       document.getElementById('rc-do-dirty')?.addEventListener('click', () => {
         if (
+          !canConfirmDirty ||
           confirmGen !== contextGen ||
           confirmCid !== state.boundConversationId ||
           state.switchingContext ||
@@ -6764,35 +6805,40 @@ async function runProactiveReclaim(
   ) {
     return;
   }
+  const dirtyOnly = mode === 'dirty' || mode === true;
+  const effectiveScope = confirmScopeInfo?.scope ?? state.dashboard?.reclaimStats?.scope ?? null;
+  const effectiveScopedPlanId =
+    confirmScopeInfo?.scopedPlanId ??
+    state.dashboard?.reclaimStats?.scopedPlanId ??
+    state.dashboard?.activePlan?.id ??
+    null;
+  // R9 + L2: Never execute dirty force-clean without an explicit non-empty confirmedDirtyTargets list,
+  // and never execute plan-scoped reclaim without a valid planId.
+  if (dirtyOnly && (!Array.isArray(confirmedDirtyTargets) || confirmedDirtyTargets.length === 0)) {
+    return;
+  }
+  if (effectiveScope === 'plan' && !effectiveScopedPlanId) {
+    return;
+  }
   state.reclaiming = true;
   patchReclaimSettings();
 
-  const dirtyOnly = mode === 'dirty' || mode === true;
   try {
-    const effectiveScope = confirmScopeInfo?.scope ?? state.dashboard?.reclaimStats?.scope ?? null;
-    const effectiveScopedPlanId =
-      confirmScopeInfo?.scopedPlanId ??
-      state.dashboard?.reclaimStats?.scopedPlanId ??
-      state.dashboard?.activePlan?.id ??
-      null;
     const args = dirtyOnly
       ? {
           forceDirtyWorktrees: true,
           dirtyWorktreesOnly: true,
+          confirmedDirtyTargets,
         }
       : {
           forceAllFinished: true,
           forceDirtyWorktrees: false,
         };
-    if (dirtyOnly && Array.isArray(confirmedDirtyTargets) && confirmedDirtyTargets.length > 0) {
-      args.confirmedDirtyTargets = confirmedDirtyTargets;
-    }
     if (effectiveScope === 'global') {
       args.scope = 'global';
     } else if (effectiveScope === 'plan') {
-      if (effectiveScopedPlanId) {
-        args.planId = effectiveScopedPlanId;
-      }
+      args.scope = 'plan';
+      args.planId = effectiveScopedPlanId;
     } else if (state.boundConversationId && !state.isSidecar) {
       args.conversationId = state.boundConversationId;
     }
@@ -6906,10 +6952,10 @@ async function retryFailedWorkerAction(planId, workerName) {
 }
 
 async function retryAutoWakeAction(planId) {
-  if (!planId || state.autoWakeRetrying || state.switchingContext) return;
+  if (!planId || state.retryingAutoWakePlans.has(planId) || state.switchingContext) return;
   const expectedGen = contextGen;
   const expectedCid = state.boundConversationId;
-  state.autoWakeRetrying = true;
+  state.retryingAutoWakePlans.add(planId);
   patchMonitorViews();
   try {
     const args = { planId };
@@ -6932,7 +6978,7 @@ async function retryAutoWakeAction(planId) {
       showToast(t(getLocale(), 'toastAutoWakeRetryFailed', { error: err?.message || err }), 'error');
     }
   } finally {
-    state.autoWakeRetrying = false;
+    state.retryingAutoWakePlans.delete(planId);
     patchMonitorViews();
   }
 }
@@ -7235,7 +7281,11 @@ async function resetConversationOverridesAction() {
     });
     if (res?.isError) throw new Error(res.content?.[0]?.text || 'Reset failed');
 
-    if (state.surface !== expectedSurface || (state.boundConversationId || null) !== renderedCid) {
+    if (
+      saveToken !== activeSaveToken ||
+      state.surface !== expectedSurface ||
+      (state.boundConversationId || null) !== renderedCid
+    ) {
       return;
     }
 
@@ -7264,7 +7314,11 @@ async function resetConversationOverridesAction() {
     loadState(true);
     showToast(t(getLocale(), 'toastConvOverridesReset'), 'success');
   } catch (err) {
-    if (state.surface === expectedSurface && (state.boundConversationId || null) === renderedCid) {
+    if (
+      saveToken === activeSaveToken &&
+      state.surface === expectedSurface &&
+      (state.boundConversationId || null) === renderedCid
+    ) {
       showToast(t(getLocale(), 'toastSaveFailed', { error: err?.message || err }), 'error');
     }
   } finally {
@@ -7420,12 +7474,19 @@ async function loadState(isSilent = false) {
     }
 
     state.hasLoadedOnce = true;
+    state.contextLoaded = true;
     state.loadingInitial = false;
     state.loadError = '';
     state.switchingContext = false;
     state.consecutivePollErrors = 0;
     state.sidecarRevRetryErrors = 0;
-    if (targetSidecarRev !== null) {
+    if (typeof sc.sidecarRev === 'number' && Number.isFinite(sc.sidecarRev)) {
+      state.lastSeenSidecarRev = sc.sidecarRev;
+      state.lastAppliedSidecarRev = sc.sidecarRev;
+      if (state.pendingSidecarRev === sc.sidecarRev) {
+        state.pendingSidecarRev = null;
+      }
+    } else if (targetSidecarRev !== null) {
       state.lastAppliedSidecarRev = targetSidecarRev;
       if (state.pendingSidecarRev === targetSidecarRev) {
         state.pendingSidecarRev = null;
@@ -7443,6 +7504,9 @@ async function loadState(isSilent = false) {
       state.lastDashboardLocale = nextDashLocale;
     }
 
+    if (state.stopAllArmedPlanId && sc.activePlan?.id !== state.stopAllArmedPlanId) {
+      state.stopAllArmedPlanId = null;
+    }
     state.dashboard = sc;
     if (sc.boundConversationId && !state.boundConversationId) {
       state.boundConversationId = sc.boundConversationId;
@@ -7484,7 +7548,7 @@ async function loadState(isSilent = false) {
       state.loadingInitial = false;
       state.switchingContext = false;
       const errMsg = err?.message || String(err);
-      if (!state.dashboard) {
+      if (!state.dashboard || !state.contextLoaded) {
         state.loadError = errMsg;
         patchMonitorViews();
       }
@@ -7497,11 +7561,20 @@ async function loadState(isSilent = false) {
         scheduleSmartPoll(retryDelayMs);
       } else if (
         isSidecarRuntime() &&
-        state.pendingSidecarRev !== null &&
-        state.pendingSidecarRev !== state.lastAppliedSidecarRev
+        (!state.contextLoaded ||
+          (state.pendingSidecarRev !== null &&
+            state.pendingSidecarRev !== state.lastAppliedSidecarRev))
       ) {
         state.sidecarRevRetryErrors = Math.min(state.sidecarRevRetryErrors + 1, 5);
-        sidecarRetryDelayMs = Math.min(10000, 1000 * Math.pow(2, state.sidecarRevRetryErrors - 1));
+        sidecarRetryDelayMs = Math.min(
+          10000,
+          600 * Math.pow(2, state.sidecarRevRetryErrors - 1),
+        );
+      } else if (!state.contextLoaded) {
+        state.consecutivePollErrors = Math.min(state.consecutivePollErrors + 1, 5);
+        const retryDelayMs = Math.min(10000, 1000 * Math.pow(2, state.consecutivePollErrors - 1));
+        if (state.pollTimer) clearTimeout(state.pollTimer);
+        state.pollTimer = setTimeout(() => loadState(true), retryDelayMs);
       }
     }
   } finally {

@@ -798,6 +798,15 @@ export class PlanAutoWakeManager {
     return { allStates, newlyChanged, notifiedWorkersPatch, allSettled, deltaKey };
   }
 
+  #clearPendingAckEntry(planId) {
+    const pending = this.pendingAckByPlan.get(planId);
+    if (pending?.renewTimer) {
+      clearInterval(pending.renewTimer);
+      pending.renewTimer = null;
+    }
+    this.pendingAckByPlan.delete(planId);
+  }
+
   #flushPendingAcks(nowMs) {
     for (const [planId, pending] of [...this.pendingAckByPlan.entries()]) {
       try {
@@ -810,9 +819,39 @@ export class PlanAutoWakeManager {
           deltaKey: pending.deltaKey,
           ownerId: this.ownerId,
         });
-        this.pendingAckByPlan.delete(planId);
+        this.#clearPendingAckEntry(planId);
       } catch {
-        // Keep in pendingAckByPlan; NEVER re-send sendMessageFn for an already-delivered wake!
+        // R7: Keep lease renewed while ack write is pending so another Sidecar cannot
+        // claim an expired lease and duplicate-send the already-delivered wake!
+        try {
+          const curPlan = this.store.getPlan(planId);
+          if (
+            !curPlan ||
+            curPlan.autoWake?.armed !== true ||
+            curPlan.autoWake?.generation !== pending.gen
+          ) {
+            this.#clearPendingAckEntry(planId);
+            continue;
+          }
+        } catch {
+          // ignore read error while retrying ack
+        }
+        try {
+          this.store.renewPlanAutoWakeDelivery?.(
+            planId,
+            pending.gen,
+            this.ownerId,
+            {
+              leaseMs: this.deliveryLeaseMs,
+              nowMs,
+            },
+          );
+        } catch {
+          // ignore transient lease renewal error
+        }
+        if (!this.closed) {
+          this.scheduleScan(Math.min(500, this.deliveryRenewIntervalMs));
+        }
       }
     }
   }
@@ -925,6 +964,8 @@ export class PlanAutoWakeManager {
     run = (async () => {
       let claimedLease = false;
       let activeDelta = null;
+      let renewTimer = null;
+      let handedOffRenewTimer = false;
       try {
         // Re-read fresh plan before async projectId lookup
         const freshPlan = this.store.getPlan(planId);
@@ -1017,7 +1058,6 @@ export class PlanAutoWakeManager {
           },
         );
 
-        let renewTimer = null;
         if (
           claimedLease &&
           typeof this.store.renewPlanAutoWakeDelivery === 'function'
@@ -1041,18 +1081,11 @@ export class PlanAutoWakeManager {
             renewTimer.unref();
           }
         }
-        try {
-          await this.sendMessageFn(
-            cid,
-            message,
-            projectId ? { projectId } : {},
-          );
-        } finally {
-          if (renewTimer) {
-            clearInterval(renewTimer);
-            renewTimer = null;
-          }
-        }
+        await this.sendMessageFn(
+          cid,
+          message,
+          projectId ? { projectId } : {},
+        );
         this.retryNotBefore.delete(planId);
         const prevTimer = this.retryTimers.get(planId);
         if (prevTimer) {
@@ -1060,9 +1093,8 @@ export class PlanAutoWakeManager {
           this.retryTimers.delete(planId);
         }
 
-        // V13: Separate send success from post-send ledger persistence!
-        // If persisting the ack throws transient EIO, record in pendingAckByPlan and retry
-        // ONLY the disk ack — NEVER treat it as a send failure and NEVER duplicate-send!
+        // V13 + R7: Separate send success from post-send ledger persistence and keep
+        // renewTimer alive across pendingAckByPlan so another Sidecar cannot duplicate-send!
         try {
           this.store.recordPlanAutoWakeAttempt(planId, expectedGen, {
             ok: true,
@@ -1073,20 +1105,23 @@ export class PlanAutoWakeManager {
             deltaKey: delta.deltaKey,
             ownerId: this.ownerId,
           });
-          this.pendingAckByPlan.delete(planId);
+          this.#clearPendingAckEntry(planId);
           claimedLease = false;
         } catch (ackErr) {
           console.error(
             `[codex-swarm-sidecar] auto-wake sent for ${planId} but ack persistence failed (will retry ack only): ${ackErr?.message || ackErr}`,
           );
+          this.#clearPendingAckEntry(planId);
+          handedOffRenewTimer = Boolean(renewTimer);
           this.pendingAckByPlan.set(planId, {
             gen: expectedGen,
             deltaKey: delta.deltaKey,
             notifiedWorkersPatch: delta.notifiedWorkersPatch,
             allSettled: delta.allSettled,
+            renewTimer,
           });
           if (!this.closed) {
-            this.scheduleScan(500);
+            this.scheduleScan(Math.min(500, this.deliveryRenewIntervalMs));
           }
           return;
         }
@@ -1144,6 +1179,10 @@ export class PlanAutoWakeManager {
           }
         }
       } finally {
+        if (renewTimer && !handedOffRenewTimer) {
+          clearInterval(renewTimer);
+          renewTimer = null;
+        }
         this.inFlightPlans.delete(planId);
         if (run && this.inFlightPromises.get(planId) === run) {
           this.inFlightPromises.delete(planId);
@@ -1215,6 +1254,9 @@ export class PlanAutoWakeManager {
           await new Promise((resolve) =>
             setTimeout(resolve, Math.min(60, remainingMs)),
           );
+        }
+        for (const planId of [...this.pendingAckByPlan.keys()]) {
+          this.#clearPendingAckEntry(planId);
         }
       }
       this.inFlightPlans.clear();
@@ -1302,7 +1344,7 @@ export async function createCodexSwarmSidecarBridge({
       pid: process.pid,
       autoWakeEnabled: autoWakeActive,
       stopped,
-      version: '2.7.4',
+      version: '2.7.7',
       nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
     });
   };
@@ -1333,7 +1375,7 @@ export async function createCodexSwarmSidecarBridge({
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const mcpClient = new Client(
-    { name: 'codex-swarm-sidecar-bridge', version: '2.7.4' },
+    { name: 'codex-swarm-sidecar-bridge', version: '2.7.7' },
     { capabilities: {} },
   );
 
@@ -1438,10 +1480,20 @@ export async function createCodexSwarmSidecarBridge({
     }
 
     try {
+      const revBeforeCall =
+        toolName === 'app_get_dashboard_state' ? watcher.getState()?.rev : null;
       const res = await mcpClient.callTool(callParams);
+      const sc =
+        toolName === 'app_get_dashboard_state' &&
+        !res?.isError &&
+        res?.structuredContent &&
+        typeof res.structuredContent === 'object' &&
+        typeof revBeforeCall === 'number'
+          ? { ...res.structuredContent, sidecarRev: revBeforeCall }
+          : res?.structuredContent;
       return {
         content: Array.isArray(res?.content) ? res.content : [],
-        structuredContent: res?.structuredContent,
+        structuredContent: sc,
         isError: Boolean(res?.isError),
       };
     } catch (err) {

@@ -13,16 +13,18 @@ import {
   renderRosterEditorRows,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm Approval', version: '2.7.4' }, {});
+const app = new App({ name: 'Codex Swarm Approval', version: '2.7.7' }, {});
 
 const state = {
   planId: null,
+  planBindGen: 0,
   planUnavailable: false,
   dashboard: null,
   hostLocale: null,
   localeOverride: null,
   lastDashboardLocale: null,
   draftWorkers: [],
+  draftBaseWorkers: [],
   expandedTasks: new Set(),
   syncStatus: 'ready', // 'ready' | 'saving' | 'saved' | 'error'
   syncError: '',
@@ -125,11 +127,71 @@ function rerenderPreservingFocus() {
   restoreFocusState(focusInfo);
 }
 
-function syncDraft(plan) {
-  state.draftWorkers = (plan?.workers || []).map((w) => ({
+function cloneWorkersList(workers) {
+  return (Array.isArray(workers) ? workers : []).map((w) => ({
     ...w,
-    ownedPaths: Array.isArray(w.ownedPaths) ? [...w.ownedPaths] : [],
+    ownedPaths: Array.isArray(w?.ownedPaths) ? [...w.ownedPaths] : [],
   }));
+}
+
+// R12 + R28: 3-way merge in-flight local edits onto the latest server worker list (r2)
+// so remotely added workers (e.g. Bob) and untouched remote field changes are preserved!
+function mergeDraftWorkersOntoServer(serverWorkers, baseWorkers, localWorkers) {
+  const srv = cloneWorkersList(serverWorkers);
+  const base = cloneWorkersList(baseWorkers);
+  const loc = cloneWorkersList(localWorkers);
+  const editableFields = [
+    'name',
+    'role',
+    'complexity',
+    'model',
+    'modelDisplayName',
+    'reasoningEffort',
+    'serviceTier',
+    'workspace',
+    'sandbox',
+    'task',
+    'ownedPaths',
+  ];
+  const fieldEqual = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+  const matchedServerIdx = new Set();
+  const extraLocal = [];
+
+  for (let i = 0; i < loc.length; i++) {
+    const localW = loc[i];
+    const baseW = i < base.length ? base[i] : null;
+    if (!baseW) {
+      extraLocal.push(localW);
+      continue;
+    }
+    let srvIdx = srv.findIndex(
+      (sw, idx) => !matchedServerIdx.has(idx) && sw.name === baseW.name,
+    );
+    if (srvIdx < 0 && i < srv.length && !matchedServerIdx.has(i)) {
+      srvIdx = i;
+    }
+    if (srvIdx < 0) {
+      extraLocal.push(localW);
+      continue;
+    }
+    matchedServerIdx.add(srvIdx);
+    const merged = { ...srv[srvIdx] };
+    for (const f of editableFields) {
+      if (!fieldEqual(localW[f], baseW[f])) {
+        merged[f] = Array.isArray(localW[f]) ? [...localW[f]] : localW[f];
+      }
+    }
+    srv[srvIdx] = merged;
+  }
+
+  return [...srv, ...extraLocal];
+}
+
+function syncDraft(plan) {
+  const cloned = cloneWorkersList(plan?.workers);
+  state.draftWorkers = cloned;
+  state.draftBaseWorkers = cloneWorkersList(plan?.workers);
   state.renderedUpdatedAt = plan?.updatedAt || null;
 }
 
@@ -253,6 +315,7 @@ async function persistDraftNow() {
       if (res?.structuredContent?.plan && state.dashboard) {
         if (!state.planId || res.structuredContent.plan.id === state.planId) {
           state.dashboard.activePlan = res.structuredContent.plan;
+          state.draftBaseWorkers = cloneWorkersList(res.structuredContent.plan.workers);
           state.renderedUpdatedAt =
             res.structuredContent.plan.updatedAt || state.renderedUpdatedAt;
         }
@@ -287,6 +350,13 @@ async function persistDraftNow() {
             syncDraft(conflictServerPlan);
             syncedLatest = true;
           } else {
+            // R12: Merge in-flight local edits onto conflictServerPlan (preserving remote additions like Bob)
+            state.draftWorkers = mergeDraftWorkersOntoServer(
+              conflictServerPlan.workers,
+              state.draftBaseWorkers,
+              state.draftWorkers,
+            );
+            state.draftBaseWorkers = cloneWorkersList(conflictServerPlan.workers);
             state.dirty = true;
             state.renderedUpdatedAt =
               conflictServerPlan.updatedAt || state.renderedUpdatedAt;
@@ -547,8 +617,14 @@ async function refresh(planId = state.planId, isBackground = false, opts = {}) {
       if (canForceSyncDraft || (!state.dirty && !state.saveInFlight && !state.debounceTimer)) {
         syncDraft(nextPlan);
       } else if (opts.advanceRenderedUpdatedAt === true && nextPlan?.updatedAt) {
-        // Post-conflict explicit re-base when user typed new edits during conflict refresh:
-        // keep local draft intact and advance renderedUpdatedAt to the latest server revision.
+        // R12 + R28: Merge local edits onto latest server workers BEFORE advancing renderedUpdatedAt
+        // so remotely added workers are never silently deleted on the next save!
+        state.draftWorkers = mergeDraftWorkersOntoServer(
+          nextPlan.workers,
+          state.draftBaseWorkers,
+          state.draftWorkers,
+        );
+        state.draftBaseWorkers = cloneWorkersList(nextPlan.workers);
         state.renderedUpdatedAt = nextPlan.updatedAt;
       }
       if (statusChanged && nextPlan?.status !== 'awaiting_approval') {
@@ -765,6 +841,8 @@ async function handleRetryLaunch() {
   if (!plan || isPinnedPlanUnavailable() || plan.status !== 'approved' || state.submitting) {
     return;
   }
+  const myBindGen = state.planBindGen;
+  const isStaleBind = () => myBindGen !== state.planBindGen || (state.planId && state.planId !== plan.id);
   const loc = getLocale();
   state.submitting = 'retry_launch';
   state.actionError = '';
@@ -779,7 +857,7 @@ async function handleRetryLaunch() {
         launch: true,
       },
     });
-    if (state.planId && state.planId !== plan.id) return;
+    if (isStaleBind()) return;
     if (res?.isError) {
       if (res?.structuredContent?.plan?.id === plan.id && state.dashboard) {
         state.dashboard.activePlan = res.structuredContent.plan;
@@ -791,7 +869,7 @@ async function handleRetryLaunch() {
     let updatedPlan = res?.structuredContent?.plan || null;
     if (!updatedPlan || updatedPlan.status !== 'launched') {
       const auth = await confirmAuthoritativePlanStatus(plan.id, ['launched']);
-      if (state.planId && state.planId !== plan.id) return;
+      if (isStaleBind()) return;
       if (!auth.confirmed) {
         throw new Error('Launch status was not confirmed by server');
       }
@@ -801,7 +879,7 @@ async function handleRetryLaunch() {
         updatedAt: auth.updatedAt || plan.updatedAt,
       };
     }
-    if (state.planId && state.planId !== plan.id) return;
+    if (isStaleBind()) return;
     cancelPendingPollsAndRefreshes();
     if (state.dashboard) state.dashboard.activePlan = updatedPlan;
     state.renderedUpdatedAt = updatedPlan.updatedAt || state.renderedUpdatedAt;
@@ -822,11 +900,11 @@ async function handleRetryLaunch() {
       // ignore
     }
     const delivered = await notifyHost(wakeMsg);
-    if (state.planId && state.planId !== plan.id) return;
+    if (isStaleBind()) return;
     state.notifyState = delivered ? 'sent' : 'failed';
     updateCardFooterNotifyDom();
   } catch (err) {
-    if (state.planId && state.planId !== plan.id) return;
+    if (isStaleBind()) return;
     state.submitting = null;
     state.actionError = t(loc, 'cardActionError', { error: err?.message || String(err) });
     render();
@@ -839,6 +917,8 @@ async function handleApproveAndLaunch() {
   if (!plan || isPinnedPlanUnavailable() || plan.status !== 'awaiting_approval' || state.submitting) {
     return;
   }
+  const myBindGen = state.planBindGen;
+  const isStaleBind = () => myBindGen !== state.planBindGen || (state.planId && state.planId !== plan.id);
   const loc = getLocale();
 
   // U3: Immediately invalidate any in-flight poll/refresh so stale awaiting_approval cannot override settled status.
@@ -851,6 +931,7 @@ async function handleApproveAndLaunch() {
     // 1. Flush any pending or previously failed inline edits before approving & launching
     if (state.dirty || state.debounceTimer || state.saveInFlight || state.syncStatus === 'error') {
       const savedOk = await persistDraftNow();
+      if (isStaleBind()) return;
       if (!savedOk) {
         if (state.lastSaveConflict) {
           state.lastSaveConflict = false;
@@ -889,6 +970,7 @@ async function handleApproveAndLaunch() {
       name: 'codex_plan_approve',
       arguments: approveArgs,
     });
+    if (isStaleBind()) return;
     if (res?.structuredContent?.requestedPlanMissing) {
       state.submitting = null;
       await refresh(state.planId, false);
@@ -903,6 +985,7 @@ async function handleApproveAndLaunch() {
         state.debounceTimer = null;
       }
       await refresh(state.planId, false, { forceSyncDraft: true });
+      if (isStaleBind()) return;
       if (getMatchedPlan()?.status === 'awaiting_approval') {
         state.actionError = t(getLocale(), 'cardRevisionConflict');
         render();
@@ -945,6 +1028,7 @@ async function handleApproveAndLaunch() {
       // B9 + V12: Never fabricate "launched" from an empty response, and NEVER treat
       // unlaunched "approved" as "launched" when waking the coordinator!
       const auth = await confirmAuthoritativePlanStatus(plan.id, ['launched', 'auto_approved']);
+      if (isStaleBind()) return;
       if (!auth.confirmed) {
         state.submitting = null;
         if (auth.status === 'approved' && state.dashboard) {
@@ -1000,10 +1084,11 @@ async function handleApproveAndLaunch() {
 
     // 3. Wake up Coordinator in the owning conversation and support Retry Notify on delivery failure
     const delivered = await notifyHost(wakeMsg);
-    if (state.planId && state.planId !== plan.id) return;
+    if (isStaleBind()) return;
     state.notifyState = delivered ? 'sent' : 'failed';
     updateCardFooterNotifyDom();
   } catch (err) {
+    if (isStaleBind()) return;
     state.submitting = null;
     state.actionError = t(loc, 'cardActionError', { error: err?.message || String(err) });
     render();
@@ -1050,6 +1135,8 @@ async function handleRejectOrRevise() {
   if (!plan || isPinnedPlanUnavailable() || plan.status !== 'awaiting_approval' || state.submitting) {
     return;
   }
+  const myBindGen = state.planBindGen;
+  const isStaleBind = () => myBindGen !== state.planBindGen || (state.planId && state.planId !== plan.id);
   const loc = getLocale();
   const feedback = String(state.rejectDraft || '').trim();
   const hasFeedback = feedback.length > 0;
@@ -1087,6 +1174,7 @@ async function handleRejectOrRevise() {
       name: 'codex_plan_approve',
       arguments: rejectArgs,
     });
+    if (isStaleBind()) return;
 
     // Graceful fallback if an older pre-restart MCP server rejects decision="revise"
     if (res?.isError && hasFeedback) {
@@ -1105,6 +1193,7 @@ async function handleRejectOrRevise() {
           name: 'codex_plan_approve',
           arguments: legacyArgs,
         });
+        if (isStaleBind()) return;
       }
     }
 
@@ -1116,7 +1205,13 @@ async function handleRejectOrRevise() {
 
     if (isPlanRevisionConflictResponse(res)) {
       state.submitting = null;
-      await refresh(state.planId, false, { forceSyncDraft: !hadUnsavedDraft });
+      // R28: Advance renderedUpdatedAt after safely merging any unsaved local draft onto the
+      // latest server revision so a second Reject/Revise click targets the refreshed revision.
+      await refresh(state.planId, false, {
+        forceSyncDraft: !hadUnsavedDraft,
+        advanceRenderedUpdatedAt: hadUnsavedDraft,
+      });
+      if (isStaleBind()) return;
       if (getMatchedPlan()?.status === 'awaiting_approval') {
         state.actionError = t(getLocale(), 'cardRevisionConflict');
         render();
@@ -1146,6 +1241,7 @@ async function handleRejectOrRevise() {
     if (!updatedPlan) {
       const expectedStatuses = hasFeedback ? ['revision_requested', 'cancelled'] : ['cancelled'];
       const auth = await confirmAuthoritativePlanStatus(plan.id, expectedStatuses);
+      if (isStaleBind()) return;
       if (!auth.confirmed) {
         state.submitting = null;
         if (hadUnsavedDraft) state.dirty = true;
@@ -1177,7 +1273,7 @@ async function handleRejectOrRevise() {
       render();
 
       const delivered = await notifyHost(wakeMsg);
-      if (state.planId && state.planId !== plan.id) return;
+      if (isStaleBind()) return;
       state.notifyState = delivered ? 'sent' : 'failed';
       updateCardFooterNotifyDom();
     } else {
@@ -1186,6 +1282,7 @@ async function handleRejectOrRevise() {
       render();
     }
   } catch (err) {
+    if (isStaleBind()) return;
     state.submitting = null;
     if (hadUnsavedDraft) {
       state.dirty = true;
@@ -1665,9 +1762,26 @@ app.ontoolresult = (result) => {
   const plan = sc?.plan;
   const incomingPlanId = plan?.id || sc?.planId || null;
   if (incomingPlanId) {
+    const isDifferentPlan = incomingPlanId !== state.planId;
     cancelPendingPollsAndRefreshes();
-    if (incomingPlanId !== state.planId) {
+    if (isDifferentPlan) {
+      // R11: Reset all per-plan transient state and bump planBindGen so late RPC responses
+      // from a previous plan can never lock or mark the newly bound plan unavailable!
+      state.planBindGen++;
+      if (state.debounceTimer) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
       state.draftSaveGen++;
+      state.saveInFlight = false;
+      state.savePromise = null;
+      state.queuedSave = false;
+      state.submitting = null;
+      state.rejectOpen = false;
+      state.rejectDraft = '';
+      state.actionError = '';
+      state.syncStatus = 'ready';
+      state.syncError = '';
       state.settledExpanded = false;
       state.notifyState = 'idle';
       state.pendingNotifyMessage = '';
@@ -1677,13 +1791,20 @@ app.ontoolresult = (result) => {
     state.planId = incomingPlanId;
     state.planUnavailable = false;
     state.loadError = '';
+    // R13: When host re-delivers tool-result for the SAME plan while local edits or a save
+    // are in flight, never overwrite the user's draft with the original snapshot!
+    const preserveSamePlanDraft =
+      !isDifferentPlan && Boolean(state.dirty || state.debounceTimer || state.saveInFlight);
     if (plan) {
-      syncDraft(plan);
-    } else {
+      if (!preserveSamePlanDraft) {
+        syncDraft(plan);
+      }
+    } else if (isDifferentPlan) {
       state.draftWorkers = [];
+      state.draftBaseWorkers = [];
       state.renderedUpdatedAt = null;
     }
-    refresh(incomingPlanId, false);
+    refresh(incomingPlanId, preserveSamePlanDraft);
   }
 };
 

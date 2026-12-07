@@ -2,7 +2,7 @@
 
 **简体中文（当前）** | [English](./README.en.md)
 
-> 极简、纯直连的 **Google Antigravity** 多代理插件（`v2.7.4`）：直接基于 OpenAI 官方开源的 **`@openai/codex-sdk`** 驱动本机官方 Rust `codex` 二进制并发执行多代理任务（**零原生 Swarm 桥接层、零 Gemini 传话壳**）。内置 **右侧 `aux_pane` Sidecar 对话工作台（零点击自动绑定当前对话，含 `/api/rev` 短轮询实时同步、零轮询子代理状态变更自动唤醒、四视图实时看板、完整 Codex 执行时间线、配额监控与设置中心）**、**按会话独立记忆与策略覆盖**、**零超时行内审批与修订卡片（`✓ 同意并启动` / `拒绝（附修改意见）`）**、**严格 Git Worktree 隔离防误改保护**、**Codex 账户与实时配额监控**，以及 **归档优先（默认 `7d` 保留、设置页默认折叠防误点）的工作树与历史清理系统**。
+> 极简、纯直连的 **Google Antigravity** 多代理插件（`v2.7.7`）：直接基于 OpenAI 官方开源的 **`@openai/codex-sdk`** 驱动本机官方 Rust `codex` 二进制并发执行多代理任务（**零原生 Swarm 桥接层、零 Gemini 传话壳**）。内置 **右侧 `aux_pane` Sidecar 对话工作台（零点击自动绑定当前对话，含 `/api/rev` 短轮询实时同步、零轮询子代理状态变更自动唤醒、四视图实时看板、完整 Codex 执行时间线、配额监控与设置中心）**、**按会话独立记忆与策略覆盖**、**零超时行内审批与修订卡片（`✓ 同意并启动` / `拒绝（附修改意见）`）**、**严格 Git Worktree 隔离防误改保护**、**Codex 账户与实时配额监控**，以及 **归档优先（默认 `7d` 保留、设置页默认折叠防误点）的工作树与历史清理系统**。
 
 ---
 
@@ -102,7 +102,7 @@ npm install --omit=dev
 
 仓库已包含预构建单文件 UI（`ui/app.html`、`ui/approval-card.html`）。如果你需要从源码开发、修改或升级同步（包括 `ui-src/`、`src/`、`sidecars/`），请务必使用**独立的本地开发克隆目录**（例如 `D:\dev\antigravity-codex-swarm` 或 `~/dev/antigravity-codex-swarm`，不要直接与已安装插件目录重叠或互相嵌套），然后通过内置的原子分阶段同步脚本 `scripts/sync-plugin.mjs` 完成同步：
 
-- `scripts/sync-plugin.mjs` 会先在目标目录同卷的临时暂存目录完成复制、100% SHA-256 校验以及所有 `.mjs` / `.js` 文件的 `node --check` 语法检查；**任意检查失败都不会触碰目标安装目录**；
+- `scripts/sync-plugin.mjs` 会先在系统临时目录 `os.tmpdir()`（刻意独立于 `~/.gemini/config/plugins/` 之外，避免触发宿主插件监听误发现）完成复制、100% SHA-256 校验以及所有 `.mjs` / `.js` 文件的 `node --check` 语法检查；**任意检查失败都不会触碰目标安装目录**；
 - 同步完成后会基于 `.codex-swarm-manifest.json` 自动清理已移除的旧托管文件与空子目录，并始终保留目标目录中的 `node_modules/`、跳过 `.git/`。
 
 **Windows (PowerShell 5.1+):**
@@ -119,7 +119,7 @@ node scripts/sync-plugin.mjs --dry-run
 node scripts/sync-plugin.mjs
 if ($LASTEXITCODE -ne 0) { throw "sync-plugin failed" }
 
-# 4. 核对已安装版本号（应均为 2.7.4）
+# 4. 核对已安装版本号（应均为 2.7.7）
 $dst = "$env:USERPROFILE\.gemini\config\plugins\codex-swarm"
 (Get-Content (Join-Path $dst 'plugin.json')  -Raw | ConvertFrom-Json).version
 (Get-Content (Join-Path $dst 'package.json') -Raw | ConvertFrom-Json).version
@@ -159,7 +159,7 @@ node scripts/sync-plugin.mjs --target ~/.gemini/config/plugins/codex-swarm
 
 ```text
 antigravity-codex-swarm/
-├── plugin.json                            # Antigravity 插件清单（v2.7.4）
+├── plugin.json                            # Antigravity 插件清单（v2.7.7）
 ├── mcp_config.json                        # stdio MCP Server 注册配置（9 个核心工具 eager 加载）
 ├── hooks.json                             # SessionStart / PreInvocation / PostToolUse 轻量活跃会话跟踪 Hook
 ├── hooks/sync-approval.mjs                # 记录 last-active-conversation.json 及全量反向流式审批同步

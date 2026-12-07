@@ -487,6 +487,7 @@ export class CodexResourceReclaimer {
         0,
         dirtyWorktrees - dirtyWorktreeDetails.length,
       ),
+      supportsConfirmedDirtyTargets: true,
       scope: scope === 'conversation' ? 'conversation' : 'global',
       isReclaiming: this.isRunning,
       lastReclaimAt: persisted.lastReclaimAt,
@@ -649,9 +650,21 @@ export class CodexResourceReclaimer {
     const explicitTargetIds = new Set();
     if (trimmedPlanId) explicitTargetIds.add(trimmedPlanId);
     if (hasExplicitPlanIdsArg) {
-      for (const id of planIds) {
-        const clean = String(id || '').trim();
-        if (clean) explicitTargetIds.add(clean);
+      const cleanPlanIds = planIds
+        .map((id) => String(id || '').trim())
+        .filter(Boolean);
+      if (
+        trimmedPlanId &&
+        cleanPlanIds.some((id) => id !== trimmedPlanId)
+      ) {
+        const err = new Error(
+          `CONFLICTING_RECLAIM_SCOPE: planId "${trimmedPlanId}" conflicts with planIds [${cleanPlanIds.join(', ')}].`,
+        );
+        err.code = 'CONFLICTING_RECLAIM_SCOPE';
+        throw err;
+      }
+      for (const id of cleanPlanIds) {
+        explicitTargetIds.add(id);
       }
     }
     const scopedIdSet = hasScopedPlanIdsArg

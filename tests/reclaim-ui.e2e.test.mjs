@@ -7,7 +7,14 @@ async function mount(t, { expand = true } = {}) {
   const sc = {
     settings: { locale: 'en' }, catalog: { groups: [], allModels: [] },
     activePlan: { id: 'protected', swarmTitle: 'Protected plan', status: 'launched', workers: [] },
-    workerStates: [], recentPlans: [], reclaimStats: { dirtyWorktrees: 1, reclaimableWorktrees: 2 },
+    workerStates: [], recentPlans: [], reclaimStats: {
+      dirtyWorktrees: 1,
+      reclaimableWorktrees: 2,
+      supportsConfirmedDirtyTargets: true,
+      dirtyWorktreeDetails: [
+        { planId: 'plan-dirty-1', workerName: 'w1', branch: 'codex-swarm/w1', worktreePath: '/tmp/wt-dirty-1' },
+      ],
+    },
   };
   const host = await openApp({
     htmlPath: path.join(process.env.SWARM_E2E_UI_DIR || 'ui', 'app.html'),
@@ -66,7 +73,12 @@ test('cancelling force-clean revokes the hidden confirmation, including keyboard
 
 for (const [kind, expectedArgs] of [
   ['safe', { forceAllFinished: true, forceDirtyWorktrees: false, protectPlanId: 'protected' }],
-  ['dirty', { dirtyWorktreesOnly: true, forceDirtyWorktrees: true, protectPlanId: 'protected' }],
+  ['dirty', {
+    dirtyWorktreesOnly: true,
+    forceDirtyWorktrees: true,
+    confirmedDirtyTargets: [{ planId: 'plan-dirty-1', workerName: 'w1', worktreePath: '/tmp/wt-dirty-1' }],
+    protectPlanId: 'protected',
+  }],
 ]) {
   test('reclaim ' + kind + ' requires a second action and sends its explicit dirty policy', async t => {
     const { frame, reclaims } = await mount(t);

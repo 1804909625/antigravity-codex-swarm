@@ -389,7 +389,9 @@ export function pickAutoCodexModel(
       const check = validateCodexSelection(catalog, {
         model: ovEntry.slug,
         reasoningEffort: ovEffort,
-        serviceTier: override.serviceTier || mergedSettings.defaultCodexServiceTier,
+        serviceTier: override.serviceTier
+          ? override.serviceTier
+          : resolveServiceTierSafe(ovEntry, mergedSettings.defaultCodexServiceTier),
       });
       if (check.ok) {
         return {

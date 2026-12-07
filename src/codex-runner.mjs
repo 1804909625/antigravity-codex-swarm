@@ -2019,14 +2019,20 @@ export class CodexSwarmRunner {
 
   #scheduleFailedPersistFlush() {
     if (this.failedPersistFlushTimer || this.failedPersistStates.size === 0) return;
-    if (this.failedPersistFlushAttempts >= 30) return;
-    const delayMs = Math.min(5000, 300 * Math.pow(1.5, this.failedPersistFlushAttempts));
+    // R18: Keep retrying at capped 5s backoff while queue is non-empty so zero-polling
+    // coordinators never hang on transient EIO exceeding 30 ticks; stops as soon as empty.
+    const delayMs = Math.min(
+      5000,
+      300 * Math.pow(1.5, Math.min(10, this.failedPersistFlushAttempts)),
+    );
     this.failedPersistFlushTimer = setTimeout(() => {
       this.failedPersistFlushTimer = null;
       this.failedPersistFlushAttempts++;
       this.flushAllFailedPersistStates();
-      if (this.failedPersistStates.size > 0 && this.failedPersistFlushAttempts < 30) {
+      if (this.failedPersistStates.size > 0) {
         this.#scheduleFailedPersistFlush();
+      } else {
+        this.failedPersistFlushAttempts = 0;
       }
     }, Math.round(delayMs));
     if (typeof this.failedPersistFlushTimer.unref === 'function') {
@@ -2076,6 +2082,14 @@ export class CodexSwarmRunner {
       String(baseState?.stopRequestedBy || 'remote instance').trim() ||
       'remote instance';
     const cancelText = `Stop requested before Codex launch (${stopBy})`;
+    const workspacePatch = workspaceInfo
+      ? {
+          workingDirectory: workspaceInfo.workingDirectory,
+          worktreePath: workspaceInfo.worktreePath,
+          branch: workspaceInfo.branch,
+          repoRoot: workspaceInfo.repoRoot,
+        }
+      : {};
     let finalState = null;
 
     try {
@@ -2118,14 +2132,7 @@ export class CodexSwarmRunner {
                   workspace: worker.workspace || 'share',
                 }
               : {}),
-            ...(workspaceInfo
-              ? {
-                  workingDirectory: workspaceInfo.workingDirectory,
-                  worktreePath: workspaceInfo.worktreePath,
-                  branch: workspaceInfo.branch,
-                  repoRoot: workspaceInfo.repoRoot,
-                }
-              : {}),
+            ...workspacePatch,
             ownerInstanceId: null,
             ownerPid: null,
             heartbeatAt: null,
@@ -2152,6 +2159,7 @@ export class CodexSwarmRunner {
       );
       finalState = {
         ...(baseState || {}),
+        ...workspacePatch,
         planId,
         workerName,
         status: 'cancelled',
@@ -2253,13 +2261,22 @@ export class CodexSwarmRunner {
       throw err;
     }
 
-    const explicitRetrySet = Array.isArray(retryFailedWorkers)
-      ? new Set(
-          retryFailedWorkers
-            .map((name) => String(name || '').trim())
-            .filter(Boolean),
-        )
-      : null;
+    // R25: Reject empty or blank-entry retryFailedWorkers arrays fail-closed BEFORE
+    // mutating plan status from 'approved' to 'launched'.
+    let explicitRetrySet = null;
+    if (Array.isArray(retryFailedWorkers)) {
+      if (
+        retryFailedWorkers.length === 0 ||
+        retryFailedWorkers.some((name) => typeof name !== 'string' || !name.trim())
+      ) {
+        const err = new Error(
+          'INVALID_RETRY_WORKERS: retryFailedWorkers array must contain non-blank worker names.',
+        );
+        err.code = 'INVALID_RETRY_WORKERS';
+        throw err;
+      }
+      explicitRetrySet = new Set(retryFailedWorkers.map((name) => name.trim()));
+    }
 
     // B2: Atomic cancel-vs-launch guard — verify status === 'approved' (or already
     // 'launched' idempotently) and write status = 'launched' + launchedAt inside ONE plan lock.
@@ -2297,14 +2314,18 @@ export class CodexSwarmRunner {
 
     const workerSummaries = [];
     const retriedWorkers = [];
+    const startedWorkers = [];
+    const allWorkers = launchedPlan.workers || [];
 
-    for (const w of launchedPlan.workers || []) {
+    for (let idx = 0; idx < allWorkers.length; idx++) {
+      const w = allWorkers[idx];
       const key = this.runKey(launchedPlan.id, w.name);
       if (this.activeRuns.has(key) || this.launchingWorkers.has(key)) {
         const cur = this.store.getWorkerState(launchedPlan.id, w.name);
         if (cur) {
           workerSummaries.push(formatWorkerSummary(cur));
         }
+        startedWorkers.push(w.name);
         continue;
       }
 
@@ -2324,7 +2345,9 @@ export class CodexSwarmRunner {
         const claimStartedAtMs = Date.now();
         const claimStartedIso = new Date(claimStartedAtMs).toISOString();
 
-        const claim = this.store.claimWorkerLease(launchedPlan.id, w.name, {
+        let claim;
+        try {
+          claim = this.store.claimWorkerLease(launchedPlan.id, w.name, {
           ownerInstanceId: this.ownerInstanceId,
           ownerPid: process.pid,
           leaseMs: this.leaseMs,
@@ -2397,12 +2420,25 @@ export class CodexSwarmRunner {
             };
           },
         });
+        } catch (claimErr) {
+          // R17: Annotate partial launch failures with started/unstarted roster names
+          // so callers know which workers launched and can safely replay codex_swarm_run.
+          if (claimErr && typeof claimErr === 'object') {
+            claimErr.partialLaunch = true;
+            claimErr.startedWorkers = [...startedWorkers];
+            claimErr.unstartedWorkers = allWorkers.slice(idx).map((x) => x.name);
+            claimErr.replayable = true;
+          }
+          throw claimErr;
+        }
         if (!claim.claimed) {
           if (claim.state) {
             workerSummaries.push(formatWorkerSummary(claim.state));
           }
+          startedWorkers.push(w.name);
           continue;
         }
+        startedWorkers.push(w.name);
         this.failedPersistStates.delete(key);
         if (claim.previousState?.status === 'failed' && Boolean(retryFailedMode)) {
           retriedWorkers.push(w.name);
@@ -2508,6 +2544,7 @@ export class CodexSwarmRunner {
             workingDirectory: workspaceInfo.workingDirectory,
             runId: effectiveRunId,
             claimStartedAtMs,
+            initialExistingState: initialState || claim.state || null,
           });
         } catch (err) {
           const failNow = new Date().toISOString();
@@ -2644,6 +2681,11 @@ export class CodexSwarmRunner {
    * Starts asynchronously in the background and returns immediately.
    */
   sendWorkerMessage(planId, workerName, message) {
+    if (typeof message !== 'string' || !message.trim()) {
+      const err = new Error('INVALID_MESSAGE: Follow-up message cannot be empty or whitespace-only.');
+      err.code = 'INVALID_MESSAGE';
+      throw err;
+    }
     const plan = this.store.getPlan(planId);
     if (!plan) {
       const err = new Error(`Plan "${planId}" not found.`);
@@ -2824,6 +2866,7 @@ export class CodexSwarmRunner {
           workingDirectory: resolvedWorkingDirectory,
           runId: effectiveRunId,
           claimStartedAtMs,
+          initialExistingState: claim.state || claim.previousState || null,
         });
       } catch (err) {
         const failNow = new Date().toISOString();
@@ -2879,6 +2922,7 @@ export class CodexSwarmRunner {
     workingDirectory,
     runId = null,
     claimStartedAtMs = Date.now(),
+    initialExistingState = null,
   }) {
     const key = this.runKey(plan.id, worker.name);
     const controller = new AbortController();
@@ -2953,12 +2997,16 @@ export class CodexSwarmRunner {
       };
 
       try {
-        let existing = {};
+        // R3: Seed fallback from the authoritative state already read during claimWorkerLease
+        // so an initial_read EIO never resets turns, changedFiles, or cumulative totalUsage!
+        let existing =
+          initialExistingState && typeof initialExistingState === 'object'
+            ? initialExistingState
+            : {};
         try {
-          existing = this.store.getWorkerState(plan.id, worker.name) || {};
+          existing = this.store.getWorkerState(plan.id, worker.name) || existing;
         } catch (readErr) {
           recordPersistError('initial_read', readErr);
-          existing = {};
         }
 
         let threadId = resumeThreadId || existing.threadId || null;
@@ -3967,16 +4015,22 @@ export class CodexSwarmRunner {
                 });
                 return;
               }
+              const curTurns = Array.isArray(st.turns) ? st.turns : [];
               if (st.status !== 'running' && st.status !== 'stopping') {
                 trackedRemote.delete(workerName);
+                // R20: If R1 finished and R2 already resumed+terminated within one 250ms poll,
+                // report R1's archived turn status rather than R2's current terminal status.
+                const triggeredStatus =
+                  curTurns.length > trackedMeta.turnsCount
+                    ? curTurns[trackedMeta.turnsCount]?.status || st.status
+                    : st.status;
                 finish({
                   timedOut: false,
                   triggeredBy: workerName,
-                  triggeredStatus: st.status,
+                  triggeredStatus,
                 });
                 return;
               }
-              const curTurns = Array.isArray(st.turns) ? st.turns : [];
               const rolledOver =
                 (trackedMeta.runId && st.runId && st.runId !== trackedMeta.runId) ||
                 (trackedMeta.activeTurnId &&
@@ -4075,12 +4129,21 @@ export class CodexSwarmRunner {
       throw err;
     }
 
-    const targets = workerName
-      ? (plan.workers || []).filter((w) => w.name === workerName)
+    // R5: Reject explicit empty/whitespace workerName fail-closed; only null/undefined targets all workers.
+    if (workerName !== null && workerName !== undefined && !String(workerName).trim()) {
+      const err = new Error('INVALID_WORKER_NAME: workerName cannot be blank or whitespace-only.');
+      err.code = 'INVALID_WORKER_NAME';
+      throw err;
+    }
+    const targetWorkerName =
+      workerName === null || workerName === undefined ? null : String(workerName).trim();
+
+    const targets = targetWorkerName
+      ? (plan.workers || []).filter((w) => w.name === targetWorkerName)
       : plan.workers || [];
 
-    if (workerName && targets.length === 0) {
-      const err = new Error(`Worker "${workerName}" not found in plan "${planId}".`);
+    if (targetWorkerName && targets.length === 0) {
+      const err = new Error(`Worker "${targetWorkerName}" not found in plan "${planId}".`);
       err.code = 'WORKER_NOT_FOUND';
       throw err;
     }
@@ -4096,7 +4159,15 @@ export class CodexSwarmRunner {
       targets.map(async (w) => {
         const key = this.runKey(plan.id, w.name);
         const active = this.activeRuns.get(key);
-        const initialRunId = active?.runId || null;
+        let preStopDisk = null;
+        try {
+          preStopDisk = this.store.getWorkerState(plan.id, w.name);
+        } catch {
+          preStopDisk = null;
+        }
+        // R1: Bind this stop invocation to the runId active when stopWorkers began
+        // (while keeping null when worker state didn't exist yet for D4b null-to-remote stop).
+        const initialRunId = active?.runId || preStopDisk?.runId || null;
         let wasRunning = false;
         let timedOut = false;
 
@@ -4120,16 +4191,34 @@ export class CodexSwarmRunner {
           }
         }
 
-        let st = this.store.getWorkerState(plan.id, w.name);
+        // R2: Flush any cached terminal state (e.g. completed after transient EIO) BEFORE
+        // reading disk so stopWorkers never overwrites a completed response with cancelled!
+        this.flushFailedPersistState(plan.id, w.name);
         const isTerminalStatus = (status) =>
           status === 'cancelled' ||
           status === 'completed' ||
           status === 'failed' ||
           status === 'interrupted';
+        const pendingTerminal = this.failedPersistStates.get(key) || null;
+        const hasUnflushedTerminalForTarget = Boolean(
+          pendingTerminal &&
+            isTerminalStatus(pendingTerminal.status) &&
+            (!initialRunId ||
+              !pendingTerminal._sourceRunId ||
+              pendingTerminal._sourceRunId === initialRunId),
+        );
+
+        let st = hasUnflushedTerminalForTarget
+          ? pendingTerminal
+          : this.store.getWorkerState(plan.id, w.name);
+        const isTargetRunSuperseded = (state) =>
+          Boolean(initialRunId && state && state.runId && state.runId !== initialRunId);
+        let supersededByNewerRun = isTargetRunSuperseded(st);
         const isOwnedRemotely = (state) =>
           Boolean(
             !this.activeRuns.has(key) &&
               state &&
+              !isTargetRunSuperseded(state) &&
               (state.status === 'running' || state.status === 'stopping') &&
               state.ownerInstanceId &&
               state.ownerInstanceId !== this.ownerInstanceId &&
@@ -4137,18 +4226,16 @@ export class CodexSwarmRunner {
           );
         const isNewerLiveRun = (state) =>
           Boolean(
-            initialRunId &&
-              state &&
+            isTargetRunSuperseded(state) &&
               (state.status === 'running' || state.status === 'stopping') &&
-              state.runId &&
-              state.runId !== initialRunId &&
               (this.activeRuns.has(key) ||
                 this.launchingWorkers.has(key) ||
                 !hasWorkerLeaseMetadata(state) ||
                 isWorkerLeaseAlive(state, { leaseMs: this.leaseMs })),
           );
 
-        let ownedRemotely = isOwnedRemotely(st);
+        let ownedRemotely =
+          !hasUnflushedTerminalForTarget && !supersededByNewerRun && isOwnedRemotely(st);
         const pollUntilRemoteExits = async () => {
           if (st && !isTerminalStatus(st.status)) {
             const deadline = Date.now() + waitMs;
@@ -4156,6 +4243,10 @@ export class CodexSwarmRunner {
               await new Promise((r) => setTimeout(r, 150));
               const fresh = this.store.getWorkerState(plan.id, w.name);
               if (fresh) st = fresh;
+              if (isTargetRunSuperseded(st)) {
+                supersededByNewerRun = true;
+                break;
+              }
               if (!st || isTerminalStatus(st.status)) {
                 break;
               }
@@ -4164,7 +4255,7 @@ export class CodexSwarmRunner {
               }
             }
           }
-          ownedRemotely = isOwnedRemotely(st);
+          ownedRemotely = !supersededByNewerRun && isOwnedRemotely(st);
           if (ownedRemotely) {
             timedOut = true;
           }
@@ -4180,6 +4271,10 @@ export class CodexSwarmRunner {
               if (!fresh || isTerminalStatus(fresh.status)) {
                 return null;
               }
+              if (isTargetRunSuperseded(fresh)) {
+                supersededByNewerRun = true;
+                return null;
+              }
               if (!isOwnedRemotely(fresh)) {
                 return null;
               }
@@ -4193,16 +4288,25 @@ export class CodexSwarmRunner {
             },
             { timeoutMs: 2000 },
           );
-          await pollUntilRemoteExits();
+          if (!supersededByNewerRun) {
+            await pollUntilRemoteExits();
+          }
         }
 
-        if (timedOut || ownedRemotely) {
+        if (hasUnflushedTerminalForTarget || supersededByNewerRun) {
+          timedOut = false;
+          ownedRemotely = false;
+        } else if (timedOut || ownedRemotely) {
           timedOut = true;
           st = this.#updateWorkerStateLocked(
             plan.id,
             w.name,
             (fresh) => {
               if (!fresh || isTerminalStatus(fresh.status) || fresh.status === 'stopping') {
+                return null;
+              }
+              if (isTargetRunSuperseded(fresh)) {
+                supersededByNewerRun = true;
                 return null;
               }
               if (isOwnedRemotely(fresh)) {
@@ -4215,9 +4319,6 @@ export class CodexSwarmRunner {
                   currentActivity: 'Stop requested (waiting for remote instance)...',
                 };
               }
-              if (initialRunId && fresh.runId && fresh.runId !== initialRunId) {
-                return null;
-              }
               return {
                 status: 'stopping',
                 currentActivity: ownedRemotely
@@ -4227,7 +4328,7 @@ export class CodexSwarmRunner {
             },
             { timeoutMs: 2000 },
           );
-          if (st && isTerminalStatus(st.status)) {
+          if (supersededByNewerRun || (st && isTerminalStatus(st.status))) {
             timedOut = false;
             ownedRemotely = false;
           }
@@ -4246,6 +4347,10 @@ export class CodexSwarmRunner {
             w.name,
             (fresh) => {
               if (fresh && isTerminalStatus(fresh.status)) {
+                return null;
+              }
+              if (fresh && isTargetRunSuperseded(fresh)) {
+                supersededByNewerRun = true;
                 return null;
               }
               if (fresh && isOwnedRemotely(fresh)) {
@@ -4303,7 +4408,7 @@ export class CodexSwarmRunner {
             },
             { timeoutMs: 2000, allowClearStop: true },
           );
-          if (newlyRequestedRemoteStop || (st && isOwnedRemotely(st))) {
+          if (!supersededByNewerRun && (newlyRequestedRemoteStop || (st && isOwnedRemotely(st)))) {
             wasRunning = true;
             await pollUntilRemoteExits();
           }
@@ -4313,6 +4418,8 @@ export class CodexSwarmRunner {
         let skippedDirtyWorktree = false;
         const confirmedExited =
           !timedOut &&
+          !supersededByNewerRun &&
+          !hasUnflushedTerminalForTarget &&
           !this.activeRuns.has(key) &&
           !this.launchingWorkers.has(key) &&
           !isNewerLiveRun(st) &&
@@ -4320,7 +4427,7 @@ export class CodexSwarmRunner {
           st?.status !== 'stopping';
 
         if (cleanupWorktree && confirmedExited && st?.worktreePath) {
-          // V3: Hold worker lease lock across inspect + Git worktree delete + state clear
+          // V3 + R1: Hold worker lease lock across inspect + Git worktree delete + state clear
           // so a concurrent codex_worker_send resume can NEVER have its active worktree deleted!
           try {
             this.#withWorkerLock(
@@ -4333,6 +4440,8 @@ export class CodexSwarmRunner {
                   return;
                 }
                 const liveResumed =
+                  supersededByNewerRun ||
+                  isTargetRunSuperseded(fresh) ||
                   !isTerminalStatus(fresh.status) ||
                   this.activeRuns.has(key) ||
                   this.launchingWorkers.has(key) ||
