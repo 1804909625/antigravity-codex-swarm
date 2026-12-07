@@ -974,7 +974,17 @@ function render() {
         acc.inert = !nextOpen;
         acc.setAttribute('aria-hidden', nextOpen ? 'false' : 'true');
         if (nextOpen) {
-          setTimeout(() => document.getElementById('reject-feedback-input')?.focus(), 120);
+          requestAnimationFrame(() => {
+            if (typeof acc.scrollIntoView === 'function') {
+              acc.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+          });
+          setTimeout(() => {
+            document.getElementById('reject-feedback-input')?.focus();
+            if (typeof acc.scrollIntoView === 'function') {
+              acc.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+          }, 120);
         }
       } else {
         render();

@@ -227,26 +227,127 @@ export function cleanActivityLine(rawText, maxLen = 140) {
 }
 
 /**
- * Render safe HTML-escaped lightweight Markdown (headings, fenced code blocks, lists, bold, inline code).
+ * Render safe HTML-escaped Markdown with GFM tables, blockquotes, horizontal rules,
+ * safe whitelisted links, fenced code blocks, headings (h1-h4), lists, and inline formatting.
+ * Raw HTML is always escaped; unsafe link schemes (javascript:, data:, vbscript:, etc.)
+ * are neutralized and rendered as plain escaped text.
  */
-function renderInlineMd(escapedLine) {
-  let out = escapedLine;
-  // Protect inline code spans first
-  const codeSlots = [];
-  out = out.replace(/`([^`]+)`/g, (_, code) => {
-    const idx = codeSlots.length;
-    codeSlots.push(`<code>${code}</code>`);
-    return `\u0000C${idx}\u0000`;
-  });
+function isSafeLinkHref(escapedUrl) {
+  const url = String(escapedUrl || '').trim();
+  if (!url) return false;
+  if (/[\u0000-\u001f\u007f\s"'<>]/.test(url)) return false;
+  if (/&(?:quot|lt|gt|#0*34|#x0*22|#0*39|#x0*27|#0*60|#x0*3c|#0*62|#x0*3e);/i.test(url)) {
+    return false;
+  }
+  return /^(?:https?:\/\/\S+|mailto:\S+|file:\/\/\/\S+)$/i.test(url);
+}
+
+function applyInlineEmphasis(str) {
+  let out = str;
+  out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
   out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
   out = out.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
-  out = out.replace(/\u0000C(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] || '');
   return out;
 }
 
+function renderInlineMd(escapedLine) {
+  let out = String(escapedLine || '').replace(/\u0000/g, '');
+  const slots = [];
+  const pushSlot = (html) => {
+    const idx = slots.length;
+    slots.push(html);
+    return `\u0000S${idx}\u0000`;
+  };
+
+  // 1. Protect inline code spans first so link/emphasis regexes never touch code content
+  out = out.replace(/`([^`]+)`/g, (_, code) => pushSlot(`<code>${code}</code>`));
+
+  // 2. Whitelisted safe Markdown links [label](url) — unsafe schemes stay plain escaped text
+  out = out.replace(
+    /\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g,
+    (match, label, rawHref) => {
+      if (!isSafeLinkHref(rawHref)) {
+        return match;
+      }
+      const renderedLabel = applyInlineEmphasis(label);
+      return pushSlot(
+        `<a class="md-link" href="${rawHref}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`,
+      );
+    },
+  );
+
+  // 3. Inline bold, italic, and strikethrough
+  out = applyInlineEmphasis(out);
+
+  // 4. Restore protected slots (loop handles code spans nested inside safe link labels)
+  let guard = 0;
+  while (/\u0000S\d+\u0000/.test(out) && guard < 4) {
+    out = out.replace(/\u0000S(\d+)\u0000/g, (_, idx) => slots[Number(idx)] || '');
+    guard++;
+  }
+  return out;
+}
+
+function isHorizontalRule(trimmed) {
+  return /^(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/.test(trimmed);
+}
+
+function splitTableRow(line) {
+  let s = String(line || '').trim();
+  if (!s) return [];
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  const cells = [];
+  let cur = '';
+  let inCode = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\' && s[i + 1] === '|') {
+      cur += '|';
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableSeparator(line, expectedCols) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed || !trimmed.includes('|')) return null;
+  const cells = splitTableRow(trimmed);
+  if (cells.length === 0) return null;
+  if (expectedCols > 0 && cells.length !== expectedCols) return null;
+  const aligns = [];
+  for (const cell of cells) {
+    if (!/^:?-{1,}:?$/.test(cell)) return null;
+    const left = cell.startsWith(':');
+    const right = cell.endsWith(':');
+    if (left && right) aligns.push('center');
+    else if (right) aligns.push('right');
+    else if (left) aligns.push('left');
+    else aligns.push('');
+  }
+  return aligns;
+}
+
 export function renderCleanMarkdown(rawText) {
-  const text = String(rawText || '').replace(/\r\n/g, '\n').trim();
+  const text = String(rawText || '')
+    .replace(/\u0000/g, '')
+    .replace(/\r\n?/g, '\n')
+    .trim();
   if (!text) return '';
 
   const lines = text.split('\n');
@@ -256,6 +357,7 @@ export function renderCleanMarkdown(rawText) {
   let listType = null; // 'ul' | 'ol'
   let listItems = [];
   let paraLines = [];
+  let quoteLines = [];
 
   const flushPara = () => {
     if (!paraLines.length) return;
@@ -272,7 +374,27 @@ export function renderCleanMarkdown(rawText) {
     listType = null;
   };
 
-  for (const line of lines) {
+  const flushQuote = () => {
+    if (!quoteLines.length) return;
+    let start = 0;
+    let end = quoteLines.length;
+    while (start < end && !quoteLines[start].trim()) start++;
+    while (end > start && !quoteLines[end - 1].trim()) end--;
+    const slice = quoteLines.slice(start, end);
+    quoteLines = [];
+    if (!slice.length) return;
+    const html = slice.map((l) => renderInlineMd(escapeHtml(l.trim()))).join('<br />');
+    blocks.push(`<blockquote class="md-quote">${html}</blockquote>`);
+  };
+
+  const flushNonCode = () => {
+    flushPara();
+    flushList();
+    flushQuote();
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const trimmed = line.trim();
 
     if (trimmed.startsWith('```')) {
@@ -281,8 +403,7 @@ export function renderCleanMarkdown(rawText) {
         codeLines = [];
         inCode = false;
       } else {
-        flushPara();
-        flushList();
+        flushNonCode();
         inCode = true;
       }
       continue;
@@ -294,12 +415,78 @@ export function renderCleanMarkdown(rawText) {
     }
 
     if (!trimmed) {
-      flushPara();
-      flushList();
+      flushNonCode();
       continue;
     }
 
-    const headingM = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    // GFM Table: pipe-delimited header + alignment separator row + body rows
+    if (trimmed.includes('|') && i + 1 < lines.length) {
+      const headerCells = splitTableRow(trimmed);
+      const aligns =
+        headerCells.length >= 1 ? parseTableSeparator(lines[i + 1], headerCells.length) : null;
+      if (aligns) {
+        flushNonCode();
+        const bodyRows = [];
+        let j = i + 2;
+        while (j < lines.length) {
+          const bTrim = lines[j].trim();
+          if (
+            !bTrim ||
+            !bTrim.includes('|') ||
+            bTrim.startsWith('```') ||
+            /^#{1,4}\s+/.test(bTrim) ||
+            /^>\s?/.test(bTrim)
+          ) {
+            break;
+          }
+          bodyRows.push(splitTableRow(bTrim));
+          j++;
+        }
+        const alignAttr = (al) => (al ? ` style="text-align:${al}"` : '');
+        const headHtml = `<thead><tr>${headerCells
+          .map(
+            (cell, cIdx) =>
+              `<th${alignAttr(aligns[cIdx])}>${renderInlineMd(escapeHtml(cell))}</th>`,
+          )
+          .join('')}</tr></thead>`;
+        const bodyHtml = `<tbody>${bodyRows
+          .map(
+            (row) =>
+              `<tr>${headerCells
+                .map(
+                  (_, cIdx) =>
+                    `<td${alignAttr(aligns[cIdx])}>${renderInlineMd(escapeHtml(row[cIdx] ?? ''))}</td>`,
+                )
+                .join('')}</tr>`,
+          )
+          .join('')}</tbody>`;
+        blocks.push(
+          `<div class="md-table-wrap"><table class="md-table">${headHtml}${bodyHtml}</table></div>`,
+        );
+        i = j - 1;
+        continue;
+      }
+    }
+
+    // Blockquotes: consecutive `> ...` lines
+    const quoteM = line.match(/^\s*>\s?(.*)$/);
+    if (quoteM) {
+      flushPara();
+      flushList();
+      quoteLines.push(quoteM[1]);
+      continue;
+    }
+    flushQuote();
+
+    // Horizontal rules (check before unordered lists so `- - -` / `* * *` don't parse as list items)
+    if (isHorizontalRule(trimmed)) {
+      flushPara();
+      flushList();
+      blocks.push('<hr class="md-hr">');
+      continue;
+    }
+
+    const headingM = trimmed.match(/^(#{1,4})\s+(.+)$/);
     if (headingM) {
       flushPara();
       flushList();
@@ -333,8 +520,7 @@ export function renderCleanMarkdown(rawText) {
   if (inCode && codeLines.length) {
     blocks.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
   }
-  flushPara();
-  flushList();
+  flushNonCode();
 
   return blocks.join('');
 }
@@ -353,125 +539,611 @@ export function extractReadablePrompt(rawPrompt, fallbackTask = '', isResumed = 
   return raw;
 }
 
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function utf8ByteLength(str) {
+  const s = String(str || '');
+  if (!s) return 0;
+  if (utf8Encoder) return utf8Encoder.encode(s).length;
+  return s.length;
+}
+
+function extractOutputTail(output, maxLen = 240) {
+  const raw = String(output || '');
+  if (!raw) return '';
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i].trim();
+    if (trimmed) {
+      return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
+    }
+  }
+  return '';
+}
+
+function formatCommandPreview(cmd, maxLen = 240) {
+  const single = String(cmd || '').replace(/\s+/g, ' ').trim();
+  if (!single) return '';
+  if (single.length <= maxLen) return single;
+  const tailLen = Math.min(60, Math.floor((maxLen - 1) / 2));
+  return `${single.slice(0, maxLen - tailLen - 1)}…${single.slice(-tailLen)}`;
+}
+
+function normalizeCommentaryForCompare(text) {
+  return String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function commentaryMatchesFinalResponse(commentaryText, finalResponseText) {
+  const normFinal = normalizeCommentaryForCompare(finalResponseText);
+  const normComm = normalizeCommentaryForCompare(commentaryText);
+  if (!normFinal || !normComm) return false;
+  if (normComm === normFinal) return true;
+
+  const plainFinal = normalizeCommentaryForCompare(stripMarkdownInline(finalResponseText, 0));
+  const plainComm = normalizeCommentaryForCompare(stripMarkdownInline(commentaryText, 0));
+  if (plainComm && plainFinal && plainComm === plainFinal) return true;
+
+  // Legacy truncated `Response (N chars): <prefix>…` or `...`
+  if (/(?:…|\.{3})$/.test(normComm)) {
+    const prefix = normComm.replace(/(?:…|\.{3})$/, '').trim();
+    if (prefix.length >= 8 && (normFinal.startsWith(prefix) || plainFinal.startsWith(prefix))) {
+      return true;
+    }
+  }
+
+  // Backend truncated long agent_message (`... [truncated ...]`) vs full 40k turn.response
+  const truncMarkerIdx = normComm.search(/\s*\.\.\.\s*\[truncated\b/i);
+  if (truncMarkerIdx > 0) {
+    const headPrefix = normComm.slice(0, truncMarkerIdx).trim();
+    if (headPrefix.length >= 16 && normFinal.startsWith(headPrefix)) {
+      return true;
+    }
+  }
+
+  // Fallback for hard-capped long commentary matching head of longer turn.response
+  if (normComm.length >= 1000 && normFinal.length > normComm.length) {
+    const head = normComm.slice(0, normComm.length - 16).trim();
+    if (head.length >= 500 && normFinal.startsWith(head)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function deduplicateTrailingCommentary(steps, responseText) {
+  if (!responseText || !Array.isArray(steps) || steps.length === 0) return steps;
+  let lastCommIdx = -1;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    if (steps[i].kind === 'commentary') {
+      lastCommIdx = i;
+      break;
+    }
+  }
+  if (lastCommIdx < 0) return steps;
+  const candidate = steps[lastCommIdx];
+  if (commentaryMatchesFinalResponse(candidate.fullText || candidate.label || '', responseText)) {
+    return steps.filter((_, idx) => idx !== lastCommIdx);
+  }
+  return steps;
+}
+
+function parseCommandEventInfo(ev, raw) {
+  const isStructuredCmd =
+    ev?.itemType === 'command_execution' ||
+    ev?.type === 'command_execution' ||
+    (typeof ev?.command === 'string' && ev.command.trim().length > 0);
+  const startM = raw.match(/^Command started:\s*([\s\S]+)$/i);
+  const doneM = raw.match(/^Command done:\s*([\s\S]+?)(?:\s*\(exit\s+(-?\d+)\))?$/i);
+  if (!isStructuredCmd && !startM && !doneM) return null;
+
+  const rawCmdField = typeof ev?.command === 'string' && ev.command.trim() ? ev.command : '';
+  const rawCmdFromText = doneM ? doneM[1] : startM ? startM[1] : '';
+  const fullCmd = stripShellWrapper(rawCmdField || rawCmdFromText || raw);
+  const previewCmd = formatCommandPreview(fullCmd, 240);
+
+  let exitCode = null;
+  if (ev?.exitCode !== undefined && ev?.exitCode !== null && ev?.exitCode !== '') {
+    exitCode = Number(ev.exitCode);
+  } else if (ev?.exit_code !== undefined && ev?.exit_code !== null && ev?.exit_code !== '') {
+    exitCode = Number(ev.exit_code);
+  } else if (doneM && doneM[2] !== undefined) {
+    exitCode = Number(doneM[2]);
+  }
+  if (exitCode !== null && !Number.isFinite(exitCode)) exitCode = null;
+
+  const rawStatus = String(ev?.status || '').trim().toLowerCase();
+  const explicitlyRunning = rawStatus === 'in_progress' || rawStatus === 'running';
+  const explicitlyTerminal =
+    rawStatus === 'completed' ||
+    rawStatus === 'failed' ||
+    rawStatus === 'declined' ||
+    rawStatus === 'cancelled' ||
+    rawStatus === 'interrupted';
+  const isCompleted =
+    !explicitlyRunning &&
+    (explicitlyTerminal ||
+      ev?.type === 'item.completed' ||
+      Boolean(doneM) ||
+      exitCode !== null);
+
+  let status = 'running';
+  let ok = null;
+  let detail = '';
+  let interrupted = false;
+  if (isCompleted) {
+    if (rawStatus === 'interrupted' || rawStatus === 'cancelled') {
+      status = 'interrupted';
+      ok = false;
+      detail = 'interrupted';
+      interrupted = true;
+    } else if (rawStatus === 'failed' || rawStatus === 'declined') {
+      status = 'failed';
+      ok = false;
+      detail = exitCode !== null ? `exit ${exitCode}` : rawStatus;
+    } else {
+      const effExit = exitCode !== null ? exitCode : 0;
+      exitCode = effExit;
+      ok = effExit === 0;
+      status = ok ? 'completed' : 'failed';
+      detail = effExit === 0 ? 'exit 0' : `exit ${effExit}`;
+    }
+  }
+
+  const output =
+    typeof ev?.output === 'string'
+      ? ev.output
+      : typeof ev?.aggregated_output === 'string'
+        ? ev.aggregated_output
+        : '';
+  const outputTail =
+    typeof ev?.outputTail === 'string' && ev.outputTail
+      ? ev.outputTail
+      : extractOutputTail(output);
+  const rawBytes = Number(ev?.outputBytes);
+  const outputBytes =
+    Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : output ? utf8ByteLength(output) : 0;
+  const outputTruncated = Boolean(ev?.outputTruncated);
+
+  return {
+    fullCmd,
+    previewCmd,
+    exitCode,
+    status,
+    running: !isCompleted,
+    interrupted,
+    ok,
+    detail,
+    output,
+    outputTail,
+    outputBytes,
+    outputTruncated,
+  };
+}
+
+function parseMcpTarget(targetStr) {
+  const clean = String(targetStr || '').trim();
+  if (!clean) return { server: '', tool: '' };
+  const sepIdx = clean.search(/[./]/);
+  if (sepIdx > 0) {
+    return {
+      server: clean.slice(0, sepIdx).trim(),
+      tool: clean.slice(sepIdx + 1).trim(),
+    };
+  }
+  return { server: clean, tool: '' };
+}
+
 /**
- * Parse and deduplicate a worker's `recentEvents` slice into clean steps, thoughts, and active command.
+ * Parse and deduplicate a worker's events slice into chronological expandable steps,
+ * thoughts (backward-compatible), and active liveCommand.
  */
-export function parseEventsToSteps(events = [], isRunningTurn = false) {
+export function parseEventsToSteps(events = [], isRunningTurn = false, options = {}) {
+  const turnKey =
+    options && options.turnKey !== undefined && options.turnKey !== null
+      ? String(options.turnKey)
+      : '0';
   const steps = [];
   const thoughts = [];
-  const pendingCmds = []; // { rawKey, cmd, ts, stepIndex }
+  const pendingCmds = []; // { key, cmd, ts, stepIndex }
+  const stepIndexByItemKey = new Map(); // `${kind}:${itemId}` -> index in steps
+  let stepCounter = 0;
+
+  const makeStepKey = (kind, itemId) => {
+    const idx = stepCounter++;
+    return `${turnKey}:${itemId || `${kind}:${idx}`}`;
+  };
 
   for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue;
     const raw = String(ev?.text || '').trim();
-    if (!raw) continue;
+    const itemType = String(ev?.itemType || '').trim();
+    const evType = String(ev?.type || '').trim();
+    const itemId = ev?.itemId ? String(ev.itemId) : null;
     const ts = ev?.ts || '';
 
-    // Skip low-signal lifecycle chatter in structured steps
+    const hasStructuredPayload = Boolean(
+      itemType ||
+        evType === 'agent_message' ||
+        evType === 'command_execution' ||
+        evType === 'error' ||
+        evType === 'turn.failed' ||
+        (typeof ev?.command === 'string' && ev.command.trim()) ||
+        (typeof ev?.fullText === 'string' && ev.fullText.trim()) ||
+        (typeof ev?.agentMessage === 'string' && ev.agentMessage.trim()) ||
+        (Array.isArray(ev?.changes) && ev.changes.length > 0) ||
+        (Array.isArray(ev?.items) && ev.items.length > 0) ||
+        ev?.server ||
+        ev?.tool,
+    );
+    if (!raw && !hasStructuredPayload) continue;
+
+    // Skip low-signal lifecycle chatter in structured steps (do NOT skip agent_message / Response!)
     if (
+      evType === 'thread.started' ||
+      evType === 'turn.started' ||
+      evType === 'turn.completed' ||
+      evType === 'followup' ||
       raw.startsWith('Thread started') ||
       raw === 'Turn started' ||
       raw.startsWith('Turn completed') ||
-      raw.startsWith('Response (') ||
       raw.startsWith('Follow-up sent:')
     ) {
       continue;
     }
 
-    // Reasoning / thought snippet
-    const reasonM = raw.match(/^Reasoning:\s*(.+)$/i);
-    if (reasonM) {
-      const cleanThought = stripMarkdownInline(reasonM[1], 320);
+    // 1. Reasoning / thinking (chronological expandable step + backward-compat thoughts[])
+    const reasonM = raw.match(/^Reasoning:\s*([\s\S]+)$/i);
+    if (itemType === 'reasoning' || evType === 'reasoning' || reasonM) {
+      const fullText = String(
+        (typeof ev?.fullText === 'string' && ev.fullText.trim() ? ev.fullText : '') ||
+          (reasonM ? reasonM[1] : raw),
+      ).trim();
+      if (!fullText) continue;
+
+      const cleanThought = stripMarkdownInline(fullText, 320);
       if (cleanThought && thoughts[thoughts.length - 1] !== cleanThought) {
         thoughts.push(cleanThought);
       }
-      continue;
-    }
 
-    // Command started -> track for deduplication with Command done
-    const cmdStartM = raw.match(/^Command started:\s*([\s\S]+)$/i);
-    if (cmdStartM) {
-      const cleaned = stripShellWrapper(cmdStartM[1]);
-      const key = ev?.itemId ? `item:${ev.itemId}` : normalizeCommandKey(cleaned);
-      pendingCmds.push({
-        key,
-        cmd: cleaned,
-        ts,
-        stepIndex: steps.length,
-      });
-      steps.push({
-        kind: 'cmd',
-        label: `$ ${cleaned}`,
-        detail: '',
-        ok: isRunningTurn ? null : false,
-        ts,
-        _pending: true,
-        _cmd: cleaned,
-      });
-      continue;
-    }
-
-    // Command done -> merge into matching pending Command started row!
-    const cmdDoneM = raw.match(/^Command done:\s*([\s\S]+?)(?:\s*\(exit\s+(-?\d+)\))?$/i);
-    if (cmdDoneM) {
-      const cleaned = stripShellWrapper(cmdDoneM[1]);
-      const exitCode = cmdDoneM[2] !== undefined ? Number(cmdDoneM[2]) : 0;
-      const ok = exitCode === 0;
-      const key = ev?.itemId ? `item:${ev.itemId}` : normalizeCommandKey(cleaned);
-      const matchIdx = findMatchingPendingCmdIndex(pendingCmds, key);
-      if (matchIdx >= 0) {
-        const p = pendingCmds.splice(matchIdx, 1)[0];
-        const target = steps[p.stepIndex];
+      const preview = stripMarkdownInline(fullText, 160) || fullText.slice(0, 160);
+      const mapKey = itemId ? `reasoning:${itemId}` : null;
+      if (mapKey && stepIndexByItemKey.has(mapKey)) {
+        const target = steps[stepIndexByItemKey.get(mapKey)];
         if (target) {
-          target.label = `Ran ${cleaned}`;
-          target.detail = exitCode === 0 ? 'exit 0' : `exit ${exitCode}`;
-          target.ok = ok;
-          target._pending = false;
+          target.label = preview;
+          target.fullText = fullText;
+          target.expandable = Boolean(fullText.length > 0);
+          target.ts = target.ts || ts;
         }
       } else {
+        const stepIdx = steps.length;
         steps.push({
-          kind: 'cmd',
-          label: `Ran ${cleaned}`,
-          detail: exitCode === 0 ? 'exit 0' : `exit ${exitCode}`,
-          ok,
+          kind: 'reasoning',
+          stepKey: makeStepKey('reasoning', itemId),
+          itemId,
+          label: preview,
+          fullText,
+          expandable: Boolean(fullText.length > 0),
+          detail: '',
+          ok: true,
           ts,
-          _pending: false,
         });
+        if (mapKey) stepIndexByItemKey.set(mapKey, stepIdx);
       }
       continue;
     }
 
-    // File change
+    // 2. Intermediate / chronological agent_message commentary
+    const respM = raw.match(/^Response\s*\((\d+)\s*chars?\):\s*([\s\S]*)$/i);
+    if (evType === 'agent_message' || itemType === 'agent_message' || respM) {
+      const structuredText =
+        typeof ev?.fullText === 'string' && ev.fullText.trim()
+          ? ev.fullText.trim()
+          : typeof ev?.agentMessage === 'string' && ev.agentMessage.trim()
+            ? ev.agentMessage.trim()
+            : '';
+      const fullText = structuredText || (respM ? respM[2].trim() : raw);
+      if (!fullText) continue;
+
+      const preview = stripMarkdownInline(fullText, 160) || fullText.slice(0, 160);
+      const html = renderCleanMarkdown(fullText);
+      const mapKey = itemId ? `commentary:${itemId}` : null;
+      if (mapKey && stepIndexByItemKey.has(mapKey)) {
+        const target = steps[stepIndexByItemKey.get(mapKey)];
+        if (target) {
+          target.label = preview;
+          target.fullText = fullText;
+          target.html = html;
+          target.ts = target.ts || ts;
+        }
+      } else {
+        const stepIdx = steps.length;
+        steps.push({
+          kind: 'commentary',
+          stepKey: makeStepKey('commentary', itemId),
+          itemId,
+          label: preview,
+          fullText,
+          html,
+          detail: '',
+          ok: true,
+          ts,
+        });
+        if (mapKey) stepIndexByItemKey.set(mapKey, stepIdx);
+      }
+      continue;
+    }
+
+    // 3. Command execution (structured upserted OR paired legacy Command started/done)
+    const cmdInfo = parseCommandEventInfo(ev, raw);
+    if (cmdInfo) {
+      const key = itemId ? `item:${itemId}` : normalizeCommandKey(cmdInfo.previewCmd);
+      const mapKey = itemId ? `cmd:${itemId}` : null;
+
+      if (cmdInfo.running) {
+        const existingPendingIdx = findMatchingPendingCmdIndex(pendingCmds, key);
+        if (existingPendingIdx >= 0) {
+          const p = pendingCmds[existingPendingIdx];
+          const target = steps[p.stepIndex];
+          if (target) {
+            if (cmdInfo.fullCmd) {
+              target.command = cmdInfo.fullCmd;
+              target.label = `$ ${cmdInfo.previewCmd}`;
+              p.cmd = cmdInfo.fullCmd;
+            }
+            if (cmdInfo.output) target.output = cmdInfo.output;
+            if (cmdInfo.outputTail) target.outputTail = cmdInfo.outputTail;
+            if (cmdInfo.outputBytes > 0) target.outputBytes = cmdInfo.outputBytes;
+            target.outputTruncated = target.outputTruncated || cmdInfo.outputTruncated;
+            target.ts = target.ts || ts;
+          }
+        } else {
+          const stepIdx = steps.length;
+          pendingCmds.push({
+            key,
+            cmd: cmdInfo.fullCmd,
+            ts,
+            stepIndex: stepIdx,
+          });
+          steps.push({
+            kind: 'cmd',
+            stepKey: makeStepKey('cmd', itemId),
+            itemId,
+            label: `$ ${cmdInfo.previewCmd}`,
+            command: cmdInfo.fullCmd,
+            output: cmdInfo.output,
+            outputTail: cmdInfo.outputTail,
+            outputBytes: cmdInfo.outputBytes,
+            outputTruncated: cmdInfo.outputTruncated,
+            exitCode: null,
+            status: 'running',
+            running: true,
+            detail: '',
+            ok: isRunningTurn ? null : false,
+            ts,
+          });
+          if (mapKey) stepIndexByItemKey.set(mapKey, stepIdx);
+        }
+      } else {
+        const matchIdx = findMatchingPendingCmdIndex(pendingCmds, key);
+        const existingStepIdx =
+          matchIdx >= 0
+            ? pendingCmds.splice(matchIdx, 1)[0].stepIndex
+            : mapKey && stepIndexByItemKey.has(mapKey)
+              ? stepIndexByItemKey.get(mapKey)
+              : -1;
+        const label = cmdInfo.interrupted
+          ? `$ ${cmdInfo.previewCmd}`
+          : `Ran ${cmdInfo.previewCmd}`;
+        if (existingStepIdx >= 0 && steps[existingStepIdx]) {
+          const target = steps[existingStepIdx];
+          target.label = label;
+          target.command = cmdInfo.fullCmd || target.command;
+          target.output = cmdInfo.output || target.output || '';
+          target.outputTail = cmdInfo.outputTail || target.outputTail || '';
+          target.outputBytes = cmdInfo.outputBytes || target.outputBytes || 0;
+          target.outputTruncated = Boolean(cmdInfo.outputTruncated || target.outputTruncated);
+          target.exitCode = cmdInfo.exitCode;
+          target.status = cmdInfo.status;
+          target.running = false;
+          target.detail = cmdInfo.detail;
+          target.ok = cmdInfo.ok;
+          if (cmdInfo.interrupted) {
+            target.interrupted = true;
+            target.level = 'warn';
+          }
+          target.ts = target.ts || ts;
+        } else {
+          const stepIdx = steps.length;
+          const stepObj = {
+            kind: 'cmd',
+            stepKey: makeStepKey('cmd', itemId),
+            itemId,
+            label,
+            command: cmdInfo.fullCmd,
+            output: cmdInfo.output,
+            outputTail: cmdInfo.outputTail,
+            outputBytes: cmdInfo.outputBytes,
+            outputTruncated: cmdInfo.outputTruncated,
+            exitCode: cmdInfo.exitCode,
+            status: cmdInfo.status,
+            running: false,
+            detail: cmdInfo.detail,
+            ok: cmdInfo.ok,
+            ts,
+          };
+          if (cmdInfo.interrupted) {
+            stepObj.interrupted = true;
+            stepObj.level = 'warn';
+          }
+          steps.push(stepObj);
+          if (mapKey) stepIndexByItemKey.set(mapKey, stepIdx);
+        }
+      }
+      continue;
+    }
+
+    // 4. File change (`file_change` -> kind: 'file')
     const fileM = raw.match(/^File change\s*\(([^)]*)\):\s*(.+)$/i);
-    if (fileM) {
-      steps.push({
-        kind: 'edit',
-        label: `Edited ${fileM[2]}`,
-        detail: fileM[1] || '',
-        ok: fileM[1] !== 'failed',
-        ts,
-      });
+    const editedM = raw.match(/^Edited(?::|\s+)\s*(.+)$/i);
+    if (itemType === 'file_change' || evType === 'file_change' || fileM || editedM) {
+      const changes = Array.isArray(ev?.changes)
+        ? ev.changes
+            .map((c) => ({
+              path: String(c?.path || '').trim(),
+              kind: String(c?.kind || 'update').trim() || 'update',
+            }))
+            .filter((c) => c.path)
+        : [];
+      const statusText = String(ev?.status || (fileM ? fileM[1] : '') || '').trim();
+      const label = fileM
+        ? `Edited ${fileM[2]}`
+        : editedM
+          ? `Edited ${editedM[1]}`
+          : changes.length > 0
+            ? `Edited ${changes.map((c) => c.path).join(', ')}`
+            : raw || 'Edited files';
+      const ok = !/fail/i.test(statusText);
+      const mapKey = itemId ? `file:${itemId}` : null;
+      if (mapKey && stepIndexByItemKey.has(mapKey)) {
+        const target = steps[stepIndexByItemKey.get(mapKey)];
+        if (target) {
+          target.label = label;
+          target.changes = changes.length > 0 ? changes : target.changes;
+          target.detail = statusText;
+          target.ok = ok;
+          target.ts = target.ts || ts;
+        }
+      } else {
+        const stepIdx = steps.length;
+        steps.push({
+          kind: 'file',
+          stepKey: makeStepKey('file', itemId),
+          itemId,
+          label,
+          changes,
+          detail: statusText,
+          ok,
+          ts,
+        });
+        if (mapKey) stepIndexByItemKey.set(mapKey, stepIdx);
+      }
       continue;
     }
 
-    // MCP tool call
-    const mcpM = raw.match(/^MCP\s+([^:]+):\s*(.+)$/i);
-    if (mcpM) {
-      steps.push({
-        kind: 'read',
-        label: `MCP ${mcpM[1]}`,
-        detail: mcpM[2],
-        ok: !/fail|error/i.test(mcpM[2]),
-        ts,
-      });
+    // 5. MCP tool call (`mcp_tool_call` -> kind: 'mcp')
+    const mcpSpaceM = raw.match(/^MCP\s+([^:]+):\s*(.+)$/i);
+    const mcpColonM = raw.match(/^MCP:\s*([^\s(]+)(?:\s*\(([^)]+)\))?(?:\s*[-–:]\s*(.+))?$/i);
+    if (itemType === 'mcp_tool_call' || evType === 'mcp_tool_call' || mcpSpaceM || mcpColonM) {
+      const parsedFromText = mcpSpaceM
+        ? parseMcpTarget(mcpSpaceM[1])
+        : mcpColonM
+          ? parseMcpTarget(mcpColonM[1])
+          : { server: '', tool: '' };
+      const server = String(ev?.server || parsedFromText.server || '').trim();
+      const tool = String(ev?.tool || parsedFromText.tool || '').trim();
+      const status = String(
+        ev?.status || (mcpSpaceM ? mcpSpaceM[2] : mcpColonM ? mcpColonM[2] : '') || 'completed',
+      ).trim();
+      const error =
+        typeof ev?.error === 'string'
+          ? ev.error.trim()
+          : ev?.error && typeof ev.error.message === 'string'
+            ? ev.error.message.trim()
+            : '';
+      const ok = !error && !/fail|error/i.test(status);
+      const targetName = server && tool ? `${server}.${tool}` : server || tool;
+      const label = targetName ? `MCP ${targetName}` : stripMarkdownInline(raw, 160) || 'MCP tool';
+      const detail = error || status;
+      const mapKey = itemId ? `mcp:${itemId}` : null;
+      if (mapKey && stepIndexByItemKey.has(mapKey)) {
+        const target = steps[stepIndexByItemKey.get(mapKey)];
+        if (target) {
+          target.label = label;
+          target.server = server;
+          target.tool = tool;
+          target.status = status;
+          target.error = error;
+          target.detail = detail;
+          target.ok = ok;
+          target.ts = target.ts || ts;
+        }
+      } else {
+        const stepIdx = steps.length;
+        steps.push({
+          kind: 'mcp',
+          stepKey: makeStepKey('mcp', itemId),
+          itemId,
+          label,
+          server,
+          tool,
+          status,
+          error,
+          detail,
+          ok,
+          ts,
+        });
+        if (mapKey) stepIndexByItemKey.set(mapKey, stepIdx);
+      }
       continue;
     }
 
-    // Web search
+    // 6. Todo / checklist (`todo_list` -> kind: 'plan')
+    if (
+      itemType === 'todo_list' ||
+      evType === 'todo_list' ||
+      /^Checklist\b/i.test(raw) ||
+      /^Plan progress:/i.test(raw)
+    ) {
+      const items = Array.isArray(ev?.items)
+        ? ev.items
+            .map((it) => ({
+              text: String(it?.text || '').trim(),
+              completed: Boolean(it?.completed),
+            }))
+            .filter((it) => it.text)
+        : [];
+      const doneCount = items.filter((it) => it.completed).length;
+      const label = raw
+        ? stripMarkdownInline(raw, 160)
+        : `Checklist (${doneCount}/${items.length})`;
+      const mapKey = itemId ? `plan:${itemId}` : null;
+      if (mapKey && stepIndexByItemKey.has(mapKey)) {
+        const target = steps[stepIndexByItemKey.get(mapKey)];
+        if (target) {
+          target.label = label;
+          target.items = items;
+          target.ts = target.ts || ts;
+        }
+      } else {
+        const stepIdx = steps.length;
+        steps.push({
+          kind: 'plan',
+          stepKey: makeStepKey('plan', itemId),
+          itemId,
+          label,
+          items,
+          detail: '',
+          ok: true,
+          ts,
+        });
+        if (mapKey) stepIndexByItemKey.set(mapKey, stepIdx);
+      }
+      continue;
+    }
+
+    // 7. Web search
     const searchM = raw.match(/^Web search:\s*(.+)$/i);
-    if (searchM) {
+    if (itemType === 'web_search' || searchM) {
+      const query = searchM ? searchM[1] : String(ev?.query || raw);
       steps.push({
         kind: 'read',
-        label: `Search: ${searchM[1]}`,
+        stepKey: makeStepKey('read', itemId),
+        itemId,
+        label: `Search: ${query}`,
         detail: '',
         ok: true,
         ts,
@@ -479,14 +1151,20 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
       continue;
     }
 
-    // Runtime Notice (non-fatal amber/warn card — NOT an error state; preserve original newlines & indentation)
+    // 8. Runtime Notice (non-fatal amber/warn card — NOT an error state; preserve original newlines & indentation)
     const noticeM = raw.match(/^Notice:[ \t]*([\s\S]+)$/i);
-    if (noticeM) {
-      const body = noticeM[1].replace(/\r\n?/g, '\n').trimEnd();
+    if (noticeM || (itemType === 'error' && raw)) {
+      const body = (noticeM ? noticeM[1] : raw).replace(/\r\n?/g, '\n').trimEnd();
       if (body.trim()) {
-        const fullNoticeText = body.startsWith('\n') ? `Notice:${body}` : `Notice: ${body}`;
+        const fullNoticeText = noticeM
+          ? body.startsWith('\n')
+            ? `Notice:${body}`
+            : `Notice: ${body}`
+          : `Notice: ${body}`;
         steps.push({
           kind: 'notice',
+          stepKey: makeStepKey('notice', itemId),
+          itemId,
           level: 'warn',
           label: fullNoticeText,
           fullText: fullNoticeText,
@@ -498,17 +1176,18 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
       continue;
     }
 
-    // Error events (deduplicated by normalized error body within the stream)
+    // 9. Error events (deduplicated by normalized error body within the stream)
     const isErr =
-      ev?.type === 'error' ||
-      ev?.type === 'turn.failed' ||
+      evType === 'error' ||
+      evType === 'turn.failed' ||
       /^(Error|Execution error|Turn failed):/i.test(raw);
     if (isErr) {
-      const normalizedError = normalizeErrorMessage(raw);
+      const errText = raw || String(ev?.error || 'Error');
+      const normalizedError = normalizeErrorMessage(errText);
       const existingErr = steps.find(
         (s) =>
           s.kind === 'error' &&
-          errorBodiesMatch(s.normalizedError || s.fullText || s.label, normalizedError || raw),
+          errorBodiesMatch(s.normalizedError || s.fullText || s.label, normalizedError || errText),
       );
       if (existingErr) {
         const prevBody = existingErr.normalizedError || '';
@@ -516,17 +1195,19 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
           normalizedError.length > prevBody.length &&
           !/(?:…|\.{3})\s*$/.test(normalizedError)
         ) {
-          existingErr.label = stripMarkdownInline(raw, 160);
-          existingErr.fullText = raw;
+          existingErr.label = stripMarkdownInline(errText, 160);
+          existingErr.fullText = errText;
           existingErr.normalizedError = normalizedError;
           existingErr.ts = ts || existingErr.ts;
         }
       } else {
         steps.push({
           kind: 'error',
+          stepKey: makeStepKey('error', itemId),
+          itemId,
           level: 'error',
-          label: stripMarkdownInline(raw, 160),
-          fullText: raw,
+          label: stripMarkdownInline(errText, 160),
+          fullText: errText,
           normalizedError,
           detail: '',
           ok: false,
@@ -535,43 +1216,35 @@ export function parseEventsToSteps(events = [], isRunningTurn = false) {
       }
       continue;
     }
-
-    // Checklist update
-    if (raw.startsWith('Checklist')) {
-      steps.push({
-        kind: 'read',
-        label: stripMarkdownInline(raw, 160),
-        detail: '',
-        ok: true,
-        ts,
-      });
-    }
   }
 
   let liveCommand = null;
   if (isRunningTurn && pendingCmds.length > 0) {
     const lastPending = pendingCmds[pendingCmds.length - 1];
+    const target = steps[lastPending.stepIndex];
     liveCommand = {
       cmd: lastPending.cmd,
       ts: lastPending.ts,
+      outputTail: target?.outputTail || '',
     };
   } else if (!isRunningTurn && pendingCmds.length > 0) {
     // Preserve unfinished/interrupted commands on settled turns instead of dropping them
     for (const p of pendingCmds) {
       const target = steps[p.stepIndex];
-      if (target && target._pending) {
-        target.label = `$ ${p.cmd}`;
+      if (target && target.running) {
+        target.label = `$ ${formatCommandPreview(p.cmd, 240)}`;
         target.detail = 'interrupted';
+        target.status = 'interrupted';
+        target.running = false;
         target.ok = false;
         target.level = 'warn';
         target.interrupted = true;
-        target._pending = false;
       }
     }
   }
 
   return {
-    steps: steps.filter((s) => !s._pending),
+    steps,
     thoughts,
     liveCommand,
   };
@@ -657,7 +1330,11 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale, options = {}
   for (let i = 0; i < turns.length; i++) {
     const tr = turns[i];
     const isLast = i === turns.length - 1 && !hasActiveTurn;
-    const { steps, thoughts } = parseEventsToSteps(buckets[i], false);
+    const turnIdx = tr.turnIndex || i + 1;
+    const turnEvents =
+      Array.isArray(tr.events) && tr.events.length > 0 ? tr.events : buckets[i];
+    const turnKey = `${worker.name}:t${turnIdx}`;
+    const { steps, thoughts } = parseEventsToSteps(turnEvents, false, { turnKey });
     const durTxt = formatDurationMs(tr.durationMs || st?.lastDurationMs || 0);
     const turnStatus = tr.status || (tr.error ? 'failed' : 'completed');
 
@@ -669,11 +1346,15 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale, options = {}
     }
 
     const shortTid = st?.threadId ? `${st.threadId.slice(0, 12)}…` : '—';
+    const responseText = tr.response || (isLast ? st?.lastMessage : '') || '';
     const errorBanner =
       tr.error || (isLast && effStatus === 'failed' ? st?.error || st?.lastError : '') || '';
-    const filteredSteps = filterDuplicateErrorSteps(steps, errorBanner);
+    const filteredSteps = deduplicateTrailingCommentary(
+      filterDuplicateErrorSteps(steps, errorBanner),
+      responseText,
+    );
     out.push({
-      id: `${plan.id}:${worker.name}:t${tr.turnIndex || i + 1}`,
+      id: `${plan.id}:${worker.name}:t${turnIdx}`,
       status: turnStatus,
       ts: tr.ts || tr.completedAt || '',
       senderLabel: tr.resumed ? t(locale, 'feedSenderFollowup') : t(locale, 'feedSenderDispatch'),
@@ -690,7 +1371,7 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale, options = {}
         isLast && (effStatus === 'cancelled' || effStatus === 'interrupted')
           ? buildInterruptedBanner(shortTid)
           : '',
-      markdownHtml: renderCleanMarkdown(tr.response || (isLast ? st?.lastMessage : '') || ''),
+      markdownHtml: renderCleanMarkdown(responseText),
     });
   }
 
@@ -698,7 +1379,13 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale, options = {}
   if (hasActiveTurn || turns.length === 0) {
     const bucketIdx = hasActiveTurn ? turns.length : 0;
     const turnEvents = buckets[bucketIdx] || [];
-    const { steps, thoughts, liveCommand: parsedLiveCmd } = parseEventsToSteps(turnEvents, hasActiveTurn);
+    const activeTurnIdx = turns.length + 1;
+    const turnKey = `${worker.name}:t${activeTurnIdx}`;
+    const { steps, thoughts, liveCommand: parsedLiveCmd } = parseEventsToSteps(
+      turnEvents,
+      hasActiveTurn,
+      { turnKey },
+    );
 
     let liveCommand = parsedLiveCmd;
     if (hasActiveTurn && !liveCommand && st?.currentActivity && /^Running:\s*/i.test(st.currentActivity)) {
@@ -719,13 +1406,17 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale, options = {}
     const startMs = Date.parse(turnEvents[0]?.ts || st?.updatedAt || plan?.launchedAt || '') || Date.now();
     const liveDurTxt = formatDurationMs(Math.max(1000, Date.now() - startMs));
     const shortTid = st?.threadId ? `${st.threadId.slice(0, 12)}…` : '—';
+    const responseText = st?.lastMessage || '';
     const errorBanner =
       !hasActiveTurn && effStatus === 'failed' ? st?.error || st?.lastError || '' : '';
-    const filteredSteps = filterDuplicateErrorSteps(steps, errorBanner);
+    const filteredSteps = deduplicateTrailingCommentary(
+      filterDuplicateErrorSteps(steps, errorBanner),
+      responseText,
+    );
     const liveTurnStatus = isRunning ? 'running' : isStopping ? 'stopping' : effStatus;
 
     out.push({
-      id: `${plan.id}:${worker.name}:live${turns.length + 1}`,
+      id: `${plan.id}:${worker.name}:live${activeTurnIdx}`,
       status: liveTurnStatus,
       ts: turnEvents[0]?.ts || st?.updatedAt || plan?.launchedAt || '',
       senderLabel: isFollowup ? t(locale, 'feedSenderFollowup') : t(locale, 'feedSenderDispatch'),
@@ -752,7 +1443,7 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale, options = {}
         !hasActiveTurn && (effStatus === 'cancelled' || effStatus === 'interrupted')
           ? buildInterruptedBanner(shortTid)
           : '',
-      markdownHtml: renderCleanMarkdown(st?.lastMessage || ''),
+      markdownHtml: renderCleanMarkdown(responseText),
     });
   }
 
@@ -766,7 +1457,13 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
   const rows = [];
   for (const w of targetWorkers) {
     const st = workerStates.find((x) => x.workerName === w.name);
-    const events = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
+    const recent = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
+    const events =
+      recent.length > 0
+        ? recent
+        : Array.isArray(st?.turns)
+          ? st.turns.flatMap((tr) => (Array.isArray(tr?.events) ? tr.events : []))
+          : [];
     const isActive = st?.status === 'running' || st?.status === 'stopping';
     const pendingCmds = [];
     let turnFailEntries = [];
@@ -785,66 +1482,132 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
+      if (!ev || typeof ev !== 'object') continue;
       const raw = String(ev?.text || '').trim();
-      if (!raw) continue;
+      const itemType = String(ev?.itemType || '').trim();
+      const evType = String(ev?.type || '').trim();
+      const hasStructured = Boolean(
+        itemType ||
+          evType === 'agent_message' ||
+          evType === 'command_execution' ||
+          evType === 'error' ||
+          evType === 'turn.failed' ||
+          (typeof ev?.command === 'string' && ev.command.trim()) ||
+          (typeof ev?.fullText === 'string' && ev.fullText.trim()) ||
+          (typeof ev?.agentMessage === 'string' && ev.agentMessage.trim()),
+      );
+      if (!raw && !hasStructured) continue;
       const ts = ev?.ts || '';
       const tsMs = Date.parse(ts) || 0;
 
-      if (raw === 'Turn started' || raw.startsWith('Follow-up sent:') || ev?.type === 'followup') {
+      if (raw === 'Turn started' || raw.startsWith('Follow-up sent:') || evType === 'followup') {
         markPendingCmdsInterrupted('interrupted');
         turnFailEntries = [];
       }
 
-      const startM = raw.match(/^Command started:\s*([\s\S]+)$/i);
-      if (startM) {
-        const cleaned = stripShellWrapper(startM[1]);
+      const cmdInfo = parseCommandEventInfo(ev, raw);
+      if (cmdInfo) {
+        const cleaned = cmdInfo.previewCmd;
         const key = ev?.itemId ? `item:${ev.itemId}` : normalizeCommandKey(cleaned);
-        const entry = {
-          key: `${w.name}:${i}:${ts}`,
-          workerName: w.name,
-          ts,
-          tsMs,
-          seq: i,
-          text: `$ ${cleaned}`,
-          status: 'running',
-          badge: '●',
-        };
-        pendingCmds.push({ key, cmd: cleaned, entry });
-        rows.push(entry);
+        if (cmdInfo.running) {
+          const matchIdx = findMatchingPendingCmdIndex(pendingCmds, key);
+          if (matchIdx >= 0) {
+            const existing = pendingCmds[matchIdx].entry;
+            existing.text = `$ ${cleaned}`;
+            existing.ts = ts || existing.ts;
+            existing.tsMs = tsMs || existing.tsMs;
+          } else {
+            const entry = {
+              key: `${w.name}:${i}:${ts}`,
+              workerName: w.name,
+              ts,
+              tsMs,
+              seq: i,
+              text: `$ ${cleaned}`,
+              status: 'running',
+              badge: '●',
+            };
+            pendingCmds.push({ key, cmd: cleaned, entry });
+            rows.push(entry);
+          }
+        } else {
+          const matchIdx = findMatchingPendingCmdIndex(pendingCmds, key);
+          const status = cmdInfo.interrupted ? 'warn' : cmdInfo.ok ? 'ok' : 'fail';
+          const badge = cmdInfo.interrupted
+            ? '■'
+            : cmdInfo.ok
+              ? '✓'
+              : cmdInfo.exitCode !== null
+                ? `✕ ${cmdInfo.exitCode}`
+                : '✕';
+          const text = cmdInfo.interrupted ? `$ ${cleaned} (interrupted)` : `Ran ${cleaned}`;
+          if (matchIdx >= 0) {
+            const existing = pendingCmds.splice(matchIdx, 1)[0].entry;
+            existing.text = text;
+            existing.status = status;
+            existing.badge = badge;
+            if (cmdInfo.interrupted) existing.interrupted = true;
+            existing.ts = ts || existing.ts;
+            existing.tsMs = tsMs || existing.tsMs;
+          } else {
+            const entry = {
+              key: `${w.name}:${i}:${ts}`,
+              workerName: w.name,
+              ts,
+              tsMs,
+              seq: i,
+              text,
+              status,
+              badge,
+            };
+            if (cmdInfo.interrupted) entry.interrupted = true;
+            rows.push(entry);
+          }
+        }
         continue;
       }
 
-      const doneM = raw.match(/^Command done:\s*([\s\S]+?)(?:\s*\(exit\s+(-?\d+)\))?$/i);
-      if (doneM) {
-        const cleaned = stripShellWrapper(doneM[1]);
-        const exitCode = doneM[2] !== undefined ? Number(doneM[2]) : 0;
-        const key = ev?.itemId ? `item:${ev.itemId}` : normalizeCommandKey(cleaned);
-        const matchIdx = findMatchingPendingCmdIndex(pendingCmds, key);
-        if (matchIdx >= 0) {
-          const existing = pendingCmds.splice(matchIdx, 1)[0].entry;
-          existing.text = `Ran ${cleaned}`;
-          existing.status = exitCode === 0 ? 'ok' : 'fail';
-          existing.badge = exitCode === 0 ? '✓' : `✕ ${exitCode}`;
-          existing.ts = ts || existing.ts;
-          existing.tsMs = tsMs || existing.tsMs;
-        } else {
+      if (evType === 'agent_message' || itemType === 'agent_message') {
+        const previewSource = raw || ev?.fullText || ev?.agentMessage || '';
+        const text = cleanActivityLine(previewSource, 280);
+        if (text) {
           rows.push({
             key: `${w.name}:${i}:${ts}`,
             workerName: w.name,
             ts,
             tsMs,
             seq: i,
-            text: `Ran ${cleaned}`,
-            status: exitCode === 0 ? 'ok' : 'fail',
-            badge: exitCode === 0 ? '✓' : `✕ ${exitCode}`,
+            text,
+            status: 'info',
+            badge: '·',
           });
         }
         continue;
       }
 
-      const isNotice = /^Notice:/i.test(raw);
+      if (itemType === 'reasoning' || evType === 'reasoning') {
+        const previewSource = raw || (ev?.fullText ? `Reasoning: ${ev.fullText}` : '');
+        const text = cleanActivityLine(previewSource, 280);
+        if (text) {
+          rows.push({
+            key: `${w.name}:${i}:${ts}`,
+            workerName: w.name,
+            ts,
+            tsMs,
+            seq: i,
+            text,
+            status: 'info',
+            badge: '·',
+          });
+        }
+        continue;
+      }
+
+      const isNotice = /^Notice:/i.test(raw) || (itemType === 'error' && Boolean(raw));
       if (isNotice) {
-        const fullNoticeText = raw.replace(/\r\n?/g, '\n').trimEnd();
+        const fullNoticeText = /^Notice:/i.test(raw)
+          ? raw.replace(/\r\n?/g, '\n').trimEnd()
+          : `Notice: ${raw.replace(/\r\n?/g, '\n').trimEnd()}`;
         rows.push({
           key: `${w.name}:${i}:${ts}`,
           workerName: w.name,
@@ -859,18 +1622,19 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
       }
 
       const isFail =
-        ev.type === 'error' || ev.type === 'turn.failed' || /^(Error|Execution error|Turn failed):/i.test(raw);
+        evType === 'error' || evType === 'turn.failed' || /^(Error|Execution error|Turn failed):/i.test(raw);
       if (isFail) {
-        const normalizedErr = normalizeErrorMessage(raw);
+        const errText = raw || String(ev?.error || 'Error');
+        const normalizedErr = normalizeErrorMessage(errText);
         const existingFail = turnFailEntries.find((entry) =>
-          errorBodiesMatch(entry._normalizedErr || entry.text, normalizedErr || raw),
+          errorBodiesMatch(entry._normalizedErr || entry.text, normalizedErr || errText),
         );
         if (existingFail) {
           if (
             normalizedErr.length > (existingFail._normalizedErr || '').length &&
             !/(?:…|\.{3})\s*$/.test(normalizedErr)
           ) {
-            existingFail.text = cleanActivityLine(raw, 280);
+            existingFail.text = cleanActivityLine(errText, 280);
             existingFail._normalizedErr = normalizedErr;
             existingFail.ts = ts || existingFail.ts;
             existingFail.tsMs = tsMs || existingFail.tsMs;
@@ -883,7 +1647,7 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
           ts,
           tsMs,
           seq: i,
-          text: cleanActivityLine(raw, 280),
+          text: cleanActivityLine(errText, 280),
           status: 'fail',
           badge: '✕',
           _normalizedErr: normalizedErr,
@@ -893,14 +1657,16 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
         continue;
       }
 
-      const isDone = ev.type === 'turn.completed' || raw.startsWith('Turn completed');
+      const isDone = evType === 'turn.completed' || raw.startsWith('Turn completed');
+      const lineText = cleanActivityLine(raw || ev?.fullText || '', 280);
+      if (!lineText) continue;
       rows.push({
         key: `${w.name}:${i}:${ts}`,
         workerName: w.name,
         ts,
         tsMs,
         seq: i,
-        text: cleanActivityLine(raw, 280),
+        text: lineText,
         status: isDone ? 'ok' : 'info',
         badge: isDone ? '✓' : '·',
       });

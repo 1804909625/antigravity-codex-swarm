@@ -15,9 +15,21 @@ import {
   isWorkerWorkingDirResumable,
 } from './store.mjs';
 
-const MAX_RECENT_EVENTS = 50;
-const MAX_TURN_TEXT_CHARS = 12000;
-const DISK_FLUSH_THROTTLE_MS = 250;
+export const MAX_RECENT_EVENTS = 200;
+export const MAX_TURN_EVENTS = 200;
+export const MAX_TURN_TEXT_CHARS = 40_000;
+export const MAX_AGENT_MESSAGE_EVENT_CHARS = 12_000;
+export const MAX_REASONING_EVENT_CHARS = 12_000;
+export const MAX_COMMAND_CHARS = 2_000;
+export const MAX_COMMAND_OUTPUT_CHARS = 8_000;
+const MAX_COMMAND_OUTPUT_HEAD_CHARS = 2_000;
+const MAX_COMMAND_OUTPUT_TAIL_CHARS = 5_800;
+const MAX_COMMAND_OUTPUT_TAIL_LINE_CHARS = 240;
+const MAX_FILE_CHANGES_PER_EVENT = 100;
+const MAX_TODO_ITEMS_PER_EVENT = 100;
+const MAX_TODO_ITEM_TEXT_CHARS = 240;
+export const MAX_TURN_EVENTS_PAYLOAD_BYTES = 180 * 1024;
+const DISK_FLUSH_THROTTLE_MS = 350;
 const DEFAULT_WAIT_TIMEOUT_SEC = 45;
 const MAX_WAIT_TIMEOUT_SEC = 45;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
@@ -31,6 +43,114 @@ function truncateTurnText(text, maxChars = MAX_TURN_TEXT_CHARS) {
   const str = String(text ?? '');
   if (str.length <= maxChars) return str;
   return `${str.slice(0, maxChars)}\n...[truncated ${str.length - maxChars} chars]`;
+}
+
+function truncateMiddleOutput(rawOutput, maxChars = MAX_COMMAND_OUTPUT_CHARS) {
+  const str = String(rawOutput ?? '');
+  const outputBytes = Buffer.byteLength(str, 'utf8');
+  if (str.length <= maxChars) {
+    return { output: str, outputBytes, outputTruncated: false };
+  }
+  const headLen = Math.min(
+    MAX_COMMAND_OUTPUT_HEAD_CHARS,
+    Math.floor(maxChars * 0.25),
+  );
+  const tailLen = Math.min(
+    MAX_COMMAND_OUTPUT_TAIL_CHARS,
+    Math.max(0, maxChars - headLen - 64),
+  );
+  const head = str.slice(0, headLen);
+  const tail = tailLen > 0 ? str.slice(str.length - tailLen) : '';
+  const dropped = str.slice(headLen, Math.max(headLen, str.length - tailLen));
+  const droppedBytes = Buffer.byteLength(dropped, 'utf8');
+  return {
+    output: `${head}\n... [truncated ${droppedBytes} bytes] ...\n${tail}`,
+    outputBytes,
+    outputTruncated: true,
+  };
+}
+
+function extractOutputTail(rawOutput, maxChars = MAX_COMMAND_OUTPUT_TAIL_LINE_CHARS) {
+  const str = String(rawOutput ?? '');
+  if (!str) return '';
+  let end = str.length;
+  while (end > 0) {
+    let start = end - 1;
+    while (start >= 0 && str[start] !== '\n' && str[start] !== '\r') {
+      start--;
+    }
+    const line = str.slice(start + 1, end).trim();
+    if (line) {
+      return line.length <= maxChars
+        ? line
+        : `${line.slice(0, Math.max(0, maxChars - 1))}…`;
+    }
+    end = start;
+  }
+  return '';
+}
+
+function eventPayloadBytes(ev) {
+  if (!ev || typeof ev !== 'object') return 0;
+  let bytes = 0;
+  if (typeof ev.output === 'string' && ev.output.length > 0) {
+    bytes += Buffer.byteLength(ev.output, 'utf8');
+  }
+  if (typeof ev.fullText === 'string' && ev.fullText.length > 0) {
+    bytes += Buffer.byteLength(ev.fullText, 'utf8');
+  }
+  return bytes;
+}
+
+/**
+ * Enforce a ~180 KB byte budget across persisted `output` / `fullText` payloads
+ * in an event list, trimming the oldest large `output` payloads first while
+ * keeping all event metadata intact so JSON stays fast and bounded.
+ */
+export function trimEventsToByteBudget(
+  events,
+  maxBytes = MAX_TURN_EVENTS_PAYLOAD_BYTES,
+) {
+  if (!Array.isArray(events) || events.length === 0) return [];
+  let totalBytes = 0;
+  for (const ev of events) {
+    totalBytes += eventPayloadBytes(ev);
+  }
+  if (totalBytes <= maxBytes) return events;
+
+  const copy = events.map((ev) => (ev && typeof ev === 'object' ? { ...ev } : ev));
+
+  // Pass 1: trim oldest large `output` payloads first while keeping metadata intact
+  for (let i = 0; i < copy.length && totalBytes > maxBytes; i++) {
+    const ev = copy[i];
+    if (!ev || typeof ev.output !== 'string' || ev.output.length <= 256) continue;
+    const before = Buffer.byteLength(ev.output, 'utf8');
+    const origBytes = Number.isFinite(Number(ev.outputBytes))
+      ? Number(ev.outputBytes)
+      : before;
+    const trimmed = `... [output trimmed to stay within turn history budget (${origBytes} bytes original)]`;
+    const after = Buffer.byteLength(trimmed, 'utf8');
+    if (after < before) {
+      ev.output = trimmed;
+      ev.outputTruncated = true;
+      totalBytes -= before - after;
+    }
+  }
+
+  // Pass 2: if still above budget, trim oldest large `fullText` payloads
+  for (let i = 0; i < copy.length && totalBytes > maxBytes; i++) {
+    const ev = copy[i];
+    if (!ev || typeof ev.fullText !== 'string' || ev.fullText.length <= 512) continue;
+    const before = Buffer.byteLength(ev.fullText, 'utf8');
+    const trimmed = `${ev.fullText.slice(0, 400)}\n...[trimmed to stay within turn history budget]`;
+    const after = Buffer.byteLength(trimmed, 'utf8');
+    if (after < before) {
+      ev.fullText = trimmed;
+      totalBytes -= before - after;
+    }
+  }
+
+  return copy;
 }
 
 /**
@@ -1124,38 +1244,79 @@ export function summarizeSdkEvent(ev) {
   if (type === 'item.started' || type === 'item.updated' || type === 'item.completed') {
     const item = ev.item || {};
     const itemType = String(item.type || '');
+    const rawId = item.id !== undefined && item.id !== null ? String(item.id).trim() : '';
+    const itemId = rawId || undefined;
     const isCompleted = type === 'item.completed';
     const isUpdated = type === 'item.updated';
 
     if (itemType === 'agent_message') {
       const textStr = String(item.text || '');
+      const hasText = textStr.trim().length > 0;
+      const boundedFullText =
+        isCompleted && hasText
+          ? truncateTurnText(textStr, MAX_AGENT_MESSAGE_EVENT_CHARS)
+          : undefined;
+      const previewLine =
+        isCompleted && hasText
+          ? `Response (${textStr.length} chars): ${compactText(textStr, 100)}`
+          : null;
       return {
-        type,
+        type: isCompleted ? 'agent_message' : type,
         itemType,
+        ...(itemId ? { itemId } : {}),
         agentMessage: textStr,
         activity: isCompleted ? 'Response ready' : 'Writing response...',
-        text: isCompleted
-          ? `Response (${textStr.length} chars): ${compactText(textStr, 100)}`
-          : null,
+        text: previewLine,
+        ...(isCompleted && hasText
+          ? {
+              fullText: boundedFullText,
+              messageChars: textStr.length,
+              completed: true,
+            }
+          : {}),
         milestone: isCompleted,
         throttled: isUpdated,
       };
     }
     if (itemType === 'reasoning') {
-      const snippet = compactText(item.text || '', 110);
+      const rawText = String(item.text || '');
+      const snippet = compactText(rawText, 110);
+      const fullText = snippet
+        ? truncateTurnText(rawText, MAX_REASONING_EVENT_CHARS)
+        : '';
+      const emitEvent =
+        Boolean(snippet) &&
+        (isCompleted || (Boolean(itemId) && (isUpdated || type === 'item.started')));
       return {
         type,
         itemType,
+        ...(itemId ? { itemId } : {}),
         activity: snippet ? `Reasoning: ${snippet}` : 'Reasoning...',
-        text: isCompleted && snippet ? `Reasoning: ${snippet}` : null,
+        text: emitEvent ? `Reasoning: ${snippet}` : null,
+        ...(emitEvent ? { fullText, completed: isCompleted } : {}),
+        upsertOnly: !isCompleted && isUpdated,
         milestone: isCompleted,
         throttled: isUpdated,
       };
     }
     if (itemType === 'command_execution') {
       const unwrapped = stripShellWrapper(item.command || '');
+      const rawExitCode =
+        item.exit_code !== undefined ? item.exit_code : item.exitCode;
+      const hasExitCode =
+        rawExitCode !== undefined &&
+        rawExitCode !== null &&
+        Number.isFinite(Number(rawExitCode));
+      const exitCode = hasExitCode ? Number(rawExitCode) : undefined;
+      const status =
+        item.status ||
+        (isCompleted
+          ? exitCode !== undefined && exitCode !== 0
+            ? 'failed'
+            : 'completed'
+          : 'in_progress');
       const exitSuffix =
-        isCompleted && item.exit_code !== undefined ? ` (exit ${item.exit_code})` : '';
+        isCompleted && exitCode !== undefined ? ` (exit ${exitCode})` : '';
       const activityPrefix = `${isCompleted ? 'Ran' : 'Running'}: `;
       const textPrefix = `Command ${isCompleted ? 'done' : 'started'}: `;
       const activityBudget = Math.min(
@@ -1173,38 +1334,99 @@ export function summarizeSdkEvent(ev) {
         fullCommand.length <= eventBudget
           ? fullCommand
           : `${fullCommand.slice(0, eventBudget - tailLen - 1)}…${fullCommand.slice(-tailLen)}`;
+      const boundedCommand =
+        unwrapped.length <= MAX_COMMAND_CHARS
+          ? unwrapped
+          : `${unwrapped.slice(0, MAX_COMMAND_CHARS)}…`;
+      const hasOutputField =
+        item.aggregated_output !== undefined || item.output !== undefined;
+      const rawOutput = String(item.aggregated_output ?? item.output ?? '');
+      const { output, outputBytes, outputTruncated } = truncateMiddleOutput(
+        rawOutput,
+        MAX_COMMAND_OUTPUT_CHARS,
+      );
+      const outputTail = extractOutputTail(
+        rawOutput,
+        MAX_COMMAND_OUTPUT_TAIL_LINE_CHARS,
+      );
+      const emitEvent = !isUpdated || Boolean(itemId);
       return {
         type,
         itemType,
-        itemId: item.id,
+        ...(itemId ? { itemId } : {}),
         activity: `${activityPrefix}${activityCmd}${exitSuffix}`,
-        text: isUpdated ? null : `${textPrefix}${eventCmd}${exitSuffix}`,
+        text: emitEvent ? `${textPrefix}${eventCmd}${exitSuffix}` : null,
+        command: boundedCommand,
+        output,
+        outputTail,
+        outputBytes,
+        outputTruncated,
+        hasOutputField,
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        status,
+        completed: isCompleted,
+        upsertOnly: isUpdated,
         milestone: isCompleted || type === 'item.started',
         throttled: isUpdated,
       };
     }
     if (itemType === 'file_change') {
-      const files = Array.isArray(item.changes)
-        ? item.changes.map((c) => c?.path).filter(Boolean)
-        : [];
+      const rawChanges = Array.isArray(item.changes) ? item.changes : [];
+      const changes = rawChanges
+        .filter((c) => c && c.path)
+        .slice(0, MAX_FILE_CHANGES_PER_EVENT)
+        .map((c) => ({
+          path: String(c.path),
+          kind: String(c.kind || 'update'),
+        }));
+      const files = changes.map((c) => c.path);
+      const status = String(
+        item.status || (isCompleted ? 'completed' : 'in_progress'),
+      );
       return {
         type,
         itemType,
+        ...(itemId ? { itemId } : {}),
         files,
+        changes,
+        status,
         activity: files.length ? `Edited: ${files.slice(0, 3).join(', ')}` : 'Editing files...',
-        text: isCompleted ? `File change (${item.status || 'completed'}): ${files.join(', ') || 'updated'}` : null,
+        text: isCompleted ? `File change (${status}): ${files.join(', ') || 'updated'}` : null,
+        completed: isCompleted,
         milestone: isCompleted,
         throttled: isUpdated,
       };
     }
     if (itemType === 'mcp_tool_call') {
-      const target = `${item.server || 'mcp'}.${item.tool || 'tool'}`;
+      const server = String(item.server || 'mcp');
+      const tool = String(item.tool || 'tool');
+      const status = String(
+        item.status || (isCompleted ? 'completed' : 'in_progress'),
+      );
+      const errorMsg = item.error
+        ? String(
+            typeof item.error === 'string'
+              ? item.error
+              : item.error.message || '',
+          ).trim() || null
+        : null;
+      const target = `${server}.${tool}`;
+      const emitEvent = !isUpdated || Boolean(itemId);
       return {
         type,
         itemType,
-        activity: `MCP: ${target} (${item.status || 'in_progress'})`,
-        text: isUpdated ? null : `MCP ${target}: ${item.status || 'in_progress'}`,
-        milestone: isCompleted,
+        ...(itemId ? { itemId } : {}),
+        server,
+        tool,
+        status,
+        error: errorMsg,
+        activity: `MCP: ${target} (${status})`,
+        text: emitEvent
+          ? `MCP ${target}: ${status}${errorMsg ? ` (${compactText(errorMsg, 120)})` : ''}`
+          : null,
+        completed: isCompleted,
+        upsertOnly: isUpdated,
+        milestone: isCompleted || type === 'item.started',
         throttled: isUpdated,
       };
     }
@@ -1213,20 +1435,37 @@ export function summarizeSdkEvent(ev) {
       return {
         type,
         itemType,
+        ...(itemId ? { itemId } : {}),
+        query: q,
         activity: `Search: ${q}`,
         text: isCompleted ? `Web search: ${q}` : null,
+        completed: isCompleted,
         milestone: isCompleted,
         throttled: isUpdated,
       };
     }
     if (itemType === 'todo_list') {
-      const items = Array.isArray(item.items) ? item.items : [];
-      const done = items.filter((t) => t?.completed).length;
+      const rawItems = Array.isArray(item.items) ? item.items : [];
+      const items = rawItems
+        .slice(0, MAX_TODO_ITEMS_PER_EVENT)
+        .map((t) => ({
+          text: compactText(t?.text || '', MAX_TODO_ITEM_TEXT_CHARS),
+          completed: Boolean(t?.completed),
+        }))
+        .filter((t) => t.text.length > 0);
+      const done = items.filter((t) => t.completed).length;
+      const emitEvent =
+        isCompleted ||
+        (Boolean(itemId) && items.length > 0 && (type === 'item.started' || isUpdated));
       return {
         type,
         itemType,
+        ...(itemId ? { itemId } : {}),
+        items,
         activity: `Checklist: ${done}/${items.length} completed`,
-        text: isCompleted ? `Checklist updated (${done}/${items.length})` : null,
+        text: emitEvent ? `Checklist updated (${done}/${items.length})` : null,
+        completed: isCompleted,
+        upsertOnly: !isCompleted && isUpdated,
         milestone: isCompleted,
         throttled: isUpdated,
       };
@@ -1236,13 +1475,85 @@ export function summarizeSdkEvent(ev) {
       return {
         type,
         itemType,
+        ...(itemId ? { itemId } : {}),
         activity: `Notice: ${compactText(msg, 90)}`,
         text: `Notice: ${msg}`,
+        completed: isCompleted,
         milestone: true,
       };
     }
   }
   return null;
+}
+
+function buildEventFieldsFromSummary(summary) {
+  const fields = {
+    type: summary.type,
+    text: summary.text,
+  };
+  if (summary.itemType) fields.itemType = summary.itemType;
+  if (summary.itemId) fields.itemId = summary.itemId;
+  if (summary.command !== undefined) fields.command = summary.command;
+  if (summary.output !== undefined) fields.output = summary.output;
+  if (summary.outputTail !== undefined) fields.outputTail = summary.outputTail;
+  if (summary.outputBytes !== undefined) fields.outputBytes = summary.outputBytes;
+  if (summary.outputTruncated !== undefined) fields.outputTruncated = summary.outputTruncated;
+  if (summary.exitCode !== undefined) fields.exitCode = summary.exitCode;
+  if (summary.status !== undefined) fields.status = summary.status;
+  if (summary.fullText !== undefined) fields.fullText = summary.fullText;
+  if (summary.messageChars !== undefined) fields.messageChars = summary.messageChars;
+  if (summary.changes !== undefined) fields.changes = summary.changes;
+  if (summary.items !== undefined) fields.items = summary.items;
+  if (summary.server !== undefined) fields.server = summary.server;
+  if (summary.tool !== undefined) fields.tool = summary.tool;
+  if (summary.itemType === 'mcp_tool_call') {
+    fields.error = summary.error ?? null;
+  } else if (
+    summary.error !== undefined &&
+    (summary.type === 'turn.failed' || summary.type === 'error')
+  ) {
+    fields.error = summary.error;
+  }
+  if (summary.query !== undefined) fields.query = summary.query;
+  return fields;
+}
+
+function updateEventEntryInPlace(
+  target,
+  incoming,
+  nowIso,
+  { completed = false, hasOutputField = true } = {},
+) {
+  target.updatedAt = nowIso;
+  if (completed) {
+    target.completedAt = nowIso;
+  }
+  if (incoming.type !== undefined) target.type = incoming.type;
+  if (incoming.itemType !== undefined) target.itemType = incoming.itemType;
+  if (incoming.text !== undefined && incoming.text !== null) target.text = incoming.text;
+  if (incoming.command !== undefined) target.command = incoming.command;
+  if (incoming.output !== undefined) {
+    const incomingHasOutput =
+      incoming.output.length > 0 || (incoming.outputBytes ?? 0) > 0;
+    const existingHasOutput =
+      typeof target.output === 'string' && target.output.length > 0;
+    if (incomingHasOutput || (!existingHasOutput && hasOutputField)) {
+      target.output = incoming.output;
+      target.outputTail = incoming.outputTail ?? '';
+      target.outputBytes = incoming.outputBytes ?? 0;
+      target.outputTruncated = Boolean(incoming.outputTruncated);
+    }
+  }
+  if (incoming.exitCode !== undefined) target.exitCode = incoming.exitCode;
+  if (incoming.status !== undefined) target.status = incoming.status;
+  if (incoming.fullText !== undefined) target.fullText = incoming.fullText;
+  if (incoming.messageChars !== undefined) target.messageChars = incoming.messageChars;
+  if (incoming.changes !== undefined) target.changes = incoming.changes;
+  if (incoming.items !== undefined) target.items = incoming.items;
+  if (incoming.server !== undefined) target.server = incoming.server;
+  if (incoming.tool !== undefined) target.tool = incoming.tool;
+  if (incoming.error !== undefined) target.error = incoming.error;
+  if (incoming.query !== undefined) target.query = incoming.query;
 }
 
 export function formatWorkerSummary(st) {
@@ -1737,6 +2048,14 @@ export class CodexSwarmRunner {
     const promise = (async () => {
       let heartbeatTimer = null;
       let stopPollTimer = null;
+      let deferredFlushTimer = null;
+      let turnFinalized = false;
+      const clearDeferredFlush = () => {
+        if (deferredFlushTimer) {
+          clearTimeout(deferredFlushTimer);
+          deferredFlushTimer = null;
+        }
+      };
       const turnStartedAtMs = startedAt;
       let remoteStopRequestedBy = null;
       const checkRemoteStopRequest = () => {
@@ -1797,16 +2116,39 @@ export class CodexSwarmRunner {
           Array.isArray(existing.changedFiles) ? existing.changedFiles : [],
         );
         const recentEvents = Array.isArray(existing.recentEvents)
-          ? [...existing.recentEvents]
+          ? existing.recentEvents.map((ev) => (ev && typeof ev === 'object' ? { ...ev } : ev))
           : [];
+        const turnEvents = [];
+        const turnItemEntries = new Map();
         const turnErrorEntries = new Map();
         let lastFlushAt = 0;
 
-        const pushEvent = (type, text, itemId) => {
-          if (!text) return;
+        const pushEvent = (typeOrSummary, textArg, itemIdArg) => {
+          const isSummaryObj =
+            typeOrSummary && typeof typeOrSummary === 'object';
+          const fields = isSummaryObj
+            ? buildEventFieldsFromSummary(typeOrSummary)
+            : {
+                type: typeOrSummary,
+                text: textArg,
+                ...(itemIdArg ? { itemId: itemIdArg } : {}),
+              };
+          const completed = isSummaryObj
+            ? Boolean(typeOrSummary.completed)
+            : false;
+          const hasOutputField = isSummaryObj
+            ? typeOrSummary.hasOutputField !== false
+            : true;
+          const upsertOnly = isSummaryObj
+            ? Boolean(typeOrSummary.upsertOnly)
+            : false;
+
+          if (!fields.text) return;
+          if (upsertOnly && !fields.itemId) return;
+
           let errorNorm = null;
-          if (isErrorEventEntry(type, text)) {
-            errorNorm = normalizeErrorText(text);
+          if (!fields.itemType && isErrorEventEntry(fields.type, fields.text)) {
+            errorNorm = normalizeErrorText(fields.text);
             if (errorNorm) {
               const existingRef = turnErrorEntries.get(errorNorm);
               if (existingRef && recentEvents.includes(existingRef)) {
@@ -1814,26 +2156,101 @@ export class CodexSwarmRunner {
               }
             }
           }
-          const entry = {
-            ts: new Date().toISOString(),
-            type,
-            text,
-            ...(itemId ? { itemId } : {}),
-          };
-          recentEvents.push(entry);
-          if (errorNorm) {
-            turnErrorEntries.set(errorNorm, entry);
+
+          const nowIso = new Date().toISOString();
+          if (fields.itemId) {
+            const existingPair = turnItemEntries.get(fields.itemId);
+            if (existingPair) {
+              if (existingPair.turnEntry && turnEvents.includes(existingPair.turnEntry)) {
+                updateEventEntryInPlace(existingPair.turnEntry, fields, nowIso, {
+                  completed,
+                  hasOutputField,
+                });
+              } else {
+                const newTurnEntry = {
+                  ts: nowIso,
+                  ...(completed ? { completedAt: nowIso } : {}),
+                  ...fields,
+                };
+                turnEvents.push(newTurnEntry);
+                if (turnEvents.length > MAX_TURN_EVENTS) {
+                  turnEvents.splice(0, turnEvents.length - MAX_TURN_EVENTS);
+                }
+                existingPair.turnEntry = newTurnEntry;
+              }
+
+              if (
+                existingPair.recentEntry &&
+                recentEvents.includes(existingPair.recentEntry)
+              ) {
+                updateEventEntryInPlace(existingPair.recentEntry, fields, nowIso, {
+                  completed,
+                  hasOutputField,
+                });
+              } else {
+                const newRecentEntry = {
+                  ts: nowIso,
+                  ...(completed ? { completedAt: nowIso } : {}),
+                  ...fields,
+                };
+                recentEvents.push(newRecentEntry);
+                if (recentEvents.length > MAX_RECENT_EVENTS) {
+                  recentEvents.splice(0, recentEvents.length - MAX_RECENT_EVENTS);
+                }
+                existingPair.recentEntry = newRecentEntry;
+              }
+              return;
+            }
           }
+
+          const baseEntry = {
+            ts: nowIso,
+            ...(completed ? { completedAt: nowIso } : {}),
+            ...fields,
+          };
+          const turnEntry = { ...baseEntry };
+          const recentEntry = { ...baseEntry };
+          turnEvents.push(turnEntry);
+          if (turnEvents.length > MAX_TURN_EVENTS) {
+            turnEvents.splice(0, turnEvents.length - MAX_TURN_EVENTS);
+          }
+          recentEvents.push(recentEntry);
           if (recentEvents.length > MAX_RECENT_EVENTS) {
             recentEvents.splice(0, recentEvents.length - MAX_RECENT_EVENTS);
+          }
+          if (fields.itemId) {
+            turnItemEntries.set(fields.itemId, { turnEntry, recentEntry });
+          }
+          if (errorNorm) {
+            turnErrorEntries.set(errorNorm, recentEntry);
           }
         };
 
         const flushProgress = (force = false) => {
-          if (controller.signal.aborted || checkRemoteStopRequest()) return;
+          if (turnFinalized || controller.signal.aborted || checkRemoteStopRequest()) {
+            clearDeferredFlush();
+            return;
+          }
           const now = Date.now();
-          if (!force && now - lastFlushAt < DISK_FLUSH_THROTTLE_MS) return;
+          const elapsed = now - lastFlushAt;
+          if (!force && elapsed < DISK_FLUSH_THROTTLE_MS) {
+            if (!deferredFlushTimer) {
+              deferredFlushTimer = setTimeout(() => {
+                deferredFlushTimer = null;
+                flushProgress(true);
+              }, Math.max(25, DISK_FLUSH_THROTTLE_MS - elapsed));
+              if (typeof deferredFlushTimer.unref === 'function') {
+                deferredFlushTimer.unref();
+              }
+            }
+            return;
+          }
+          clearDeferredFlush();
           lastFlushAt = now;
+          const boundedRecent = trimEventsToByteBudget(
+            recentEvents.slice(-MAX_RECENT_EVENTS),
+            MAX_TURN_EVENTS_PAYLOAD_BYTES,
+          );
           this.store.upsertWorkerState(plan.id, worker.name, {
             status: 'running',
             ownerInstanceId: this.ownerInstanceId,
@@ -1845,7 +2262,7 @@ export class CodexSwarmRunner {
             changedFiles: [...changedFilesSet],
             usage: turnUsage,
             totalUsage,
-            recentEvents,
+            recentEvents: boundedRecent,
           });
         };
 
@@ -1916,11 +2333,14 @@ export class CodexSwarmRunner {
                 turnUsage = summary.usage;
                 totalUsage = addUsage(totalUsage, summary.usage);
               }
-              if (summary.error) {
+              if (
+                summary.error &&
+                (summary.type === 'turn.failed' || summary.type === 'error')
+              ) {
                 turnError = summary.error;
               }
               if (summary.text) {
-                pushEvent(summary.type, summary.text, summary.itemId);
+                pushEvent(summary);
               }
               flushProgress(Boolean(summary.milestone));
             }
@@ -1996,10 +2416,20 @@ export class CodexSwarmRunner {
           }
         }
 
+        turnFinalized = true;
+        clearDeferredFlush();
         const completedAt = new Date().toISOString();
         const persistFinalState = () => {
           const latest = this.store.getWorkerState(plan.id, worker.name) || {};
           const turns = Array.isArray(latest.turns) ? [...latest.turns] : [];
+          const archivedTurnEvents = trimEventsToByteBudget(
+            turnEvents.slice(-MAX_TURN_EVENTS),
+            MAX_TURN_EVENTS_PAYLOAD_BYTES,
+          );
+          const boundedRecentEvents = trimEventsToByteBudget(
+            recentEvents.slice(-MAX_RECENT_EVENTS),
+            MAX_TURN_EVENTS_PAYLOAD_BYTES,
+          );
           turns.push({
             turnIndex: turns.length + 1,
             ts: new Date(startedAt).toISOString(),
@@ -2014,6 +2444,7 @@ export class CodexSwarmRunner {
             lastMessagePreview: compactText(turnResponse, 200),
             error: aborted ? null : turnError,
             completedAt,
+            events: archivedTurnEvents,
           });
 
           return this.store.upsertWorkerState(plan.id, worker.name, {
@@ -2032,7 +2463,7 @@ export class CodexSwarmRunner {
             turns,
             lastDurationMs: durationMs,
             finishedAt: completedAt,
-            recentEvents,
+            recentEvents: boundedRecentEvents,
             error: aborted ? null : turnError,
           });
         };
@@ -2064,6 +2495,8 @@ export class CodexSwarmRunner {
         });
         return finalState;
       } finally {
+        turnFinalized = true;
+        clearDeferredFlush();
         if (stopPollTimer) {
           clearInterval(stopPollTimer);
           stopPollTimer = null;
@@ -2171,7 +2604,8 @@ export class CodexSwarmRunner {
           st &&
           !localActiveSet.has(st.workerName) &&
           (st.status === 'running' || st.status === 'stopping') &&
-          isWorkerLeaseAlive(st, { leaseMs: this.leaseMs }),
+          (isWorkerLeaseAlive(st, { leaseMs: this.leaseMs }) ||
+            Boolean(st.ownerPid && isProcessAlive(st.ownerPid))),
       );
 
     const buildSnapshot = ({ timedOut, triggeredBy, triggeredStatus }) => {
@@ -2306,21 +2740,45 @@ export class CodexSwarmRunner {
               return;
             }
             if (!isWorkerLeaseAlive(st, { leaseMs: this.leaseMs })) {
-              trackedRemote.delete(workerName);
               const recovered = this.#recoverExpiredDeadRemoteWorkers(
                 planId,
                 new Set(this.getActiveWorkerNames(planId)),
               );
-              if (
-                recovered.includes(workerName) ||
-                (this.getActiveWorkerNames(planId).length === 0 && trackedRemote.size === 0)
-              ) {
+              const after = this.store.getWorkerState(planId, workerName);
+              if (!after) {
+                trackedRemote.delete(workerName);
                 finish({
                   timedOut: false,
                   triggeredBy: workerName,
-                  triggeredStatus: 'interrupted',
+                  triggeredStatus: 'cancelled',
                 });
                 return;
+              }
+              if (
+                recovered.includes(workerName) ||
+                (after.status !== 'running' && after.status !== 'stopping')
+              ) {
+                trackedRemote.delete(workerName);
+                finish({
+                  timedOut: false,
+                  triggeredBy: workerName,
+                  triggeredStatus: after.status,
+                });
+                return;
+              }
+              if (!after.ownerPid) {
+                trackedRemote.delete(workerName);
+                if (
+                  this.getActiveWorkerNames(planId).length === 0 &&
+                  trackedRemote.size === 0
+                ) {
+                  finish({
+                    timedOut: false,
+                    triggeredBy: workerName,
+                    triggeredStatus: after.status,
+                  });
+                  return;
+                }
               }
             }
           }

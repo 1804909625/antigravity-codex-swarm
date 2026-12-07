@@ -14,9 +14,11 @@ import {
   buildCompactLogEntries,
   buildWorkerTurnsViewModel,
   cleanActivityLine,
+  renderCleanMarkdown,
   stripMarkdownInline,
 } from './feed-utils.js';
 import {
+  formatByteSize,
   formatCompactTokens,
   formatDurationMs,
   formatEffortLabel,
@@ -55,8 +57,13 @@ const state = {
   boardMode: 'chat', // 'chat' | 'raw'
   expandedWorked: new Set(),
   expandedThoughts: new Set(),
+  expandedStepKeys: new Set(),
   expandedRawRows: new Set(),
   expandedMembers: new Set(),
+  feedStickToBottom: true,
+  feedViewKey: '',
+  isProgrammaticFeedScroll: false,
+  pendingSettingsModelScroll: false,
   openGroups: new Set(['__visible__']),
   stopAllArmed: false,
   stopSingleArmed: null, // `${planId}:${workerName}`
@@ -113,6 +120,147 @@ const graphPhysics = {
 const MAX_ACTIVE_TOASTS = 2;
 const TOAST_ICONS = { success: '✓', info: '●', warn: '!', error: '✕' };
 const dom = {};
+const stepPayloadByKey = new Map();
+let feedScrollRaf1 = 0;
+let feedScrollRaf2 = 0;
+let feedScrollClearRaf = 0;
+let lastProgrammaticScrollTop = 0;
+
+function cancelPendingFeedScroll() {
+  if (feedScrollRaf1) {
+    cancelAnimationFrame(feedScrollRaf1);
+    feedScrollRaf1 = 0;
+  }
+  if (feedScrollRaf2) {
+    cancelAnimationFrame(feedScrollRaf2);
+    feedScrollRaf2 = 0;
+  }
+  if (feedScrollClearRaf) {
+    cancelAnimationFrame(feedScrollClearRaf);
+    feedScrollClearRaf = 0;
+  }
+}
+
+function syncJumpLatestPill() {
+  const el = dom.boardStream;
+  const btn = dom.btnFeedJumpLatest;
+  if (!el || !btn) return;
+  if (state.feedStickToBottom) {
+    btn.hidden = true;
+    return;
+  }
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+  const canScroll = el.scrollHeight > el.clientHeight + 36;
+  btn.hidden = !(canScroll && dist > 36);
+}
+
+function scrollFeedToBottomNow() {
+  const el = dom.boardStream;
+  if (!el) return;
+  state.isProgrammaticFeedScroll = true;
+  el.scrollTop = el.scrollHeight;
+  lastProgrammaticScrollTop = el.scrollTop;
+  if (dom.btnFeedJumpLatest) dom.btnFeedJumpLatest.hidden = true;
+  if (feedScrollClearRaf) cancelAnimationFrame(feedScrollClearRaf);
+  feedScrollClearRaf = requestAnimationFrame(() => {
+    feedScrollClearRaf = 0;
+    state.isProgrammaticFeedScroll = false;
+  });
+}
+
+function scheduleFeedScrollToBottom() {
+  if (dom.btnFeedJumpLatest) dom.btnFeedJumpLatest.hidden = true;
+  if (feedScrollRaf1) cancelAnimationFrame(feedScrollRaf1);
+  if (feedScrollRaf2) cancelAnimationFrame(feedScrollRaf2);
+  if (dom.boardStream && !dom.paneFeed?.hidden && !dom.screenHome?.hidden) {
+    state.isProgrammaticFeedScroll = true;
+    dom.boardStream.scrollTop = dom.boardStream.scrollHeight;
+    lastProgrammaticScrollTop = dom.boardStream.scrollTop;
+  }
+  feedScrollRaf1 = requestAnimationFrame(() => {
+    feedScrollRaf1 = 0;
+    feedScrollRaf2 = requestAnimationFrame(() => {
+      feedScrollRaf2 = 0;
+      if (!state.feedStickToBottom) {
+        state.isProgrammaticFeedScroll = false;
+        return;
+      }
+      scrollFeedToBottomNow();
+    });
+  });
+}
+
+function requestFeedStickToBottom() {
+  state.feedStickToBottom = true;
+  if (dom.btnFeedJumpLatest) dom.btnFeedJumpLatest.hidden = true;
+  scheduleFeedScrollToBottom();
+}
+
+function flashCopyButtonLabel(btn, copiedText, defaultText) {
+  if (!btn) return;
+  btn.textContent = copiedText;
+  btn.classList.add('is-copied');
+  if (btn._copyTimer) clearTimeout(btn._copyTimer);
+  btn._copyTimer = setTimeout(() => {
+    btn._copyTimer = null;
+    if (!btn.isConnected) return;
+    btn.textContent = defaultText;
+    btn.classList.remove('is-copied');
+  }, 1400);
+}
+
+function scrollSelectedModelRowIntoView() {
+  if (!state.mounted || state.screen !== 'settings' || dom.screenSettings?.hidden) return false;
+  const list = dom.modelsGroupsList;
+  if (!list || dom.modelsSurface?.hidden) return false;
+  const s = getDisplayedSettings();
+  let row = null;
+  if (s?.defaultCodexModel) {
+    const esc =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(s.defaultCodexModel)
+        : s.defaultCodexModel;
+    row = list.querySelector(`.model-row.is-selected[data-model-slug="${esc}"]`);
+  }
+  if (!row) {
+    row = list.querySelector('.model-row.is-selected');
+  }
+  if (!row || row.closest('[inert]') || row.closest('[hidden]')) return false;
+  const groupWrap = row.closest('.collapse-wrap');
+  if (groupWrap && !groupWrap.classList.contains('is-open')) return false;
+  if (typeof row.scrollIntoView === 'function') {
+    row.scrollIntoView({ block: 'nearest' });
+  }
+  return true;
+}
+
+function fingerprintEvents(evs) {
+  if (!Array.isArray(evs) || evs.length === 0) return '0';
+  let sumOut = 0;
+  let sumFull = 0;
+  let sumChanges = 0;
+  let sumItems = 0;
+  let lastMut = '';
+  const tailStart = Math.max(0, evs.length - 6);
+  for (let i = 0; i < evs.length; i++) {
+    const e = evs[i];
+    if (!e) continue;
+    sumOut += typeof e.output === 'string' ? e.output.length : 0;
+    sumFull += typeof e.fullText === 'string' ? e.fullText.length : 0;
+    sumChanges += Array.isArray(e.changes) ? e.changes.length : 0;
+    if (Array.isArray(e.items)) {
+      for (let j = 0; j < e.items.length; j++) {
+        sumItems += e.items[j]?.completed ? 2 : 1;
+      }
+    }
+    if (i >= tailStart) {
+      lastMut += `;${e.updatedAt || e.completedAt || e.ts || ''}|${e.type || ''}|${e.status || ''}|${e.exitCode ?? ''}|${e.outputBytes ?? ''}|${String(e.outputTail || '').slice(-40)}`;
+    }
+  }
+  const first = evs[0];
+  const last = evs[evs.length - 1];
+  return `${evs.length}:${first?.ts || ''}:${last?.ts || ''}:${last?.itemId || ''}:${String(last?.text || '').slice(-60)}:${sumOut}:${sumFull}:${sumChanges}:${sumItems}${lastMut}`;
+}
 
 function getLocale() {
   if (state.localeOverride) return normalizeLocale(state.localeOverride);
@@ -892,6 +1040,10 @@ function clearTransientMonitorContext({ clearActivePlan = true, clearReclaim = t
   state.resetOverridesArmed = false;
   if (clearReclaim) state.reclaimPending = null;
   state.expandedMembers.clear();
+  state.expandedStepKeys.clear();
+  state.feedStickToBottom = true;
+  state.feedViewKey = '';
+  if (dom.btnFeedJumpLatest) dom.btnFeedJumpLatest.hidden = true;
   if (clearActivePlan && state.dashboard) {
     state.dashboard = {
       ...state.dashboard,
@@ -955,7 +1107,7 @@ function syncTabIndicator() {
   ind.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
 }
 
-function setScreen(nextScreen) {
+function setScreen(nextScreen, opts = {}) {
   if (!state.mounted) {
     state.screen = nextScreen;
     return;
@@ -983,14 +1135,26 @@ function setScreen(nextScreen) {
     playEnter(nextScreen === 'home' ? dom.screenHome : dom.screenSettings);
   }
   if (nextScreen === 'home') {
+    state.pendingSettingsModelScroll = false;
     patchSettingsView(false);
     patchMonitorViews();
     requestAnimationFrame(() => {
       syncTabIndicator();
       if (state.swarmSubView === 'graph') patchGraphSubView(false);
     });
+    if (changed && state.swarmSubView === 'feed') {
+      requestFeedStickToBottom();
+    }
   } else {
+    state.pendingSettingsModelScroll = opts.scrollToSelectedModel !== false;
     patchSettingsView(false);
+    if (state.pendingSettingsModelScroll) {
+      requestAnimationFrame(() => {
+        if (scrollSelectedModelRowIntoView()) {
+          state.pendingSettingsModelScroll = false;
+        }
+      });
+    }
   }
 }
 
@@ -1022,6 +1186,9 @@ function setSubView(nextView) {
     playEnter(activePane);
   }
 
+  if (nextView === 'feed') {
+    requestFeedStickToBottom();
+  }
   if (nextView === 'graph') {
     requestAnimationFrame(() => patchGraphSubView(false));
   }
@@ -1032,9 +1199,11 @@ function jumpToWorkerChat(workerName) {
   if (!workerName) return;
   state.boardFilter = workerName;
   state.stopSingleArmed = null;
+  state.feedStickToBottom = true;
   if (state.screen !== 'home') setScreen('home');
   setSubView('feed');
   patchFeedSubView(true);
+  scheduleFeedScrollToBottom();
 }
 
 // =========================================================================
@@ -1237,7 +1406,10 @@ function mountShellOnce() {
 
             <div class="dala-surface board-window">
               <div id="board-window-header" class="board-window-header"></div>
-              <div id="board-stream" class="board-stream"></div>
+              <div class="board-stream-wrap">
+                <div id="board-stream" class="board-stream"></div>
+                <button type="button" id="btn-feed-jump-latest" class="feed-jump-latest-btn dala-trans" hidden></button>
+              </div>
               <div id="board-footer" class="board-footer"></div>
             </div>
           </section>
@@ -1530,6 +1702,7 @@ function mountShellOnce() {
   dom.btnModeRaw = document.getElementById('btn-mode-raw');
   dom.boardWindowHeader = document.getElementById('board-window-header');
   dom.boardStream = document.getElementById('board-stream');
+  dom.btnFeedJumpLatest = document.getElementById('btn-feed-jump-latest');
   dom.boardFooter = document.getElementById('board-footer');
 
   dom.paneMembers = document.getElementById('pane-members');
@@ -1633,7 +1806,7 @@ function bindEventsOnce() {
       state.globalRoute === 'console';
     if (!alreadyInConsole) {
       state.userPickedScreen = true;
-      setScreen('settings');
+      setScreen('settings', { scrollToSelectedModel: false });
     }
     if (dom.cardCodexStatus) {
       dom.cardCodexStatus.classList.add('is-highlighted');
@@ -1899,12 +2072,16 @@ function bindEventsOnce() {
   dom.btnModeChat.addEventListener('click', () => {
     if (state.boardMode === 'chat') return;
     state.boardMode = 'chat';
+    state.feedStickToBottom = true;
     patchFeedSubView(true);
+    scheduleFeedScrollToBottom();
   });
   dom.btnModeRaw.addEventListener('click', () => {
     if (state.boardMode === 'raw') return;
     state.boardMode = 'raw';
+    state.feedStickToBottom = true;
     patchFeedSubView(true);
+    scheduleFeedScrollToBottom();
   });
 
   // Feed filter pills
@@ -1915,18 +2092,117 @@ function bindEventsOnce() {
     if (next === state.boardFilter) return;
     state.boardFilter = next;
     state.stopSingleArmed = null;
+    state.feedStickToBottom = true;
     patchFeedSubView(true);
+    scheduleFeedScrollToBottom();
   });
 
-  // Feed stream delegated clicks (accordions, open single, open file, expand raw row)
+  // Feed scroll-up pause detection + "↓ Latest" floating pill
+  dom.boardStream.addEventListener(
+    'scroll',
+    () => {
+      const el = dom.boardStream;
+      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (state.isProgrammaticFeedScroll) {
+        // Ignore our own scroll-to-bottom / scroll-restore events, but still recognize an immediate
+        // manual or scripted scroll-up away from the programmatic target.
+        if (dist <= 36 || Math.abs(el.scrollTop - lastProgrammaticScrollTop) <= 2) {
+          return;
+        }
+        cancelPendingFeedScroll();
+        state.isProgrammaticFeedScroll = false;
+      }
+      if (dist <= 36) {
+        state.feedStickToBottom = true;
+        if (dom.btnFeedJumpLatest) dom.btnFeedJumpLatest.hidden = true;
+      } else if (el.scrollHeight > el.clientHeight + 36) {
+        state.feedStickToBottom = false;
+        if (dom.btnFeedJumpLatest) dom.btnFeedJumpLatest.hidden = false;
+      }
+    },
+    { passive: true },
+  );
+
+  dom.btnFeedJumpLatest.addEventListener('click', () => {
+    state.feedStickToBottom = true;
+    dom.btnFeedJumpLatest.hidden = true;
+    scrollFeedToBottomNow();
+  });
+
+  // Feed stream delegated clicks (step cards, copy, accordions, open single, open file, raw row)
   dom.boardStream.addEventListener('click', (e) => {
+    const copyCmdBtn = e.target.closest('button[data-copy-step-cmd]');
+    if (copyCmdBtn) {
+      e.stopPropagation();
+      const stepKey = copyCmdBtn.dataset.copyStepCmd;
+      const payload = stepPayloadByKey.get(stepKey);
+      const text = payload?.command || '';
+      if (!text) return;
+      const loc = getLocale();
+      copyTextToClipboard(text).then((ok) => {
+        if (ok) {
+          flashCopyButtonLabel(copyCmdBtn, t(loc, 'cmdCopied'), t(loc, 'cmdCopyCommand'));
+          showToast(t(loc, 'cmdCopied'), 'info');
+        } else {
+          showToast(t(loc, 'toastCopyFailed'), 'warn');
+        }
+      });
+      return;
+    }
+    const copyOutBtn = e.target.closest('button[data-copy-step-output]');
+    if (copyOutBtn) {
+      e.stopPropagation();
+      const stepKey = copyOutBtn.dataset.copyStepOutput;
+      const payload = stepPayloadByKey.get(stepKey);
+      const text = payload?.output || '';
+      if (!text) return;
+      const loc = getLocale();
+      copyTextToClipboard(text).then((ok) => {
+        if (ok) {
+          flashCopyButtonLabel(copyOutBtn, t(loc, 'cmdCopied'), t(loc, 'cmdCopyOutput'));
+          showToast(t(loc, 'cmdCopied'), 'info');
+        } else {
+          showToast(t(loc, 'toastCopyFailed'), 'warn');
+        }
+      });
+      return;
+    }
+    const stepToggleBtn = e.target.closest('button[data-toggle-step]');
+    if (stepToggleBtn) {
+      const stepKey = stepToggleBtn.dataset.toggleStep;
+      if (!stepKey) return;
+      const willOpen = !state.expandedStepKeys.has(stepKey);
+      if (willOpen) state.expandedStepKeys.add(stepKey);
+      else state.expandedStepKeys.delete(stepKey);
+
+      // In-place expand/collapse: preserves scroll position and NEVER yanks to bottom
+      const card = stepToggleBtn.closest('.step-card');
+      stepToggleBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      if (card) {
+        card.classList.toggle('is-open', willOpen);
+        const acc = card.querySelector('.step-expand-acc');
+        if (acc) {
+          acc.classList.toggle('is-open', willOpen);
+          acc.setAttribute('aria-hidden', willOpen ? 'false' : 'true');
+          acc.inert = !willOpen;
+        }
+        const chevron = stepToggleBtn.querySelector('.step-chevron');
+        if (chevron) {
+          chevron.classList.toggle('is-open', willOpen);
+          if (card.dataset.stepKind === 'cmd') {
+            chevron.title = t(getLocale(), willOpen ? 'cmdCollapseTitle' : 'cmdExpandTitle');
+          }
+        }
+      }
+      return;
+    }
     const workedBtn = e.target.closest('button[data-toggle-worked]');
     if (workedBtn) {
       const id = workedBtn.dataset.toggleWorked;
       const hadFocus = document.activeElement === workedBtn;
       if (state.expandedWorked.has(id)) state.expandedWorked.delete(id);
       else state.expandedWorked.add(id);
-      patchFeedStreamOnly(false);
+      patchFeedStreamOnly(false, { skipAutoScroll: true });
       if (hadFocus && id) {
         const esc =
           typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(id) : id;
@@ -1942,7 +2218,7 @@ function bindEventsOnce() {
       const hadFocus = document.activeElement === thoughtBtn;
       if (state.expandedThoughts.has(id)) state.expandedThoughts.delete(id);
       else state.expandedThoughts.add(id);
-      patchFeedStreamOnly(false);
+      patchFeedStreamOnly(false, { skipAutoScroll: true });
       if (hadFocus && id) {
         const esc =
           typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(id) : id;
@@ -2289,6 +2565,10 @@ function patchStaticI18n() {
 
   dom.btnModeChat.textContent = t(loc, 'feedModeChat');
   dom.btnModeRaw.textContent = t(loc, 'feedModeRaw');
+  if (dom.btnFeedJumpLatest) {
+    dom.btnFeedJumpLatest.textContent = t(loc, 'feedJumpLatest');
+    dom.btnFeedJumpLatest.setAttribute('aria-label', t(loc, 'feedJumpLatest'));
+  }
 
   dom.lblGraphTitle.textContent = t(loc, 'graphTitle');
   dom.lblGraphLegend.textContent = t(loc, 'graphLegend');
@@ -3205,6 +3485,9 @@ function patchMonitorViews() {
   if (state.lastPlanIdForAutoExpand !== plan.id) {
     state.lastPlanIdForAutoExpand = plan.id;
     state.expandedWorked.clear();
+    state.expandedStepKeys.clear();
+    state.feedStickToBottom = true;
+    state.feedViewKey = '';
     for (const w of workers) {
       const st = workerStates.find((x) => x.workerName === w.name);
       const turns = Array.isArray(st?.turns) ? st.turns : [];
@@ -3431,9 +3714,286 @@ function renderStepIcon(kind, ok, level, interrupted = false) {
     return '<span class="step-icon-warn" style="color:var(--saffron);flex-shrink:0;">⚠</span>';
   }
   if (ok === false) return '<span style="color:var(--danger);flex-shrink:0;">✕</span>';
+  if (kind === 'mcp') return '<span style="color:var(--iris-text);flex-shrink:0;">⚡</span>';
   if (kind === 'read') return '<span style="color:var(--fg-3);flex-shrink:0;">⌕</span>';
-  if (kind === 'edit') return '<span style="color:var(--ok);flex-shrink:0;">✎</span>';
+  if (kind === 'file' || kind === 'edit') return '<span style="color:var(--ok);flex-shrink:0;">✎</span>';
   return '<span style="color:var(--ok);flex-shrink:0;">✓</span>';
+}
+
+function renderTimelineStepHtml(plan, turn, s, stepIdx, baseDir, loc) {
+  const fullStepKey = s.stepKey
+    ? `${plan.id}:${s.stepKey}`
+    : `${turn.id}:${s.itemId || `${s.kind || 'step'}:${stepIdx}`}`;
+  const isOpen = state.expandedStepKeys.has(fullStepKey);
+
+  // 1. Intermediate commentary bubble (agent_message interleaved chronologically)
+  if (s.kind === 'commentary') {
+    const commentaryHtml =
+      s.html ||
+      (s.fullText ? renderCleanMarkdown(s.fullText) : `<p>${escapeHtml(s.label || '')}</p>`);
+    return `
+      <div class="step-commentary" data-step-kind="commentary" data-step-key="${escapeHtml(fullStepKey)}">
+        <div class="step-commentary-head">
+          <span class="step-commentary-badge">${escapeHtml(t(loc, 'commentaryLabel'))}</span>
+          ${s.ts ? `<span class="tiny mono step-ts">${escapeHtml(formatShortTime(s.ts))}</span>` : ''}
+        </div>
+        <div class="step-commentary-body md-body">${commentaryHtml}</div>
+      </div>
+    `;
+  }
+
+  // 2. Expandable command card (full unwrapped command + real aggregated_output + live tail + copy)
+  if (s.kind === 'cmd') {
+    const isRunning = Boolean(s.running || s.status === 'running' || s.ok === null);
+    const isInterrupted = Boolean(s.interrupted || s.status === 'interrupted');
+    const isWarn = isInterrupted || s.level === 'warn';
+    const isFail =
+      !isWarn &&
+      !isRunning &&
+      (s.ok === false || s.status === 'failed' || (typeof s.exitCode === 'number' && s.exitCode !== 0));
+    const cardCls = isRunning ? ' is-running' : isWarn ? ' is-warn' : isFail ? ' is-fail' : '';
+    const tsColor = isFail ? 'var(--danger)' : isWarn ? 'var(--saffron)' : 'var(--fg-3)';
+    const fullCmd = String(
+      s.command || String(s.label || '').replace(/^(?:Ran|\$)\s+/, '') || '',
+    ).trim();
+    const rawOutput = typeof s.output === 'string' ? s.output : '';
+    const outputTail = typeof s.outputTail === 'string' ? s.outputTail.trim() : '';
+    const effectiveOutput = rawOutput || (isRunning ? outputTail : '');
+    const outputBytes = Number(s.outputBytes) || 0;
+    const outputTruncated = Boolean(s.outputTruncated);
+    const detailText =
+      s.detail ||
+      (isInterrupted
+        ? 'interrupted'
+        : typeof s.exitCode === 'number'
+          ? `exit ${s.exitCode}`
+          : '');
+
+    stepPayloadByKey.set(fullStepKey, {
+      command: fullCmd || s.label || '',
+      output: effectiveOutput,
+    });
+
+    return `
+      <div class="step-card step-card-cmd is-expandable${cardCls}${isOpen ? ' is-open' : ''}" data-step-kind="cmd" data-step-key="${escapeHtml(fullStepKey)}">
+        <button
+          type="button"
+          class="step-card-toggle dala-trans"
+          data-toggle-step="${escapeHtml(fullStepKey)}"
+          aria-expanded="${isOpen ? 'true' : 'false'}"
+          title="${escapeHtml(fullCmd || s.label || '')}"
+        >
+          <div class="step-card-top">
+            <div class="step-card-left">
+              ${renderStepIcon('cmd', isRunning ? null : !isFail, s.level, isInterrupted)}
+              <span class="step-label" title="${escapeHtml(fullCmd || s.label || '')}">${escapeHtml(s.label || `$ ${fullCmd}`)}</span>
+            </div>
+            <div class="step-card-right">
+              ${detailText ? `<span class="step-detail step-exit-badge">${escapeHtml(detailText)}</span>` : ''}
+              ${s.ts ? `<span class="tiny mono step-ts" style="color:${tsColor};">${escapeHtml(formatShortTime(s.ts))}</span>` : ''}
+              <span class="caret-rot step-chevron${isOpen ? ' is-open' : ''}" title="${escapeHtml(t(loc, isOpen ? 'cmdCollapseTitle' : 'cmdExpandTitle'))}" aria-hidden="true">›</span>
+            </div>
+          </div>
+          ${isRunning && outputTail ? `<div class="step-cmd-tail">${escapeHtml(outputTail)}</div>` : ''}
+        </button>
+        <div class="step-expand-acc${isOpen ? ' is-open' : ''}" aria-hidden="${isOpen ? 'false' : 'true'}"${isOpen ? '' : ' inert'}>
+          <div class="step-expand-inner">
+            <div class="step-expand-body">
+              <div class="step-section-head">
+                <span class="step-section-label">${escapeHtml(t(loc, 'cmdFullCommandLabel'))}</span>
+                <button type="button" class="step-copy-btn dala-trans" data-copy-step-cmd="${escapeHtml(fullStepKey)}">${escapeHtml(t(loc, 'cmdCopyCommand'))}</button>
+              </div>
+              <pre class="step-cmd-full">${escapeHtml(fullCmd || s.label || '')}</pre>
+              <div class="step-section-head">
+                <span class="step-section-label">
+                  ${escapeHtml(t(loc, 'cmdOutputLabel'))}${
+                    outputTruncated && outputBytes > 0
+                      ? `<span class="step-trunc-note"> · ${escapeHtml(t(loc, 'cmdOutputTruncated', { bytes: formatByteSize(outputBytes) }))}</span>`
+                      : ''
+                  }
+                </span>
+                ${
+                  effectiveOutput
+                    ? `<button type="button" class="step-copy-btn dala-trans" data-copy-step-output="${escapeHtml(fullStepKey)}">${escapeHtml(t(loc, 'cmdCopyOutput'))}</button>`
+                    : ''
+                }
+              </div>
+              ${
+                effectiveOutput
+                  ? `<pre class="step-cmd-output">${escapeHtml(effectiveOutput)}</pre>`
+                  : `<div class="step-no-output">${escapeHtml(isRunning ? t(loc, 'feedLiveCmdLabel') : t(loc, 'cmdNoOutput'))}</div>`
+              }
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // 3. Expandable reasoning card
+  if (s.kind === 'reasoning') {
+    const fullReasoning = String(s.fullText || s.label || '').trim();
+    const previewLabel = s.label || stripMarkdownInline(fullReasoning, 140);
+    return `
+      <div class="step-card step-card-reasoning is-expandable${isOpen ? ' is-open' : ''}" data-step-kind="reasoning" data-step-key="${escapeHtml(fullStepKey)}">
+        <button
+          type="button"
+          class="step-card-toggle dala-trans"
+          data-toggle-step="${escapeHtml(fullStepKey)}"
+          aria-expanded="${isOpen ? 'true' : 'false'}"
+          title="${escapeHtml(previewLabel)}"
+        >
+          <div class="step-card-top">
+            <div class="step-card-left">
+              <span class="step-icon-reasoning" aria-hidden="true">✦</span>
+              <span class="step-kind-tag">${escapeHtml(t(loc, 'reasoningLabel'))}</span>
+              <span class="step-label step-label-sans">${escapeHtml(previewLabel)}</span>
+            </div>
+            <div class="step-card-right">
+              ${s.ts ? `<span class="tiny mono step-ts" style="color:var(--fg-3);">${escapeHtml(formatShortTime(s.ts))}</span>` : ''}
+              <span class="caret-rot step-chevron${isOpen ? ' is-open' : ''}" aria-hidden="true">›</span>
+            </div>
+          </div>
+        </button>
+        <div class="step-expand-acc${isOpen ? ' is-open' : ''}" aria-hidden="${isOpen ? 'false' : 'true'}"${isOpen ? '' : ' inert'}>
+          <div class="step-expand-inner">
+            <div class="step-expand-body">
+              <div class="step-reasoning-full">${escapeHtml(fullReasoning)}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // 4. Plan / todo_list card (render checklist items inline when available)
+  if (s.kind === 'plan') {
+    const items = Array.isArray(s.items) ? s.items : [];
+    const doneCount = items.filter((it) => Boolean(it?.completed)).length;
+    const headerLabel = s.label || (items.length ? `${doneCount}/${items.length}` : '');
+    return `
+      <div class="step-card step-card-plan" data-step-kind="plan" data-step-key="${escapeHtml(fullStepKey)}">
+        <div class="step-card-top">
+          <div class="step-card-left">
+            <span class="step-icon-plan" aria-hidden="true">☑</span>
+            <span class="step-kind-tag">${escapeHtml(t(loc, 'todoListLabel'))}</span>
+            <span class="step-label step-label-sans" title="${escapeHtml(headerLabel)}">${escapeHtml(headerLabel)}</span>
+          </div>
+          ${s.ts ? `<span class="tiny mono step-ts" style="color:var(--fg-3);">${escapeHtml(formatShortTime(s.ts))}</span>` : ''}
+        </div>
+        ${
+          items.length > 0
+            ? `<ul class="step-todo-list">
+                ${items
+                  .map(
+                    (it) => `
+                  <li class="step-todo-item${it?.completed ? ' is-done' : ''}">
+                    <span class="step-todo-mark" aria-hidden="true">${it?.completed ? '✓' : '○'}</span>
+                    <span class="step-todo-text">${escapeHtml(it?.text || '')}</span>
+                  </li>`,
+                  )
+                  .join('')}
+              </ul>`
+            : ''
+        }
+      </div>
+    `;
+  }
+
+  // 5. File change card (expandable per-file changes when step.changes[] is present)
+  if ((s.kind === 'file' || s.kind === 'edit') && Array.isArray(s.changes) && s.changes.length > 0) {
+    const isFail = s.ok === false;
+    const countLabel = tPlural(loc, 'fileChangesCount', s.changes.length);
+    const previewLabel = s.label || countLabel;
+    return `
+      <div class="step-card step-card-file is-expandable${isFail ? ' is-fail' : ''}${isOpen ? ' is-open' : ''}" data-step-kind="file" data-step-key="${escapeHtml(fullStepKey)}">
+        <button
+          type="button"
+          class="step-card-toggle dala-trans"
+          data-toggle-step="${escapeHtml(fullStepKey)}"
+          aria-expanded="${isOpen ? 'true' : 'false'}"
+          title="${escapeHtml(previewLabel)}"
+        >
+          <div class="step-card-top">
+            <div class="step-card-left">
+              ${renderStepIcon('file', s.ok, s.level, false)}
+              <span class="step-kind-tag">${escapeHtml(countLabel)}</span>
+              <span class="step-label" title="${escapeHtml(previewLabel)}">${escapeHtml(previewLabel)}</span>
+            </div>
+            <div class="step-card-right">
+              ${s.ts ? `<span class="tiny mono step-ts" style="color:${isFail ? 'var(--danger)' : 'var(--fg-3)'};">${escapeHtml(formatShortTime(s.ts))}</span>` : ''}
+              <span class="caret-rot step-chevron${isOpen ? ' is-open' : ''}" aria-hidden="true">›</span>
+            </div>
+          </div>
+        </button>
+        <div class="step-expand-acc${isOpen ? ' is-open' : ''}" aria-hidden="${isOpen ? 'false' : 'true'}"${isOpen ? '' : ' inert'}>
+          <div class="step-expand-inner">
+            <div class="step-expand-body">
+              <ul class="step-file-changes">
+                ${s.changes
+                  .map((ch) => {
+                    const chKind = String(ch?.kind || 'update').toLowerCase();
+                    const chPath = String(ch?.path || '');
+                    return `
+                      <li class="step-file-change-row">
+                        <span class="step-file-kind is-${escapeHtml(chKind)}">${escapeHtml(chKind)}</span>
+                        <button type="button" class="step-file-path-btn dala-trans" data-open-file="${escapeHtml(chPath)}" data-base-dir="${escapeHtml(baseDir)}" title="${escapeHtml(t(loc, 'detailFileOpenHint'))}">${escapeHtml(chPath)}</button>
+                      </li>
+                    `;
+                  })
+                  .join('')}
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // 6. MCP tool call card
+  if (s.kind === 'mcp') {
+    const isRunning = s.status === 'in_progress' || s.status === 'running' || s.ok === null;
+    const isFail = !isRunning && (s.ok === false || s.status === 'failed' || Boolean(s.error));
+    const mcpName =
+      s.server && s.tool ? `${s.server} / ${s.tool}` : s.server || s.tool || s.label || '';
+    const statusText = s.status || (isFail ? 'failed' : isRunning ? 'running' : 'completed');
+    const errDetail = s.error || (isFail ? s.detail : '');
+    return `
+      <div class="step-card step-card-mcp${isRunning ? ' is-running' : isFail ? ' is-fail' : ''}" data-step-kind="mcp" data-step-key="${escapeHtml(fullStepKey)}">
+        <div class="step-card-top">
+          <div class="step-card-left">
+            ${renderStepIcon('mcp', isRunning ? null : !isFail, s.level, false)}
+            <span class="step-kind-tag">${escapeHtml(t(loc, 'mcpCallLabel'))}</span>
+            <span class="step-label" title="${escapeHtml(mcpName)}">${escapeHtml(mcpName)}</span>
+          </div>
+          <div class="step-card-right">
+            ${statusText ? `<span class="step-detail step-exit-badge">${escapeHtml(statusText)}</span>` : ''}
+            ${s.ts ? `<span class="tiny mono step-ts" style="color:${isFail ? 'var(--danger)' : 'var(--fg-3)'};">${escapeHtml(formatShortTime(s.ts))}</span>` : ''}
+          </div>
+        </div>
+        ${errDetail ? `<div class="step-detail">${escapeHtml(errDetail)}</div>` : ''}
+      </div>
+    `;
+  }
+
+  // 7. Generic / notice / error / read / legacy file step cards
+  const isWarn = s.kind === 'notice' || s.level === 'warn' || Boolean(s.interrupted);
+  const isFail = !isWarn && s.ok === false;
+  const cardCls = isWarn ? ' is-warn' : isFail ? ' is-fail' : '';
+  const tsColor = isFail ? 'var(--danger)' : isWarn ? 'var(--saffron)' : 'var(--fg-3)';
+  const displayText = isWarn ? s.fullText || s.label : s.label;
+  return `
+    <div class="step-card${cardCls}" data-step-kind="${escapeHtml(s.kind || 'step')}" data-step-key="${escapeHtml(fullStepKey)}">
+      <div class="step-card-top">
+        <div class="step-card-left">
+          ${renderStepIcon(s.kind, s.ok, s.level, Boolean(s.interrupted))}
+          <span class="step-label" title="${escapeHtml(displayText)}">${escapeHtml(displayText)}</span>
+        </div>
+        <span class="tiny mono" style="flex-shrink:0;color:${tsColor};">${escapeHtml(formatShortTime(s.ts))}</span>
+      </div>
+      ${s.detail ? `<div class="step-detail">${escapeHtml(s.detail)}</div>` : ''}
+    </div>
+  `;
 }
 
 function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
@@ -3444,6 +4004,10 @@ function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
   const sc = statusPalette(turnStatus);
   const workers = plan.workers || [];
   const baseDir = st?.workingDirectory || st?.worktreePath || plan.cwd || '';
+  const hasInlineReasoning = turn.steps.some((s) => s.kind === 'reasoning');
+  const hasRunningCmdStep = turn.steps.some(
+    (s) => s.kind === 'cmd' && (s.running || s.status === 'running' || s.ok === null),
+  );
   const hasTrace =
     turn.thoughts.length > 0 || turn.steps.length > 0 || Boolean(turn.liveCommand);
 
@@ -3465,7 +4029,7 @@ function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
           : ''
       }
 
-      <div style="display:flex;flex-direction:column;gap:8px;">
+      <div style="display:flex;flex-direction:column;gap:8px;min-width:0;">
         ${
           showAgentBadge
             ? `
@@ -3486,7 +4050,7 @@ function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
           ${
             hasTrace || turn.isRunning || turn.isStopping
               ? `
-            <div>
+            <div style="min-width:0;">
               <button type="button" class="acc-toggle-btn dala-trans" data-toggle-worked="${escapeHtml(turn.id)}" aria-expanded="${workedOpen ? 'true' : 'false'}">
                 ${turn.isRunning || turn.isStopping ? '<span class="spin-ring"></span>' : ''}
                 <span>${escapeHtml(turn.workedLabel)}</span>
@@ -3496,7 +4060,7 @@ function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
                 <div class="acc-inner">
                   <div class="worked-timeline">
                     ${
-                      turn.thoughts.length
+                      turn.thoughts.length && !hasInlineReasoning
                         ? `
                       <div>
                         <button type="button" class="acc-toggle-btn dala-trans" data-toggle-thought="${escapeHtml(turn.id)}" aria-expanded="${thoughtOpen ? 'true' : 'false'}">
@@ -3517,36 +4081,15 @@ function renderNativeTurnHtml(plan, w, st, turn, showAgentBadge, loc) {
                     ${
                       turn.steps.length
                         ? turn.steps
-                            .map((s) => {
-                              const isWarn =
-                                s.kind === 'notice' || s.level === 'warn' || Boolean(s.interrupted);
-                              const isFail = !isWarn && s.ok === false;
-                              const cardCls = isWarn ? ' is-warn' : isFail ? ' is-fail' : '';
-                              const tsColor = isFail
-                                ? 'var(--danger)'
-                                : isWarn
-                                  ? 'var(--saffron)'
-                                  : 'var(--fg-3)';
-                              const displayText = isWarn ? s.fullText || s.label : s.label;
-                              return `
-                          <div class="step-card${cardCls}">
-                            <div class="step-card-top">
-                              <div class="step-card-left">
-                                ${renderStepIcon(s.kind, s.ok, s.level, Boolean(s.interrupted))}
-                                <span class="step-label" title="${escapeHtml(displayText)}">${escapeHtml(displayText)}</span>
-                              </div>
-                              <span class="tiny mono" style="flex-shrink:0;color:${tsColor};">${escapeHtml(formatShortTime(s.ts))}</span>
-                            </div>
-                            ${s.detail ? `<div class="step-detail">${escapeHtml(s.detail)}</div>` : ''}
-                          </div>
-                        `;
-                            })
+                            .map((s, stepIdx) =>
+                              renderTimelineStepHtml(plan, turn, s, stepIdx, baseDir, loc),
+                            )
                             .join('')
                         : ''
                     }
 
                     ${
-                      turn.liveCommand
+                      turn.liveCommand && !hasRunningCmdStep
                         ? `
                       <div class="live-cmd-card">
                         <div class="live-cmd-head">
@@ -3791,7 +4334,7 @@ function patchFeedSubView(animateBody = false) {
   patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activeSt, loc);
 }
 
-function patchFeedStreamOnly(animateBody = false) {
+function patchFeedStreamOnly(animateBody = false, opts = {}) {
   const plan = state.dashboard?.activePlan;
   if (!plan) return;
   const loc = getLocale();
@@ -3800,32 +4343,43 @@ function patchFeedStreamOnly(animateBody = false) {
   const isAll = state.boardFilter === 'all';
   const targetWorkers = isAll ? workers : workers.filter((w) => w.name === state.boardFilter);
 
+  const nextFeedViewKey = `${plan.id || ''}|${state.boardFilter || 'all'}|${state.boardMode || 'chat'}`;
+  const viewChanged = nextFeedViewKey !== state.feedViewKey;
+  if (viewChanged) {
+    state.feedViewKey = nextFeedViewKey;
+    state.feedStickToBottom = true;
+    if (dom.btnFeedJumpLatest) dom.btnFeedJumpLatest.hidden = true;
+  }
+
+  // NOTE: Intentionally omit expandedStepKeys from sig so step card expand/collapse toggles in-place!
   const streamSig = `${loc}|${state.isGlobalView ? 'g' : 'a'}|${plan.id}|${state.boardFilter}|${state.boardMode}|${[...state.expandedWorked].join(',')}|${[...state.expandedThoughts].join(',')}|${targetWorkers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
       const evs = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
-      const firstEvTs = evs.length ? evs[0]?.ts || '' : '';
-      const lastEv = evs.length ? evs[evs.length - 1] : null;
-      const tailEvSig = lastEv
-        ? `${lastEv.ts || ''}|${lastEv.type || ''}|${lastEv.itemId || ''}|${String(lastEv.text || '').slice(-80)}`
-        : '';
+      const evFp = fingerprintEvents(evs);
       const turns = Array.isArray(st?.turns) ? st.turns : [];
-      const lastTr = turns.length ? turns[turns.length - 1] : null;
-      const lastTrSig = lastTr
-        ? `${lastTr.turnIndex || turns.length}|${lastTr.status || ''}|${lastTr.completedAt || ''}|${(lastTr.response || '').length}|${lastTr.error || ''}`
-        : '';
+      const turnsFp = turns
+        .map(
+          (tr, idx) =>
+            `${tr.turnIndex || idx + 1}|${tr.status || ''}|${tr.completedAt || ''}|${(tr.response || '').length}|${tr.error || ''}|${fingerprintEvents(tr.events)}`,
+        )
+        .join(',');
       const lastMsg = st?.lastMessage || '';
-      return `${w.name}:${st?.status || ''}:${Boolean(st?.sessionReclaimedAt)}:${evs.length}:${firstEvTs}:${tailEvSig}:${turns.length}:${lastTrSig}:${lastMsg.length}:${lastMsg.slice(-24)}:${st?.currentActivity || ''}:${st?.error || st?.lastError || ''}`;
+      return `${w.name}:${st?.status || ''}:${Boolean(st?.sessionReclaimedAt)}:${evFp}:${turns.length}:${turnsFp}:${lastMsg.length}:${lastMsg.slice(-24)}:${st?.currentActivity || ''}:${st?.error || st?.lastError || ''}`;
     })
     .join('|')}`;
 
-  if (!animateBody && dom.boardStream.dataset.sig === streamSig) return;
+  if (!animateBody && !viewChanged && dom.boardStream.dataset.sig === streamSig) {
+    return;
+  }
   dom.boardStream.dataset.sig = streamSig;
 
-  const wasAtBottom =
-    dom.boardStream.scrollTop + dom.boardStream.clientHeight >= dom.boardStream.scrollHeight - 24;
+  const prevScrollTop = dom.boardStream.scrollTop;
+  const shouldAutoScroll =
+    viewChanged || (!opts.skipAutoScroll && state.feedStickToBottom === true);
 
   if (state.boardMode === 'chat') {
+    stepPayloadByKey.clear();
     const blocks = [];
     for (const w of targetWorkers) {
       const st = workerStates.find((x) => x.workerName === w.name);
@@ -3874,7 +4428,19 @@ function patchFeedStreamOnly(animateBody = false) {
   }
 
   if (animateBody) playEnter(dom.boardStream);
-  if (wasAtBottom) dom.boardStream.scrollTop = dom.boardStream.scrollHeight;
+  if (shouldAutoScroll) {
+    scheduleFeedScrollToBottom();
+  } else {
+    state.isProgrammaticFeedScroll = true;
+    dom.boardStream.scrollTop = prevScrollTop;
+    lastProgrammaticScrollTop = dom.boardStream.scrollTop;
+    if (feedScrollClearRaf) cancelAnimationFrame(feedScrollClearRaf);
+    feedScrollClearRaf = requestAnimationFrame(() => {
+      feedScrollClearRaf = 0;
+      state.isProgrammaticFeedScroll = false;
+    });
+    syncJumpLatestPill();
+  }
 }
 
 function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activeSt, loc) {
@@ -5201,6 +5767,13 @@ function patchModelsIncremental(animate = false) {
   }
 
   if (animate) playEnter(dom.modelsBodyWrap);
+  if (state.pendingSettingsModelScroll && state.screen === 'settings') {
+    requestAnimationFrame(() => {
+      if (scrollSelectedModelRowIntoView()) {
+        state.pendingSettingsModelScroll = false;
+      }
+    });
+  }
 }
 
 function patchReclaimSettings() {
@@ -5405,7 +5978,9 @@ async function sendFollowupAction(planId, workerName, expectedConversationId = u
   if (!draft) return;
 
   state.sendingFollowups.add(key);
+  state.feedStickToBottom = true;
   patchFeedSubView(false);
+  scheduleFeedScrollToBottom();
 
   try {
     const res = await callTool('codex_worker_send', {
@@ -5418,7 +5993,9 @@ async function sendFollowupAction(planId, workerName, expectedConversationId = u
     const ta = document.getElementById('native-composer-input');
     if (ta && dom.boardFooter.dataset.draftKey === key) ta.value = '';
     showToast(t(getLocale(), 'toastFollowupSent', { name: workerName }), 'success');
+    state.feedStickToBottom = true;
     await loadState(true);
+    scheduleFeedScrollToBottom();
   } catch (err) {
     showToast(t(getLocale(), 'toastFollowupFailed', { error: err?.message || err }), 'error');
   } finally {
@@ -5834,6 +6411,9 @@ async function loadState(isSilent = false, isMissingFallback = false) {
       state.stopAllArmed = false;
       state.stopSingleArmed = null;
       state.expandedMembers.clear();
+      state.expandedStepKeys.clear();
+      state.feedStickToBottom = true;
+      state.feedViewKey = '';
       const remaining = getGlobalConsolePlans(sc);
       if (!isMissingFallback && remaining.length > 0) {
         const fallbackPlan =

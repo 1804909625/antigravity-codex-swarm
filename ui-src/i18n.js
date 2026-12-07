@@ -288,6 +288,22 @@ export const DICTIONARIES = {
       '该子代理已中止，原 Codex 会话已被回收，暂无法直接续跑。',
     feedInterruptedHintNoThread:
       '该子代理在建立 Codex 线程前已中止，无法直接续跑。',
+    feedJumpLatest: '↓ 最新消息',
+    cmdExpandTitle: '展开完整命令与终端输出',
+    cmdCollapseTitle: '收起命令详情',
+    cmdFullCommandLabel: '完整命令',
+    cmdOutputLabel: '终端输出',
+    cmdCopyCommand: '复制命令',
+    cmdCopyOutput: '复制输出',
+    cmdCopied: '已复制',
+    cmdNoOutput: '无输出',
+    cmdOutputTruncated: '输出已截断（原始 {bytes}）',
+    reasoningLabel: '思考过程',
+    commentaryLabel: '阶段汇报',
+    todoListLabel: '执行清单',
+    fileChangesCount: '{count} 个文件改动',
+    fileChangesCountOne: '1 个文件改动',
+    mcpCallLabel: 'MCP 工具',
     detailCopyBtn: '复制输出',
     detailFileOpenHint: '点击在侧栏打开（不支持时自动复制路径）',
     // Native Composer
@@ -735,6 +751,22 @@ export const DICTIONARIES = {
       'This subagent was stopped and its Codex session was reclaimed, so it cannot be resumed.',
     feedInterruptedHintNoThread:
       'This subagent was stopped before a Codex thread was established and cannot be resumed.',
+    feedJumpLatest: '↓ Latest',
+    cmdExpandTitle: 'Expand full command & output',
+    cmdCollapseTitle: 'Collapse command details',
+    cmdFullCommandLabel: 'Command',
+    cmdOutputLabel: 'Output',
+    cmdCopyCommand: 'Copy command',
+    cmdCopyOutput: 'Copy output',
+    cmdCopied: 'Copied',
+    cmdNoOutput: 'No output',
+    cmdOutputTruncated: 'Output truncated ({bytes} total)',
+    reasoningLabel: 'Reasoning',
+    commentaryLabel: 'Progress update',
+    todoListLabel: 'Checklist',
+    fileChangesCount: '{count} file changes',
+    fileChangesCountOne: '1 file change',
+    mcpCallLabel: 'MCP tool',
     detailCopyBtn: 'Copy Output',
     detailFileOpenHint: 'Click to open in side pane (falls back to copying path)',
     // Native Composer
@@ -947,4 +979,13 @@ export function formatDurationMs(ms) {
   const hrs = Math.floor(mins / 60);
   const remMin = mins % 60;
   return `${hrs}h ${remMin}m`;
+}
+
+export function formatByteSize(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
