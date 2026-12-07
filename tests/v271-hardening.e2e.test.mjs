@@ -803,15 +803,21 @@ test('v2.7.1 Backend B8/Reclaimer P2/B9 sync-plugin/P2 models, hooks >100KB, 180
   );
   assert.notEqual(nestedRes.status, 0, 'nested target inside source must be rejected');
 
-  // Clean sync #1 + preserve node_modules
+  // Clean sync #1 + preserve node_modules + NEVER create sibling staging dir inside target's parent (watched plugins/ dir)
   fs.mkdirSync(path.join(dstFixture, 'node_modules', 'dep'), { recursive: true });
   fs.writeFileSync(path.join(dstFixture, 'node_modules', 'dep', 'sentinel.txt'), 'DO-NOT-TOUCH');
+  const parentEntriesBefore = new Set(fs.readdirSync(path.dirname(dstFixture)));
   const sync1 = spawnSync(
     process.execPath,
     [syncScript, '--source', srcFixture, '--target', dstFixture, '--json'],
     { encoding: 'utf8', windowsHide: true },
   );
   assert.equal(sync1.status, 0, `clean sync #1 failed: ${sync1.stderr}\n${sync1.stdout}`);
+  const parentEntriesAfter = fs.readdirSync(path.dirname(dstFixture));
+  const leakedStageDirs = parentEntriesAfter.filter(
+    (name) => !parentEntriesBefore.has(name) && /sync-stage/i.test(name),
+  );
+  assert.deepEqual(leakedStageDirs, [], 'sync-plugin must never stage inside target parent directory');
   assert.ok(fs.existsSync(path.join(dstFixture, '.codex-swarm-manifest.json')));
   assert.ok(fs.existsSync(path.join(dstFixture, 'src', 'obsolete.mjs')));
   assert.equal(fs.readFileSync(path.join(dstFixture, 'node_modules', 'dep', 'sentinel.txt'), 'utf8'), 'DO-NOT-TOUCH');

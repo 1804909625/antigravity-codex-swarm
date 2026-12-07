@@ -377,13 +377,17 @@ export function syncPlugin({
     return result;
   }
 
-  // Phase 1: Stage on the SAME volume/parent as targetDir and verify SHA-256 + `node --check`
+  // Phase 1: Stage inside os.tmpdir() (NEVER as a sibling inside ~/.gemini/config/plugins/,
+  // where Antigravity's plugin/sidecar watcher would mis-discover the staging folder as a
+  // duplicate plugin and rebind sidecars to a deleted temp path!). Verify SHA-256 + `node --check`
   // BEFORE creating or modifying anything inside targetDir.
   const targetParent = path.dirname(resolvedTarget);
   fs.mkdirSync(targetParent, { recursive: true });
+  const stageRoot = os.tmpdir();
+  fs.mkdirSync(stageRoot, { recursive: true });
   const stageDir = path.join(
-    targetParent,
-    `.codex-swarm-sync-stage-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
+    stageRoot,
+    `codex-swarm-sync-stage-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
   );
   fs.mkdirSync(stageDir, { recursive: true });
 
@@ -440,9 +444,19 @@ export function syncPlugin({
       }
     }
 
-    // Phase 2: Publish verified staged files into targetDir
+    // Phase 2: Publish verified staged files into targetDir.
+    // Publish manifest/sidecar config files LAST so host watchers only reload sidecars
+    // once every .mjs/.js/.html asset is already atomically in place.
+    const publishPriority = (relPath) => {
+      if (relPath === 'plugin.json') return 2;
+      if (relPath.endsWith('/sidecar.json') || relPath === 'sidecar.json') return 3;
+      return 1;
+    };
+    const publishOrder = [...stagedItems].sort(
+      (a, b) => publishPriority(a.relPath) - publishPriority(b.relPath),
+    );
     fs.mkdirSync(resolvedTarget, { recursive: true });
-    for (const item of stagedItems) {
+    for (const item of publishOrder) {
       fs.mkdirSync(path.dirname(item.dstPath), { recursive: true });
       renameWithRetry(item.stagedPath, item.dstPath);
     }
