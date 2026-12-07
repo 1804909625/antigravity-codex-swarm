@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { createInterface } from 'node:readline';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { pickEffortForRole, resolveWorkerDraft } from '../src/router.mjs';
 import { openApp, openSidecarApp } from './helpers/browser-host.mjs';
@@ -144,6 +147,91 @@ test('stdio: discovery, inline/panel resources, settings and both routing polici
   const auto = await plan({ approvalMode: 'auto', workers: [{ ...worker, reasoningEffort: 'low' }] });
   assert.equal(auto.status, 'approved');
   assert.deepEqual([auto.workers[0].model, auto.workers[0].reasoningEffort], ['fixture-b', 'low']);
+});
+
+test('legacy MCP configuration initializes and exits cleanly on stdin EOF', { timeout: 12_000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(here, '.stdio-legacy-'));
+  const child = spawn(process.execPath, [
+    path.join(root, 'src', 'server.mjs'), `--data-dir=${path.join(dir, 'data')}`, `--plugin-root=${root}`,
+  ], { cwd: dir, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: {
+    ...process.env, CODEX_HOME: path.join(dir, 'codex'), CODEX_PATH_OVERRIDE: process.execPath,
+  } });
+  const closed = once(child, 'close');
+  const stdout = createInterface({ input: child.stdout });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+  t.after(async () => {
+    stdout.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    try { await closed; }
+    finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+  });
+
+  const firstLine = once(stdout, 'line');
+  child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'legacy-e2e', version: '1' } },
+  }) + '\n');
+  const [line] = await Promise.race([firstLine, closed.then(([code]) => {
+    throw new Error(`Legacy MCP exited (${code}) before initialize: ${stderr}`);
+  })]);
+  const response = JSON.parse(line);
+  assert.equal(response.id, 1);
+  assert.equal(response.result?.serverInfo?.name, 'codex-swarm', line);
+  child.stdin.end();
+  assert.deepEqual(await closed, [0, null], stderr);
+});
+
+test('coordinator-created turns survive a Sidecar reopen and a follow-up to the older turn', { timeout: 25_000 }, async t => {
+  const { raw, call, plan, wait, data, dir } = await fixture(t);
+  const first = await plan({ swarmTitle: 'First turn', approvalMode: 'auto' });
+  await call('codex_swarm_run', { planId: first.id });
+  const initialWorker = await wait(first.id);
+  const second = await plan({ swarmTitle: 'Second turn', approvalMode: 'auto' });
+  await call('codex_swarm_run', { planId: second.id });
+  await wait(second.id);
+  await plan({ swarmTitle: 'Unexecuted draft' });
+  await plan({ conversationId: 'room-B', swarmTitle: 'Other conversation' });
+  const global = await raw('app_get_dashboard_state', { surface: 'global', conversationId: 'room-A' });
+  assert.equal(global.isError, true);
+
+  const { createCodexSwarmSidecarBridge } = await import(pathToFileURL(path.join(root, 'sidecars/codex_swarm_board/main.mjs')));
+  const openBridge = () => createCodexSwarmSidecarBridge({
+    pluginRoot: root, dataDir: data, disableScheduler: true,
+    modelsCachePath: path.join(dir, 'home', '.codex', 'models_cache.json'),
+    createCodexClient: () => ({ resumeThread: threadId => ({
+      id: threadId,
+      runStreamed: async () => ({ events: (async function* () {
+        yield { type: 'item.completed', item: { id: 'reply', type: 'agent_message', text: 'Sidecar follow-up complete' } };
+        yield { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } };
+      })() }),
+    }) }),
+  });
+  let bridge = await openBridge();
+  const panelCall = async (name, args) => {
+    const reply = await bridge.handleToolCall({ name, arguments: args, conversationId: 'room-A' });
+    assert.ok(!reply.isError, JSON.stringify(reply.content));
+    return reply.structuredContent;
+  };
+  try {
+    const dashboard = await panelCall('app_get_dashboard_state', { surface: 'aux_pane' });
+    assert.equal(dashboard.activePlan.id, second.id);
+    assert.deepEqual(dashboard.conversationPlans.map(item => item.id), [second.id, first.id]);
+    await panelCall('codex_worker_send', { planId: first.id, workerName: worker.name, message: 'Review the first turn again' });
+    const resumed = await wait(first.id);
+    assert.equal(resumed.threadId, initialWorker.threadId);
+    assert.equal(resumed.turnsCount, 2);
+
+    await bridge.close();
+    bridge = await openBridge();
+    const reopened = await panelCall('app_get_dashboard_state', { surface: 'aux_pane', planId: first.id });
+    assert.equal(reopened.boundConversationId, 'room-A');
+    assert.equal(reopened.activePlan.id, first.id);
+    assert.deepEqual(new Set(reopened.conversationMemory.map(item => item.planId)), new Set([first.id, second.id]));
+    assert.equal(reopened.workerStates[0].turns.at(-1).response, 'Sidecar follow-up complete');
+  } finally {
+    await bridge.close();
+  }
 });
 
 test('stdio: confirm, manual override, locked roster, real SDK start/resume/stop, usage & dashboard', async t => {

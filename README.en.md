@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | **English (Current)**
 
-> A minimal, direct-connect **Google Antigravity** multi-agent plugin (`v2.7.1`) powered directly by OpenAI's official open-source **`@openai/codex-sdk`** (driving the platform-native Rust `codex` binary with **zero native Swarm bridge and zero Gemini relay shell**). Features a **zero-click auto-bound right-side `aux_pane` Conversation Workbench powered by a built-in plugin Sidecar (SSE real-time push, 4-view live dashboard, full Codex execution timeline, quota monitor & Settings center)**, **per-conversation independent memory and policy overrides**, a **zero-timeout inline approval & revision card (`✓ Approve & Launch` / `Reject (with revision notes)`)**, **strict fail-closed Git worktree isolation**, **live Codex account & quota monitoring**, and an **archive-first (`7d` default retention, collapsed Advanced drawer in Settings) worktree & session cleanup system**.
+> A minimal, direct-connect **Google Antigravity** multi-agent plugin (`v2.7.4`) powered directly by OpenAI's official open-source **`@openai/codex-sdk`** (driving the platform-native Rust `codex` binary with **zero native Swarm bridge and zero Gemini relay shell**). Features a **zero-click auto-bound right-side `aux_pane` Conversation Workbench powered by a built-in plugin Sidecar (short-lived `/api/rev` live sync, zero-polling per-worker state-change auto-wake, 4-view live dashboard, full Codex execution timeline, quota monitor & Settings center)**, **per-conversation independent memory and policy overrides**, a **zero-timeout inline approval & revision card (`✓ Approve & Launch` / `Reject (with revision notes)`)**, **strict fail-closed Git worktree isolation**, **live Codex account & quota monitoring**, and an **archive-first (`7d` default retention, collapsed Advanced drawer in Settings) worktree & session cleanup system**.
 
 ---
 
@@ -12,12 +12,12 @@
 - **Zero-Click Conversation Auto-Binding (`sidecars/codex_swarm_board`)**:
   - Hosted natively via Antigravity's Sidecar runtime (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), reading `window.sidecar.conversationId` from `/preload.js` for **zero-click automatic conversation binding**;
   - Supports **`window.sidecar.ui.toggleConversation`** for one-click cross-conversation navigation and `toggleAuxPane` for side-pane file inspection;
-  - Resolves the exact same `plugin_data/codex-swarm` data directory as the MCP server via the shared `src/data-dir.mjs` helper, dispatches allowlisted UI actions through an in-process MCP bridge at `/api/tool`, pushes live updates over SSE `/api/events` (with lightweight `/api/rev` fallback), and coordinates cross-process worker stops via persisted `stopRequestedAt` signals;
+  - Resolves the exact same `plugin_data/codex-swarm` data directory as the MCP server via the shared `src/data-dir.mjs` helper, dispatches allowlisted UI actions through an in-process MCP bridge at `/api/tool`, syncs live updates via short-lived `/api/rev` revision polling (with bounded SSE `/api/events` and zero-polling auto-wake on the server), and coordinates cross-process worker stops via persisted `stopRequestedAt` signals;
   - Also accessible directly via `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)`; click **`⚙ Settings`** (or the live quota pill) at any time to manage live Codex quotas, global defaults vs per-conversation overrides, and resource reclamation.
 - **4 Flicker-Free Sub-Views (WCAG AA `>= 4.5:1` Dark & Light Themes + 320px/420px Narrow-Pane Layout + `zh-CN` / `en`)**:
   - **`Overview`**: Mission goal card, collapsible checklist, real worker status badges, and responsive team grid with click-to-inspect navigation;
-  - **`Live Feed`**: Native conversation bubble timeline + compact raw log mode with full expandable Codex command output (single command output capped at **8,000 chars** with Unicode/UTF-8-aware middle truncation and total UTF-8 byte count), reasoning traces, GFM markdown tables (single `agent_message` timeline event capped at **12,000 chars**; per-turn archived event payloads bounded by a **180 KiB** UTF-8 byte budget), and smart auto-scroll to the latest message;
-  - **`Workers`**: Complete multi-turn conversation history (`prompt` & final `response` per turn capped at **40,000 chars**), clickable changed-file pills, per-card single-worker stop controls, and an inline **`Ctrl+Enter` follow-up composer** calling `codex_worker_send` (`resumeThread()`);
+  - **`Live Feed`**: Native conversation bubble timeline + compact raw log mode with full expandable Codex command output (single command output capped at **8,000 chars** with Unicode/UTF-8-aware middle truncation and total UTF-8 byte count), reasoning traces, GFM markdown tables (single `agent_message` timeline event capped at **12,000 chars**; per-turn archived event payloads bounded by a **180 KiB** UTF-8 byte budget), smart auto-scroll to the latest message, and an inline single-worker **`Enter` to send (`Shift+Enter` for newline) follow-up composer** calling `codex_worker_send` (`resumeThread()`);
+  - **`Workers`**: Complete multi-turn conversation history (`prompt` & final `response` per turn capped at **40,000 chars**), clickable changed-file pills, and per-card single-worker stop controls (click any worker to open its single-worker Live Feed composer);
   - **`Graph`**: Pure native SVG organic star constellation with 10 animated honeybee species avatars, drag & relayout controls, and viewport-clamped hover/focus tooltips.
 
 ### 2. Per-Conversation Independent Memory (`conversations/<cid>.json`) & Policy Overrides
@@ -119,7 +119,7 @@ node scripts/sync-plugin.mjs --dry-run
 node scripts/sync-plugin.mjs
 if ($LASTEXITCODE -ne 0) { throw "sync-plugin failed" }
 
-# 4. Verify installed version (both should print 2.7.1)
+# 4. Verify installed version (both should print 2.7.4)
 $dst = "$env:USERPROFILE\.gemini\config\plugins\codex-swarm"
 (Get-Content (Join-Path $dst 'plugin.json')  -Raw | ConvertFrom-Json).version
 (Get-Content (Join-Path $dst 'package.json') -Raw | ConvertFrom-Json).version
@@ -147,7 +147,7 @@ node scripts/sync-plugin.mjs --target ~/.gemini/config/plugins/codex-swarm
    ```
    Review or edit workers inline on the live-saving roster card, then click **`✓ Approve & Launch`** to start immediately or **`Reject`** to either stop cleanly or send revision feedback.
 3. **Zero-Click Conversation Workbench in the Right Sidecar Pane**:
-   - Open the right auxiliary **`Codex Swarm`** pane to bind automatically to the current conversation: monitor `Overview`, `Live Feed`, `Workers` (with inline `Ctrl+Enter` follow-ups), and `Graph`, switch across executed turns (`Resumable` / `Archived`), or configure conversation-specific policy overrides in Settings.
+   - Open the right auxiliary **`Codex Swarm`** pane to bind automatically to the current conversation: monitor `Overview`, `Live Feed` (with single-worker `Enter` follow-ups / `Shift+Enter` newline), `Workers`, and `Graph`, switch across executed turns (`Resumable` / `Archived`), or configure conversation-specific policy overrides in Settings.
 4. **Auto-Run Mode**:
    ```text
    /codex-swarm --auto Fix edge cases in parser and formatter with cross-model verification
@@ -159,13 +159,13 @@ node scripts/sync-plugin.mjs --target ~/.gemini/config/plugins/codex-swarm
 
 ```text
 antigravity-codex-swarm/
-├── plugin.json                            # Antigravity plugin manifest (v2.7.1)
+├── plugin.json                            # Antigravity plugin manifest (v2.7.4)
 ├── mcp_config.json                        # stdio MCP server configuration (9 eager core tools)
 ├── hooks.json                             # SessionStart / PreInvocation / PostToolUse active-conversation hook
 ├── hooks/sync-approval.mjs                # Records last-active-conversation.json + full reverse-stream approval sync
 ├── sidecars/codex_swarm_board/
 │   ├── sidecar.json                       # Right-side aux_pane Sidecar manifest (SIDECAR_UI_ENTRYPOINT_AUX_PANE)
-│   └── main.mjs                           # Sidecar HTTP server, SSE /api/events push, /api/rev & allowlisted /api/tool bridge
+│   └── main.mjs                           # Sidecar HTTP server, /api/rev revision sync, auto-wake, bounded SSE /api/events & /api/tool bridge
 ├── skills/codex-swarm/SKILL.md            # Direct-connect /codex-swarm coordinator & inline approval workflow
 ├── src/
 │   ├── data-dir.mjs                       # Single shared plugin_data/codex-swarm resolver for MCP, Sidecar & hooks
@@ -182,7 +182,7 @@ antigravity-codex-swarm/
 │   ├── bee-avatars.js                     # 10 animated honeybee species SVGs & Queen Bee logo
 │   ├── feed-utils.js                      # Multi-turn aggregation, live activity parsing & compact log builders
 │   ├── shared.js                          # Shared model picker & inline roster editor helpers
-│   ├── app.js                             # Right-side Sidecar workbench (zero-click auto-bind + SSE + 4 views + Settings)
+│   ├── app.js                             # Right-side Sidecar workbench (zero-click auto-bind + /api/rev sync + 4 views + Settings)
 │   └── approval-card.js                   # Zero-timeout inline approval/revision card (expectedUpdatedAt + Retry Notify)
 ├── ui/                                    # Prebuilt self-contained single-file HTML bundles (strict CSP safe)
 ├── scripts/

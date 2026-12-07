@@ -30,6 +30,20 @@ export const TERMINAL_WORKER_STATUSES = new Set([
   'cancelled',
   'interrupted',
 ]);
+
+/**
+ * Compute a stable deduplication signature for a worker's terminal state.
+ * Returns null for non-terminal states (pending / running / stopping).
+ * Because `finishedAt` is populated once on transition into a terminal status
+ * and cleared on restart to `running`, later metadata/reclaim updates do not
+ * churn the signature while retries/follow-ups always produce a new one.
+ */
+export function getWorkerWakeSignature(st) {
+  if (!st || !TERMINAL_WORKER_STATUSES.has(st.status)) return null;
+  const turnsLen = Array.isArray(st.turns) ? st.turns.length : 0;
+  const stamp = st.finishedAt || st.interruptedAt || st.completedAt || '';
+  return `${st.status}|${stamp}|${turnsLen}`;
+}
 const EXECUTED_WORKER_STATUSES = new Set([
   'running',
   'stopping',
@@ -97,14 +111,90 @@ export function isWorkerWorkingDirResumable(ws, planWorker = null) {
   return true;
 }
 
-export function isWorkerStateResumable(ws, planWorker = null) {
-  if (!ws || typeof ws !== 'object') return false;
-  const threadId = ws.threadId ? String(ws.threadId).trim() : '';
-  if (!threadId) return false;
-  if (ws.sessionReclaimedAt || ws.reclaimedAt) return false;
+const POLICY_BLOCKED_ERROR_RE =
+  /flagged\s+for\s+possible\s+cybersecurity\s+risk|daybreak\s+access|content\s+was\s+flagged|safety\s+system\s+blocked|policy\s+violation/i;
+
+export function isWorkerPolicyBlockedError(errorLike) {
+  if (!errorLike) return false;
+  const text =
+    typeof errorLike === 'string'
+      ? errorLike
+      : typeof errorLike === 'object'
+        ? String(errorLike.message || errorLike.error || '')
+        : String(errorLike);
+  return Boolean(text && POLICY_BLOCKED_ERROR_RE.test(text));
+}
+
+export function inspectWorkerResumability(ws, planWorker = null) {
+  if (!ws || typeof ws !== 'object') {
+    return {
+      resumable: false,
+      reason: 'no_state',
+      workingDirResumable: false,
+      policyBlocked: false,
+    };
+  }
   const status = String(ws.status || '').trim();
-  if (status === 'running' || status === 'stopping') return false;
-  return isWorkerWorkingDirResumable(ws, planWorker);
+  const lastTurnErr =
+    Array.isArray(ws.turns) && ws.turns.length > 0
+      ? ws.turns[ws.turns.length - 1]?.error || ''
+      : '';
+  const policyBlocked =
+    status === 'failed' &&
+    (isWorkerPolicyBlockedError(ws.error) || isWorkerPolicyBlockedError(lastTurnErr));
+  const workingDirResumable = isWorkerWorkingDirResumable(ws, planWorker);
+
+  if (status === 'running' || status === 'stopping') {
+    return {
+      resumable: false,
+      reason: 'active',
+      workingDirResumable,
+      policyBlocked: false,
+    };
+  }
+  const threadId = ws.threadId ? String(ws.threadId).trim() : '';
+  if (!threadId) {
+    return {
+      resumable: false,
+      reason: 'no_thread',
+      workingDirResumable,
+      policyBlocked,
+    };
+  }
+  if (ws.sessionReclaimedAt || ws.reclaimedAt) {
+    return {
+      resumable: false,
+      reason: 'session_reclaimed',
+      workingDirResumable,
+      policyBlocked,
+    };
+  }
+  if (!workingDirResumable) {
+    return {
+      resumable: false,
+      reason: 'workdir_removed',
+      workingDirResumable: false,
+      policyBlocked,
+    };
+  }
+  if (policyBlocked) {
+    return {
+      resumable: false,
+      reason: 'policy_blocked',
+      workingDirResumable: true,
+      policyBlocked: true,
+    };
+  }
+  return {
+    resumable: true,
+    reason: null,
+    workingDirResumable: true,
+    policyBlocked: false,
+  };
+}
+
+export function isWorkerStateResumable(ws, planWorker = null) {
+  return inspectWorkerResumability(ws, planWorker).resumable;
 }
 
 export const CONVERSATION_OVERRIDABLE_KEYS = Object.freeze([
@@ -1404,23 +1494,35 @@ export class CodexSwarmStore {
       readErr.cause = err;
       throw readErr;
     }
+    const planIdsOrder = Array.isArray(orderPlanIds)
+      ? orderPlanIds
+      : this.getConversationRecord(cid, { strict: Boolean(strict) }).planIds;
+    const ownedPlanIdSet = new Set(planIdsOrder);
     const plans = [];
     for (const f of files) {
       const fullPath = path.join(this.plansDir, f);
-      const raw = readJsonFailClosed(fullPath, {
-        missingValue: null,
-        entityName: `plan file "${f}"`,
-        errorCodePrefix: 'PLAN',
-        expectObject: true,
-      });
+      const stem = f.slice(0, -5);
+      let raw;
+      try {
+        raw = readJsonFailClosed(fullPath, {
+          missingValue: null,
+          entityName: `plan file "${f}"`,
+          errorCodePrefix: 'PLAN',
+          expectObject: true,
+        });
+      } catch (err) {
+        // V8: Never let a corrupt plan belonging to an unrelated conversation break a healthy session;
+        // still fail closed if the corrupt file is known to belong to THIS conversation.
+        if (ownedPlanIdSet.has(stem)) {
+          throw err;
+        }
+        continue;
+      }
       const p = normalizeLoadedPlan(raw);
       if (p && normalizeConversationId(p.conversationId) === cid) {
         plans.push(p);
       }
     }
-    const planIdsOrder = Array.isArray(orderPlanIds)
-      ? orderPlanIds
-      : this.getConversationRecord(cid, { strict: Boolean(strict) }).planIds;
     const orderMap = new Map(planIdsOrder.map((id, idx) => [id, idx]));
     plans.sort((a, b) => {
       const timeCmp = compareIsoDesc(
@@ -1480,12 +1582,18 @@ export class CodexSwarmStore {
       }
     }
     for (const f of planFiles) {
-      const raw = readJsonFailClosed(path.join(this.plansDir, f), {
-        missingValue: null,
-        entityName: `plan file "${f}"`,
-        errorCodePrefix: 'PLAN',
-        expectObject: true,
-      });
+      let raw;
+      try {
+        raw = readJsonFailClosed(path.join(this.plansDir, f), {
+          missingValue: null,
+          entityName: `plan file "${f}"`,
+          errorCodePrefix: 'PLAN',
+          expectObject: true,
+        });
+      } catch {
+        // Skip unreadable/corrupt plan files in cross-conversation session discovery
+        continue;
+      }
       const p = normalizeLoadedPlan(raw);
       if (!p) continue;
       const cid = normalizeConversationId(p.conversationId);
@@ -1683,11 +1791,12 @@ export class CodexSwarmStore {
           (plan.status === 'launched' ? 'pending' : plan.status || 'pending'),
       ).trim();
       const threadId = ws?.threadId ? String(ws.threadId).trim() : null;
+      const resumeInfo = inspectWorkerResumability(ws, planWorker);
       const resumable = Boolean(
         ws &&
           status !== 'running' &&
           status !== 'stopping' &&
-          isWorkerStateResumable(ws, planWorker),
+          resumeInfo.resumable,
       );
       const lastTurn =
         Array.isArray(ws?.turns) && ws.turns.length > 0
@@ -1920,14 +2029,26 @@ export class CodexSwarmStore {
       readErr.cause = err;
       throw readErr;
     }
+    const ownedPlanIdSet = new Set(
+      this.getConversationRecord(cid, { strict: false }).planIds || [],
+    );
     const matches = [];
     for (const f of files) {
-      const raw = readJsonFailClosed(path.join(this.plansDir, f), {
-        missingValue: null,
-        entityName: `plan file "${f}"`,
-        errorCodePrefix: 'PLAN',
-        expectObject: true,
-      });
+      const stem = f.slice(0, -5);
+      let raw;
+      try {
+        raw = readJsonFailClosed(path.join(this.plansDir, f), {
+          missingValue: null,
+          entityName: `plan file "${f}"`,
+          errorCodePrefix: 'PLAN',
+          expectObject: true,
+        });
+      } catch (err) {
+        if (ownedPlanIdSet.has(stem)) {
+          throw err;
+        }
+        continue;
+      }
       const p = normalizeLoadedPlan(raw);
       if (p && normalizeConversationId(p.conversationId) === cid) {
         matches.push(p);
@@ -1983,9 +2104,20 @@ export class CodexSwarmStore {
       createdAt: now,
       updatedAt: now,
     };
-    writeJsonAtomic(this.planPath(id), plan);
+    const planFilePath = this.planPath(id);
+    writeJsonAtomic(planFilePath, plan);
     if (cid) {
-      this.setConversationLatestPlan(cid, id);
+      try {
+        this.setConversationLatestPlan(cid, id);
+      } catch (err) {
+        // V16: Roll back the newly written draft file if index update fails so no orphan draft remains
+        try {
+          fs.unlinkSync(planFilePath);
+        } catch {
+          // best-effort rollback
+        }
+        throw err;
+      }
       try {
         this.#recordPlanInConversation(cid, id);
       } catch {
@@ -2078,6 +2210,46 @@ export class CodexSwarmStore {
     return this.listPlans(0);
   }
 
+  /**
+   * Resilient scan of all plans currently armed for Sidecar auto-wake.
+   * Unlike `listPlans(50)`, never truncates older armed plans behind newer drafts
+   * and skips individual unreadable/corrupt JSON files so one bad file cannot stall
+   * auto-wake delivery for unrelated healthy plans.
+   */
+  listArmedAutoWakePlans() {
+    let files = [];
+    try {
+      files = fs.readdirSync(this.plansDir).filter((f) => f.endsWith('.json'));
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return [];
+      throw err;
+    }
+    const armedPlans = [];
+    for (const f of files) {
+      let raw = null;
+      try {
+        raw = readJsonFailClosed(path.join(this.plansDir, f), {
+          missingValue: null,
+          entityName: `plan file "${f}"`,
+          errorCodePrefix: 'PLAN',
+          expectObject: true,
+        });
+      } catch {
+        continue;
+      }
+      const p = normalizeLoadedPlan(raw);
+      if (p && p.status === 'launched' && p.autoWake?.armed === true) {
+        armedPlans.push(p);
+      }
+    }
+    armedPlans.sort((a, b) =>
+      String(b.updatedAt || b.createdAt || '').localeCompare(
+        String(a.updatedAt || a.createdAt || ''),
+      ),
+    );
+    return armedPlans;
+  }
+
   getReclaimStatus() {
     const saved = readJsonFailClosed(this.reclaimStatusPath, {
       missingValue: null,
@@ -2114,7 +2286,7 @@ export class CodexSwarmStore {
     pid = process.pid,
     autoWakeEnabled = true,
     stopped = false,
-    version = '2.7.3',
+    version = '2.7.4',
     nowMs = Date.now(),
   } = {}) {
     const nowIso = new Date(nowMs).toISOString();
@@ -2123,7 +2295,7 @@ export class CodexSwarmStore {
       instanceId: String(instanceId || '').trim() || null,
       autoWakeEnabled: Boolean(autoWakeEnabled && !stopped),
       stopped: Boolean(stopped),
-      version: String(version || '2.7.3'),
+      version: String(version || '2.7.4'),
       updatedAt: nowIso,
     };
     try {
@@ -2344,6 +2516,24 @@ export class CodexSwarmStore {
           err.code = 'PLAN_ALREADY_LAUNCHED';
           throw err;
         }
+        if (plan.status === 'cancelled') {
+          const err = new Error(`Plan "${planId}" is already cancelled and cannot be returned for revision.`);
+          err.code = 'PLAN_ALREADY_CLOSED';
+          throw err;
+        }
+        if (plan.status === 'approved') {
+          const err = new Error(`Plan "${planId}" is already approved and cannot be returned for revision.`);
+          err.code = 'PLAN_ALREADY_APPROVED';
+          throw err;
+        }
+        if (plan.status === 'revision_requested') {
+          if (cleanNote && cleanNote !== plan.revisionNote) {
+            plan.revisionNote = cleanNote;
+            plan.approvalNote = cleanNote;
+            return this.savePlan(plan);
+          }
+          return plan;
+        }
         plan.status = 'revision_requested';
         plan.revisedAt = plan.revisedAt || now;
         if (cleanNote) {
@@ -2357,6 +2547,11 @@ export class CodexSwarmStore {
         if (plan.status === 'launched') {
           const err = new Error(`Plan "${planId}" is already launched; use codex_worker_stop instead.`);
           err.code = 'PLAN_ALREADY_LAUNCHED';
+          throw err;
+        }
+        if (plan.status === 'revision_requested') {
+          const err = new Error(`Plan "${planId}" is already revision_requested and cannot be cancelled.`);
+          err.code = 'PLAN_ALREADY_CLOSED';
           throw err;
         }
         if (plan.status === 'cancelled') {
@@ -2473,6 +2668,34 @@ export class CodexSwarmStore {
     });
   }
 
+  #snapshotTerminalWorkerSignatures(
+    plan,
+    { filterNames = null, snapshotStates = null } = {},
+  ) {
+    const workers = Array.isArray(plan?.workers) ? plan.workers : [];
+    const states = Array.isArray(snapshotStates)
+      ? snapshotStates
+      : this.listWorkerStates(plan.id);
+    const byName = new Map(
+      states
+        .filter((s) => s && s.workerName)
+        .map((s) => [s.workerName, s]),
+    );
+    const allowed =
+      Array.isArray(filterNames) && filterNames.length > 0
+        ? new Set(filterNames.map((n) => String(n || '').trim()).filter(Boolean))
+        : null;
+    const snapshot = {};
+    for (const w of workers) {
+      if (allowed && !allowed.has(w.name)) continue;
+      const sig = getWorkerWakeSignature(byName.get(w.name));
+      if (sig) {
+        snapshot[w.name] = sig;
+      }
+    }
+    return snapshot;
+  }
+
   armPlanAutoWake(
     planId,
     { reason = 'launch', forceBump = false, nowMs = Date.now() } = {},
@@ -2489,15 +2712,20 @@ export class CodexSwarmStore {
       const prevTriggered = Number.isInteger(prev.triggeredGeneration)
         ? prev.triggeredGeneration
         : 0;
+      const prevNotified =
+        prev.notifiedWorkers && typeof prev.notifiedWorkers === 'object'
+          ? { ...prev.notifiedWorkers }
+          : {};
+
+      const workers = Array.isArray(plan.workers) ? plan.workers : [];
+      const states = this.listWorkerStates(planId);
+      const byName = new Map(states.map((s) => [s.workerName, s]));
 
       if (reason === 'launch' && !forceBump) {
         if (prev.armed === true && prevTriggered < Math.max(1, prevGen)) {
           return plan;
         }
         if (prevTriggered >= 1) {
-          const workers = Array.isArray(plan.workers) ? plan.workers : [];
-          const states = this.listWorkerStates(planId);
-          const byName = new Map(states.map((s) => [s.workerName, s]));
           const allTerminal =
             workers.length > 0 &&
             workers.every((w) => {
@@ -2510,6 +2738,37 @@ export class CodexSwarmStore {
         }
       }
 
+      let nextNotified = {};
+      if (reason === 'followup' || reason === 'retry_failed') {
+        if (prev.armed === true) {
+          // Mid-run follow-up/retry while plan is still armed: preserve already-notified
+          // sibling signatures, drop resumed/non-terminal workers so they wake on settle,
+          // and keep any unnotified terminal siblings eligible to wake.
+          nextNotified = { ...prevNotified };
+          for (const w of workers) {
+            const sig = getWorkerWakeSignature(byName.get(w.name));
+            if (!sig) {
+              delete nextNotified[w.name];
+            }
+          }
+        } else {
+          // Post-settlement follow-up/retry: snapshot already-terminal siblings so only
+          // the resumed/retried worker's completion/failure wakes the main agent.
+          nextNotified = this.#snapshotTerminalWorkerSignatures(plan);
+        }
+      } else if (reason === 'manual_retry') {
+        // Explicit user retry after exhausted wake retries: re-arm without re-notifying
+        // already delivered signatures unless every worker is already marked notified.
+        nextNotified = { ...prevNotified };
+        const hasUnnotified = workers.some((w) => {
+          const sig = getWorkerWakeSignature(byName.get(w.name));
+          return Boolean(sig && nextNotified[w.name] !== sig);
+        });
+        if (!hasUnnotified) {
+          nextNotified = {};
+        }
+      }
+
       const nextGen = prevGen + 1;
       plan.autoWake = {
         armed: true,
@@ -2518,25 +2777,231 @@ export class CodexSwarmStore {
         reason: String(reason || 'launch'),
         triggeredGeneration: prevTriggered,
         triggeredAt: prev.triggeredAt || null,
+        lastWakeAt: prev.lastWakeAt || null,
         attempts: 0,
         lastError: null,
+        failedDeltaKey: null,
+        suppressedDeltaKey: null,
+        inFlightOwner: null,
+        inFlightUntil: null,
+        inFlightDeltaKey: null,
         disarmedReason: null,
+        notifiedWorkers: nextNotified,
       };
       return this.savePlan(plan);
     });
   }
 
-  disarmPlanAutoWake(planId, reason = 'disarmed', { nowMs = Date.now() } = {}) {
+  markPlanAutoWakeWorkersNotified(
+    planId,
+    workerNames = null,
+    {
+      disarmIfSettled = false,
+      disarmReason = 'collected_by_status',
+      snapshotStates = null,
+      nowMs = Date.now(),
+    } = {},
+  ) {
     return this.withPlanLock(planId, () => {
       const plan = this.getPlan(planId);
       if (!plan || !plan.autoWake || plan.autoWake.armed !== true) {
         return plan || null;
       }
+      const prev = plan.autoWake;
+      const prevGen = Number.isInteger(prev.generation) ? prev.generation : 1;
+      const prevTriggered = Number.isInteger(prev.triggeredGeneration)
+        ? prev.triggeredGeneration
+        : 0;
+      const prevNotified =
+        prev.notifiedWorkers && typeof prev.notifiedWorkers === 'object'
+          ? prev.notifiedWorkers
+          : {};
+      const patch = this.#snapshotTerminalWorkerSignatures(plan, {
+        filterNames: workerNames,
+        snapshotStates,
+      });
+      const nextNotified = { ...prevNotified, ...patch };
+
+      const workers = Array.isArray(plan.workers) ? plan.workers : [];
+      const liveStates = this.listWorkerStates(planId);
+      const byName = new Map(liveStates.map((s) => [s.workerName, s]));
+      const allSettledAndNotified =
+        workers.length > 0 &&
+        workers.every((w) => {
+          const sig = getWorkerWakeSignature(byName.get(w.name));
+          return Boolean(sig && nextNotified[w.name] === sig);
+        });
+
+      const changed = Object.keys(patch).some(
+        (name) => prevNotified[name] !== patch[name],
+      );
+      if (disarmIfSettled && allSettledAndNotified) {
+        const cleanReason = String(disarmReason || 'collected_by_status');
+        const collectedByCoordinator =
+          cleanReason === 'collected_by_wait' ||
+          cleanReason === 'collected_by_status' ||
+          cleanReason === 'stopped_by_coordinator';
+        plan.autoWake = {
+          ...prev,
+          armed: false,
+          ...(collectedByCoordinator
+            ? { triggeredGeneration: Math.max(prevTriggered, prevGen) }
+            : {}),
+          notifiedWorkers: nextNotified,
+          inFlightOwner: null,
+          inFlightUntil: null,
+          inFlightDeltaKey: null,
+          disarmedReason: cleanReason,
+          disarmedAt: new Date(nowMs).toISOString(),
+        };
+        return this.savePlan(plan);
+      }
+
+      if (!changed) {
+        return plan;
+      }
       plan.autoWake = {
-        ...plan.autoWake,
+        ...prev,
+        notifiedWorkers: nextNotified,
+      };
+      return this.savePlan(plan);
+    });
+  }
+
+  disarmPlanAutoWake(
+    planId,
+    reason = 'disarmed',
+    { nowMs = Date.now(), snapshotStates = null } = {},
+  ) {
+    return this.withPlanLock(planId, () => {
+      const plan = this.getPlan(planId);
+      if (!plan || !plan.autoWake || plan.autoWake.armed !== true) {
+        return plan || null;
+      }
+      const prev = plan.autoWake;
+      const prevGen = Number.isInteger(prev.generation) ? prev.generation : 1;
+      const prevTriggered = Number.isInteger(prev.triggeredGeneration)
+        ? prev.triggeredGeneration
+        : 0;
+      const cleanReason = String(reason || 'disarmed');
+      const collectedByCoordinator =
+        cleanReason === 'collected_by_wait' ||
+        cleanReason === 'collected_by_status' ||
+        cleanReason === 'stopped_by_coordinator';
+      const prevNotified =
+        prev.notifiedWorkers && typeof prev.notifiedWorkers === 'object'
+          ? prev.notifiedWorkers
+          : {};
+      const seenPatch = collectedByCoordinator
+        ? this.#snapshotTerminalWorkerSignatures(plan, { snapshotStates })
+        : {};
+      const nextNotified = collectedByCoordinator
+        ? { ...prevNotified, ...seenPatch }
+        : prevNotified;
+
+      // V6: When caller supplies the exact snapshotStates returned to the coordinator,
+      // only disarm if every worker's LIVE state is settled and matches what the caller saw.
+      if (collectedByCoordinator && Array.isArray(snapshotStates)) {
+        const workers = Array.isArray(plan.workers) ? plan.workers : [];
+        const liveStates = this.listWorkerStates(planId);
+        const liveByName = new Map(liveStates.map((s) => [s.workerName, s]));
+        const allLiveSeen =
+          workers.length > 0 &&
+          workers.every((w) => {
+            const liveSig = getWorkerWakeSignature(liveByName.get(w.name));
+            return Boolean(liveSig && nextNotified[w.name] === liveSig);
+          });
+        if (!allLiveSeen) {
+          const changed = Object.keys(seenPatch).some(
+            (name) => prevNotified[name] !== seenPatch[name],
+          );
+          if (!changed) return plan;
+          plan.autoWake = {
+            ...prev,
+            notifiedWorkers: nextNotified,
+          };
+          return this.savePlan(plan);
+        }
+      }
+
+      plan.autoWake = {
+        ...prev,
         armed: false,
-        disarmedReason: String(reason || 'disarmed'),
+        ...(collectedByCoordinator
+          ? { triggeredGeneration: Math.max(prevTriggered, prevGen) }
+          : {}),
+        notifiedWorkers: nextNotified,
+        inFlightOwner: null,
+        inFlightUntil: null,
+        inFlightDeltaKey: null,
+        disarmedReason: cleanReason,
         disarmedAt: new Date(nowMs).toISOString(),
+      };
+      return this.savePlan(plan);
+    });
+  }
+
+  claimPlanAutoWakeDelivery(
+    planId,
+    expectedGen,
+    {
+      ownerId = '',
+      deltaKey = '',
+      allSettled = false,
+      leaseMs = 15_000,
+      nowMs = Date.now(),
+    } = {},
+  ) {
+    return this.withPlanLock(planId, () => {
+      const plan = this.getPlan(planId);
+      if (!plan || plan.status !== 'launched' || !plan.autoWake || typeof plan.autoWake !== 'object') {
+        return { claimed: false, reason: 'not_armed', plan: plan || null };
+      }
+      const aw = plan.autoWake;
+      const triggeredGen = Number.isInteger(aw.triggeredGeneration)
+        ? aw.triggeredGeneration
+        : 0;
+      if (aw.armed !== true || aw.generation !== expectedGen || triggeredGen >= expectedGen) {
+        return { claimed: false, reason: 'stale_or_disarmed', plan };
+      }
+      if (!allSettled && deltaKey && aw.suppressedDeltaKey === deltaKey) {
+        return { claimed: false, reason: 'suppressed_delta', plan };
+      }
+      const inFlightUntilMs = Date.parse(aw.inFlightUntil || '');
+      if (
+        aw.inFlightOwner &&
+        aw.inFlightOwner !== ownerId &&
+        Number.isFinite(inFlightUntilMs) &&
+        inFlightUntilMs > nowMs
+      ) {
+        return { claimed: false, reason: 'in_flight_other_owner', plan };
+      }
+      plan.autoWake = {
+        ...aw,
+        inFlightOwner: ownerId || 'sidecar',
+        inFlightUntil: new Date(nowMs + Math.max(1000, Number(leaseMs) || 15_000)).toISOString(),
+        inFlightDeltaKey: deltaKey || null,
+      };
+      const saved = this.savePlan(plan);
+      return { claimed: true, reason: 'claimed', plan: saved };
+    });
+  }
+
+  releasePlanAutoWakeDelivery(planId, expectedGen, ownerId = '') {
+    return this.withPlanLock(planId, () => {
+      const plan = this.getPlan(planId);
+      if (!plan || !plan.autoWake || typeof plan.autoWake !== 'object') {
+        return plan || null;
+      }
+      const aw = plan.autoWake;
+      if (aw.generation !== expectedGen) return plan;
+      if (ownerId && aw.inFlightOwner && aw.inFlightOwner !== ownerId) return plan;
+      if (!aw.inFlightOwner && !aw.inFlightUntil) return plan;
+      plan.autoWake = {
+        ...aw,
+        inFlightOwner: null,
+        inFlightUntil: null,
+        inFlightDeltaKey: null,
       };
       return this.savePlan(plan);
     });
@@ -2545,7 +3010,15 @@ export class CodexSwarmStore {
   recordPlanAutoWakeAttempt(
     planId,
     generation,
-    { ok = false, error = null, maxAttempts = 3, nowMs = Date.now() } = {},
+    {
+      ok = false,
+      error = null,
+      maxAttempts = 3,
+      nowMs = Date.now(),
+      notifiedWorkersPatch = null,
+      allSettled = true,
+      deltaKey = null,
+    } = {},
   ) {
     return this.withPlanLock(planId, () => {
       const plan = this.getPlan(planId);
@@ -2553,29 +3026,81 @@ export class CodexSwarmStore {
         return plan || null;
       }
       const prev = plan.autoWake;
-      if (prev.generation !== generation) {
+      // V13: Never re-arm a plan that has already been disarmed or bumped to a newer generation!
+      if (prev.generation !== generation || prev.armed !== true) {
         return plan;
       }
       const nowIso = new Date(nowMs).toISOString();
       if (ok) {
-        plan.autoWake = {
-          ...prev,
-          armed: false,
-          triggeredGeneration: generation,
-          triggeredAt: nowIso,
-          lastError: null,
-          disarmedReason: 'sent',
-        };
+        const prevNotified =
+          prev.notifiedWorkers && typeof prev.notifiedWorkers === 'object'
+            ? prev.notifiedWorkers
+            : {};
+        const nextNotified =
+          notifiedWorkersPatch && typeof notifiedWorkersPatch === 'object'
+            ? { ...prevNotified, ...notifiedWorkersPatch }
+            : { ...prevNotified };
+        if (allSettled) {
+          plan.autoWake = {
+            ...prev,
+            armed: false,
+            triggeredGeneration: generation,
+            triggeredAt: nowIso,
+            lastWakeAt: nowIso,
+            attempts: 0,
+            lastError: null,
+            failedDeltaKey: null,
+            suppressedDeltaKey: null,
+            inFlightOwner: null,
+            inFlightUntil: null,
+            inFlightDeltaKey: null,
+            disarmedReason: 'sent',
+            notifiedWorkers: nextNotified,
+          };
+        } else {
+          // Partial worker state-change wake: stay armed so subsequent worker
+          // completions/failures keep waking the main agent until all settle.
+          plan.autoWake = {
+            ...prev,
+            armed: true,
+            lastWakeAt: nowIso,
+            attempts: 0,
+            lastError: null,
+            failedDeltaKey: null,
+            suppressedDeltaKey: null,
+            inFlightOwner: null,
+            inFlightUntil: null,
+            inFlightDeltaKey: null,
+            disarmedReason: null,
+            notifiedWorkers: nextNotified,
+          };
+        }
       } else {
-        const nextAttempts = (Number.isInteger(prev.attempts) ? prev.attempts : 0) + 1;
+        const cleanDeltaKey = deltaKey ? String(deltaKey) : null;
+        const sameDelta =
+          !cleanDeltaKey || !prev.failedDeltaKey || prev.failedDeltaKey === cleanDeltaKey;
+        const baseAttempts = sameDelta && Number.isInteger(prev.attempts) ? prev.attempts : 0;
+        const nextAttempts = baseAttempts + 1;
         const exhausted = nextAttempts >= Math.max(1, Number(maxAttempts) || 3);
+        // V7: Exhausting retries on an intermediate progress delta must NEVER disarm
+        // the entire plan — suppress only that progress delta and keep armed=true so
+        // subsequent worker changes / final settlement wake immediately once host recovers!
+        const shouldDisarm = Boolean(exhausted && allSettled);
         plan.autoWake = {
           ...prev,
-          armed: !exhausted,
+          armed: !shouldDisarm,
           attempts: nextAttempts,
           lastError: String(error || 'auto_wake_send_failed'),
           lastAttemptAt: nowIso,
-          ...(exhausted
+          failedDeltaKey: cleanDeltaKey || prev.failedDeltaKey || null,
+          suppressedDeltaKey:
+            exhausted && !allSettled
+              ? cleanDeltaKey || 'progress'
+              : prev.suppressedDeltaKey || null,
+          inFlightOwner: null,
+          inFlightUntil: null,
+          inFlightDeltaKey: null,
+          ...(shouldDisarm
             ? { disarmedReason: 'max_retries_exceeded', disarmedAt: nowIso }
             : {}),
         };
@@ -2883,6 +3408,21 @@ export class CodexSwarmStore {
           workerName: patch.workerName || existing.workerName || workerName,
           updatedAt: new Date().toISOString(),
         };
+
+        // Ensure every transition into a terminal status stamps an immutable finishedAt
+        // and every restart from terminal back to running clears stale finishedAt so
+        // per-worker wake deduplication signatures stay exact across retries.
+        const wasTerminal = TERMINAL_WORKER_STATUSES.has(prev?.status);
+        const nowTerminal = TERMINAL_WORKER_STATUSES.has(merged.status);
+        if (nowTerminal && !wasTerminal && !merged.finishedAt) {
+          merged.finishedAt = merged.updatedAt;
+        } else if (
+          wasTerminal &&
+          merged.status === 'running' &&
+          !Object.prototype.hasOwnProperty.call(patch, 'finishedAt')
+        ) {
+          merged.finishedAt = null;
+        }
 
         // B3: Never lose a concurrently recorded stopRequestedAt/By/RunId during an active run
         // unless transitioning to a terminal status or explicitly starting a brand-new run.

@@ -302,9 +302,17 @@ export class CodexResourceReclaimer {
   }
 
   /**
-   * Compute live counts for the Home Page "History & Cleanup" panel.
+   * Shared canonical reclaim stats calculator used by both getReclaimStats() and
+   * dashboard/reclaim snapshots in server.mjs so preview counts never drift from reclaim().
    */
-  getReclaimStats({ protectedPlanIds = [] } = {}) {
+  computeStatsForPlans(
+    plans,
+    {
+      protectedPlanIds = [],
+      getWorkerStates = (id) => this.store.listWorkerStates(id),
+      scope = 'global',
+    } = {},
+  ) {
     const protectedSet = new Set(
       (Array.isArray(protectedPlanIds) ? protectedPlanIds : []).filter(Boolean),
     );
@@ -320,27 +328,20 @@ export class CodexResourceReclaimer {
     }
     const planCutoffMs = nowMs - Math.max(ttlHours, 24) * 3600 * 1000;
 
-    let planIds = [];
-    try {
-      planIds = this.#listPlanIdsFailClosed();
-    } catch {
-      planIds = [];
-    }
-
     let reclaimableSessions = 0;
     let reclaimableWorktrees = 0;
     let dirtyWorktrees = 0;
     let reclaimablePlans = 0;
+    const dirtyWorktreeDetails = [];
+    const MAX_DIRTY_DETAILS = 20;
 
-    for (const id of planIds) {
-      let plan;
+    for (const plan of Array.isArray(plans) ? plans : []) {
+      if (!plan || !plan.id) continue;
       let states;
       try {
-        plan = this.store.getPlan(id);
-        if (!plan) continue;
-        states = this.store.listWorkerStates(plan.id);
+        states = getWorkerStates(plan.id) || [];
       } catch {
-        // Fail closed: never count unreadable/corrupt plans or workers as reclaimable
+        // Fail closed: never count unreadable/corrupt workers as reclaimable
         continue;
       }
 
@@ -407,6 +408,16 @@ export class CodexResourceReclaimer {
             if (wt.dirty) {
               dirtyWorktrees++;
               planHasDirty = true;
+              if (dirtyWorktreeDetails.length < MAX_DIRTY_DETAILS) {
+                dirtyWorktreeDetails.push({
+                  planId: plan.id,
+                  swarmTitle: plan.swarmTitle || plan.goal || plan.id,
+                  workerName: st.workerName,
+                  branch: st.branch || null,
+                  worktreePath: st.worktreePath,
+                  reason: wt.reason || 'dirty',
+                });
+              }
             } else {
               reclaimableWorktrees++;
             }
@@ -448,11 +459,38 @@ export class CodexResourceReclaimer {
       reclaimableWorktrees,
       dirtyWorktrees,
       reclaimablePlans,
+      dirtyWorktreeDetails,
+      scope: scope === 'conversation' ? 'conversation' : 'global',
       isReclaiming: this.isRunning,
       lastReclaimAt: persisted.lastReclaimAt,
       lastReclaimMode: persisted.lastReclaimMode,
       lastSummary: persisted.lastSummary,
     };
+  }
+
+  /**
+   * Compute live counts for the Home Page "History & Cleanup" panel.
+   */
+  getReclaimStats({ protectedPlanIds = [] } = {}) {
+    let planIds = [];
+    try {
+      planIds = this.#listPlanIdsFailClosed();
+    } catch {
+      planIds = [];
+    }
+    const plans = [];
+    for (const id of planIds) {
+      try {
+        const plan = this.store.getPlan(id);
+        if (plan) plans.push(plan);
+      } catch {
+        // Fail closed: never count unreadable/corrupt plans as reclaimable
+      }
+    }
+    return this.computeStatsForPlans(plans, {
+      protectedPlanIds,
+      scope: 'global',
+    });
   }
 
   /**
@@ -472,6 +510,7 @@ export class CodexResourceReclaimer {
     dirtyWorktreesOnly = false,
     planId = null,
     planIds = null,
+    scopedPlanIds = null,
     protectPlanId = null,
     protectedPlanIds = [],
   } = {}) {
@@ -482,6 +521,18 @@ export class CodexResourceReclaimer {
       err.code = 'CONFLICTING_RECLAIM_FLAGS';
       throw err;
     }
+
+    const hasExplicitPlanIdArg = planId !== null && planId !== undefined;
+    const trimmedPlanId = hasExplicitPlanIdArg ? String(planId).trim() : '';
+    if (hasExplicitPlanIdArg && !trimmedPlanId) {
+      const err = new Error(
+        'INVALID_PLAN_ID: planId cannot be blank or whitespace-only.',
+      );
+      err.code = 'INVALID_PLAN_ID';
+      throw err;
+    }
+    const hasExplicitPlanIdsArg = Array.isArray(planIds);
+    const hasScopedPlanIdsArg = Array.isArray(scopedPlanIds);
 
     if (this.isRunning) {
       return {
@@ -553,17 +604,31 @@ export class CodexResourceReclaimer {
 
     const reposToPrune = new Set();
     const explicitTargetIds = new Set();
-    if (planId) explicitTargetIds.add(String(planId));
-    if (Array.isArray(planIds)) {
+    if (trimmedPlanId) explicitTargetIds.add(trimmedPlanId);
+    if (hasExplicitPlanIdsArg) {
       for (const id of planIds) {
-        if (id) explicitTargetIds.add(String(id));
+        const clean = String(id || '').trim();
+        if (clean) explicitTargetIds.add(clean);
       }
     }
+    const scopedIdSet = hasScopedPlanIdsArg
+      ? new Set(
+          scopedPlanIds.map((id) => String(id || '').trim()).filter(Boolean),
+        )
+      : null;
 
     try {
       const candidateIds = [];
-      if (planId || Array.isArray(planIds)) {
+      if (hasExplicitPlanIdArg || hasExplicitPlanIdsArg) {
         for (const id of explicitTargetIds) {
+          if (!scopedIdSet || scopedIdSet.has(id)) {
+            candidateIds.push(id);
+          }
+        }
+      } else if (scopedIdSet) {
+        // Conversation/scoped sweep: restrict candidate plans without treating every plan
+        // as explicitly targeted (preserves fresh active draft protection!).
+        for (const id of scopedIdSet) {
           candidateIds.push(id);
         }
       } else {

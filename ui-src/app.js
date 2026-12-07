@@ -35,7 +35,7 @@ import {
   normalizePlanStatus,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '2.7.3' }, {});
+const app = new App({ name: 'Codex Swarm', version: '2.7.4' }, {});
 
 const FEED_FILTER_ALL = '__all__';
 function isFeedFilterAll(filterVal = state.boardFilter) {
@@ -92,6 +92,9 @@ const state = {
   boundConversationId: null,
   lastObservedSidecarCid: null,
   lastSeenSidecarRev: null,
+  lastAppliedSidecarRev: null,
+  pendingSidecarRev: null,
+  sidecarRevRetryErrors: 0,
   boundPlanId: null,
   switchingContext: false,
   sawToolInput: false,
@@ -105,6 +108,8 @@ const state = {
   dashboard: null,
   followupDrafts: new Map(),
   sendingFollowups: new Set(),
+  retryingWorkers: new Set(),
+  autoWakeRetrying: false,
   busy: false,
   reclaiming: false,
   codexRefreshing: false,
@@ -706,7 +711,7 @@ function applySidecarConversationChange(nextCidRaw, { allowNull = true } = {}) {
     state.settingsScope = 'global';
   }
   state.switchingContext = true;
-  clearTransientMonitorContext();
+  clearTransientMonitorContext({ clearConversation: true });
   if (state.mounted) {
     loadState(true);
   }
@@ -774,27 +779,46 @@ const SIDECAR_REV_TIMEOUT_MS = 4000;
 let sidecarRevController = null;
 let sidecarRevTimer = null;
 let sidecarRevUnsupported = false;
+let sidecarRevConsecutive404 = 0;
 let sidecarRevInFlight = false;
 let sidecarStateSyncTimer = null;
 let sidecarLiveStopped = false;
+let dashboardLoadInFlight = false;
+let inFlightLoadContextGen = -1;
 
 function scheduleSidecarStateSync(delayMs = 100) {
   if (sidecarStateSyncTimer) return;
+  // V11 (UI-2): Never preempt an in-flight loadState for the SAME context generation —
+  // otherwise latency > 1.2s creates an infinite self-abort livelock! When the in-flight
+  // loadState finishes, L6951 checks pendingSidecarRev and schedules one coalesced follow-up.
+  if (dashboardLoadInFlight && inFlightLoadContextGen === contextGen) {
+    return;
+  }
   sidecarStateSyncTimer = setTimeout(() => {
     sidecarStateSyncTimer = null;
     if (!state.mounted || sidecarLiveStopped) return;
+    if (dashboardLoadInFlight && inFlightLoadContextGen === contextGen) return;
     loadState(true);
   }, delayMs);
 }
 
 function handleSidecarRevAdvance(rev, { allowRefresh = true } = {}) {
   if (typeof rev !== 'number' || !Number.isFinite(rev)) return;
-  if (state.lastSeenSidecarRev === null) {
+  // V11 (E2E-4): Only adopt the first observed rev as already-applied baseline if initial
+  // loadState has actually succeeded! If initial load failed (503), trigger recovery sync immediately.
+  if (state.lastAppliedSidecarRev === null && state.pendingSidecarRev === null) {
     state.lastSeenSidecarRev = rev;
+    if (state.hasLoadedOnce) {
+      state.lastAppliedSidecarRev = rev;
+      return;
+    }
+    state.pendingSidecarRev = rev;
+    if (allowRefresh) scheduleSidecarStateSync(100);
     return;
   }
-  if (rev > state.lastSeenSidecarRev) {
-    state.lastSeenSidecarRev = rev;
+  state.lastSeenSidecarRev = rev;
+  if (rev !== state.lastAppliedSidecarRev) {
+    state.pendingSidecarRev = rev;
     if (allowRefresh) scheduleSidecarStateSync(100);
   }
 }
@@ -827,7 +851,8 @@ async function pollSidecarRevOnce() {
     if (controller) fetchOpts.signal = controller.signal;
     const resp = await window.sidecar.fetch('/api/rev', fetchOpts);
     if (sidecarLiveStopped || controller?.signal?.aborted) return;
-    if (!resp || resp.status === 404 || resp.status === 405 || resp.status === 501) {
+    if (!resp) return;
+    if (resp.status === 405 || resp.status === 501) {
       sidecarRevUnsupported = true;
       if (sidecarRevTimer) {
         clearInterval(sidecarRevTimer);
@@ -835,7 +860,21 @@ async function pollSidecarRevOnce() {
       }
       return;
     }
+    // V11 (E2E-5): Require 3 consecutive 404s before disabling /api/rev polling so a single
+    // transient restart/proxy 404 never permanently kills live sync!
+    if (resp.status === 404) {
+      sidecarRevConsecutive404 += 1;
+      if (sidecarRevConsecutive404 >= 3) {
+        sidecarRevUnsupported = true;
+        if (sidecarRevTimer) {
+          clearInterval(sidecarRevTimer);
+          sidecarRevTimer = null;
+        }
+      }
+      return;
+    }
     if (!resp.ok) return;
+    sidecarRevConsecutive404 = 0;
     let data = null;
     if (typeof resp.json === 'function') {
       data = await resp.json();
@@ -1440,13 +1479,33 @@ function getEffectiveAgentAllowedSet(settingsObj = null) {
   return { slugs, set: new Set(slugs), visibleCount: visibleModels.length };
 }
 
-function clearTransientMonitorContext({ clearActivePlan = true, clearReclaim = true } = {}) {
+function revokeReclaimConfirmationDom() {
+  if (!state.mounted) return;
+  if (dom.rcConfirmAcc) {
+    dom.rcConfirmAcc.classList.remove('is-open');
+    dom.rcConfirmAcc.setAttribute('aria-hidden', 'true');
+    dom.rcConfirmAcc.inert = true;
+  }
+  if (dom.rcConfirmBox) {
+    dom.rcConfirmBox.dataset.sig = '';
+    dom.rcConfirmBox.replaceChildren();
+  }
+}
+
+function clearTransientMonitorContext({
+  clearActivePlan = true,
+  clearReclaim = true,
+  clearConversation = false,
+} = {}) {
   cancelScheduledFeedScroll();
   state.stopAllArmed = false;
   clearSingleStopArm();
   state.resetOverridesArmed = false;
   state.newerActivePlanNotice = null;
-  if (clearReclaim) state.reclaimPending = null;
+  if (clearReclaim) {
+    state.reclaimPending = null;
+    revokeReclaimConfirmationDom();
+  }
   state.expandedMembers.clear();
   state.expandedStepKeys.clear();
   state.feedStickToBottom = true;
@@ -1457,8 +1516,11 @@ function clearTransientMonitorContext({ clearActivePlan = true, clearReclaim = t
     state.dashboard = {
       ...state.dashboard,
       activePlan: null,
+      autoWakeStatus: null,
       workerStates: [],
       requestedPlanMissing: false,
+      ...(clearConversation ? { boundConversationId: null } : {}),
+      ...(clearReclaim ? { reclaimStats: null } : {}),
     };
     if (state.mounted) {
       dom.boardFooter.dataset.composerKey = '';
@@ -1474,7 +1536,8 @@ function clearTransientMonitorContext({ clearActivePlan = true, clearReclaim = t
         patchSettingsScopeBar();
       }
     }
-  } else if (clearReclaim && state.mounted && state.dashboard) {
+  }
+  if (clearReclaim && state.mounted && state.dashboard) {
     patchReclaimSettings();
   }
 }
@@ -1576,7 +1639,7 @@ function setSubView(nextView) {
   requestAnimationFrame(syncTabIndicator);
 }
 
-function jumpToWorkerChat(workerName) {
+function jumpToWorkerChat(workerName, { focusComposer = false } = {}) {
   if (!workerName) return;
   state.boardFilter = workerName;
   clearSingleStopArm();
@@ -1585,6 +1648,19 @@ function jumpToWorkerChat(workerName) {
   setSubView('feed');
   patchFeedSubView(true);
   scheduleFeedScrollToBottom();
+  if (focusComposer) {
+    const focusInput = () => {
+      const ta = document.getElementById('native-composer-input');
+      if (ta && !ta.disabled) {
+        ta.focus({ preventScroll: true });
+        return true;
+      }
+      return false;
+    };
+    if (!focusInput()) {
+      requestAnimationFrame(() => focusInput());
+    }
+  }
 }
 
 // =========================================================================
@@ -1700,6 +1776,7 @@ function mountShellOnce() {
         <div id="home-board" hidden>
           <!-- TAB 1: OVERVIEW -->
           <section id="pane-overview" class="pane-stack">
+            <div id="autowake-status-banner" class="autowake-banner" hidden></div>
             <div class="dala-surface goal-card">
               <div class="eyebrow" id="lbl-goal-eyebrow"></div>
               <div class="goal-title" id="overview-goal-text"></div>
@@ -1882,6 +1959,7 @@ function mountShellOnce() {
                 </div>
                 <button type="button" id="btn-select-all-visible" class="dala-ghost-pill dala-trans" style="padding:4px 12px;" data-busy-lock="1"></button>
               </div>
+              <div id="models-whitelist-warn" class="whitelist-warn-banner" role="alert" hidden></div>
               <div id="models-groups-list" class="models-scroll-list"></div>
             </div>
           </div>
@@ -2024,6 +2102,7 @@ function mountShellOnce() {
   dom.homeBoard = document.getElementById('home-board');
 
   dom.paneOverview = document.getElementById('pane-overview');
+  dom.autoWakeBanner = document.getElementById('autowake-status-banner');
   dom.lblGoalEyebrow = document.getElementById('lbl-goal-eyebrow');
   dom.overviewGoalText = document.getElementById('overview-goal-text');
   dom.overviewGoalMeta = document.getElementById('overview-goal-meta');
@@ -2110,6 +2189,7 @@ function mountShellOnce() {
   dom.modelsSectionTitle = document.getElementById('models-section-title');
   dom.modelsSectionHint = document.getElementById('models-section-hint');
   dom.btnSelectAllVisible = document.getElementById('btn-select-all-visible');
+  dom.modelsWhitelistWarn = document.getElementById('models-whitelist-warn');
   dom.modelsGroupsList = document.getElementById('models-groups-list');
 
   dom.lblReclaimTitle = document.getElementById('lbl-reclaim-title');
@@ -2207,24 +2287,12 @@ function bindEventsOnce() {
     setScreen('home');
   });
 
+  // F5: Manual refresh refreshes the currently viewed turn without forcibly unpinning
+  // a historical turn the user intentionally selected (use #new-active-plan-banner to jump).
   dom.btnRefresh.addEventListener('click', () => {
     dom.btnRefresh.classList.remove('is-spinning');
     void dom.btnRefresh.offsetWidth;
     dom.btnRefresh.classList.add('is-spinning');
-    state.userPinnedOldPlan = false;
-    const newerActive = findNewerActiveConversationPlan(state.dashboard);
-    if (newerActive) {
-      bumpContextGeneration();
-      state.selectedPlanId = newerActive.id;
-      state.boundPlanId = newerActive.id;
-      state.newerActivePlanNotice = null;
-      state.boardFilter = FEED_FILTER_ALL;
-      state.switchingContext = true;
-      clearTransientMonitorContext();
-    } else if (dom.newActivePlanBanner) {
-      state.newerActivePlanNotice = null;
-      dom.newActivePlanBanner.hidden = true;
-    }
     loadState(false);
     refreshCodexStatusAction(false);
   });
@@ -2261,11 +2329,26 @@ function bindEventsOnce() {
     patchSettingsScopeBar();
   });
 
-  // Tab rail clicks
-  dom.homeTabRail.querySelectorAll('.home-tab').forEach((btn) => {
+  // Tab rail clicks & WAI-ARIA arrow-key navigation (V22)
+  const homeTabBtns = [...dom.homeTabRail.querySelectorAll('.home-tab')];
+  homeTabBtns.forEach((btn, idx) => {
     btn.addEventListener('click', () => {
       setSubView(btn.dataset.subview);
       patchMonitorViews();
+    });
+    btn.addEventListener('keydown', (e) => {
+      let targetIdx = -1;
+      if (e.key === 'ArrowRight') targetIdx = (idx + 1) % homeTabBtns.length;
+      else if (e.key === 'ArrowLeft') targetIdx = (idx - 1 + homeTabBtns.length) % homeTabBtns.length;
+      else if (e.key === 'Home') targetIdx = 0;
+      else if (e.key === 'End') targetIdx = homeTabBtns.length - 1;
+      if (targetIdx < 0) return;
+      e.preventDefault();
+      const nextBtn = homeTabBtns[targetIdx];
+      if (!nextBtn) return;
+      setSubView(nextBtn.dataset.subview);
+      patchMonitorViews();
+      nextBtn.focus({ preventScroll: true });
     });
   });
 
@@ -2329,8 +2412,35 @@ function bindEventsOnce() {
     dom.tasksCaret.classList.toggle('is-open', state.tasksOpen);
   });
 
-  // Delegated jump-to-chat clicks & keyboard activation in Overview
+  // Delegated jump-to-chat clicks, retry actions & keyboard activation in Overview
   dom.paneOverview.addEventListener('click', (e) => {
+    const wakeRetryBtn = e.target.closest('#btn-autowake-retry');
+    if (wakeRetryBtn) {
+      e.stopPropagation();
+      const plan = state.dashboard?.activePlan;
+      if (plan?.id) retryAutoWakeAction(plan.id);
+      return;
+    }
+    const wakeCopyBtn = e.target.closest('#btn-autowake-copy');
+    if (wakeCopyBtn) {
+      e.stopPropagation();
+      copyPlanSummaryAction(state.dashboard?.activePlan, state.dashboard?.workerStates || []);
+      return;
+    }
+    const retryWorkerBtn = e.target.closest('button[data-retry-worker]');
+    if (retryWorkerBtn) {
+      e.stopPropagation();
+      const plan = state.dashboard?.activePlan;
+      const wName = retryWorkerBtn.dataset.retryWorker;
+      if (plan?.id && wName) retryFailedWorkerAction(plan.id, wName);
+      return;
+    }
+    const followupBtn = e.target.closest('button[data-followup-worker]');
+    if (followupBtn) {
+      e.stopPropagation();
+      jumpToWorkerChat(followupBtn.dataset.followupWorker, { focusComposer: true });
+      return;
+    }
     const target = e.target.closest('[data-jump-worker]');
     if (target?.dataset?.jumpWorker) {
       jumpToWorkerChat(target.dataset.jumpWorker);
@@ -2599,6 +2709,20 @@ function bindEventsOnce() {
         patchMembersSubView();
         patchFeedSubView(false);
       }
+      return;
+    }
+    const retryWorkerBtn = e.target.closest('button[data-retry-worker]');
+    if (retryWorkerBtn) {
+      e.stopPropagation();
+      const plan = state.dashboard?.activePlan;
+      const wName = retryWorkerBtn.dataset.retryWorker;
+      if (plan?.id && wName) retryFailedWorkerAction(plan.id, wName);
+      return;
+    }
+    const followupBtn = e.target.closest('button[data-followup-worker]');
+    if (followupBtn) {
+      e.stopPropagation();
+      jumpToWorkerChat(followupBtn.dataset.followupWorker, { focusComposer: true });
       return;
     }
     const winBtn = e.target.closest('button[data-open-win]');
@@ -3061,8 +3185,81 @@ function filterExecutedConvPlans(rawPlans, activePlan) {
   });
 }
 
+const POLICY_BLOCKED_ERROR_RE =
+  /flagged\s+for\s+possible\s+cybersecurity\s+risk|daybreak\s+access|content\s+was\s+flagged|safety\s+system\s+blocked|policy\s+violation/i;
+
+function isPolicyBlockedErrorText(errLike) {
+  if (!errLike) return false;
+  const text =
+    typeof errLike === 'string'
+      ? errLike
+      : typeof errLike === 'object'
+        ? String(errLike.message || errLike.error || '')
+        : String(errLike);
+  return Boolean(text && POLICY_BLOCKED_ERROR_RE.test(text));
+}
+
+function resolveUiWorkerResumability(plan, worker, st) {
+  const eff = getWorkerEffectiveStatus(plan, st);
+  const norm = normalizeAvatarStatus(eff);
+  if (norm === 'running' || norm === 'stopping') {
+    return { resumable: false, reason: 'active', policyBlocked: false };
+  }
+  const lastTurnErr =
+    Array.isArray(st?.turns) && st.turns.length > 0
+      ? st.turns[st.turns.length - 1]?.error || ''
+      : '';
+  const policyBlocked = Boolean(
+    st?.policyBlocked === true ||
+      (eff === 'failed' && (isPolicyBlockedErrorText(st?.error) || isPolicyBlockedErrorText(lastTurnErr))),
+  );
+  const threadId = st?.threadId ? String(st.threadId).trim() : '';
+  if (!threadId) {
+    return { resumable: false, reason: 'no_thread', policyBlocked };
+  }
+  if (st.sessionReclaimedAt || st.reclaimedAt || st.resumableReason === 'session_reclaimed') {
+    return { resumable: false, reason: 'session_reclaimed', policyBlocked };
+  }
+  const wsMode = String(st.workspace || worker?.workspace || '').trim();
+  const isIsolatedWorktree = Boolean(
+    st.worktreePath || st.worktreeReclaimedAt || wsMode === 'share' || wsMode === 'branch',
+  );
+  const workdirRemoved = Boolean(
+    st.workingDirResumable === false ||
+      st.resumableReason === 'workdir_removed' ||
+      st.worktreeReclaimedAt ||
+      (isIsolatedWorktree && st.worktreeCleaned),
+  );
+  if (workdirRemoved) {
+    return { resumable: false, reason: 'workdir_removed', policyBlocked };
+  }
+  if (policyBlocked || st.resumableReason === 'policy_blocked') {
+    return { resumable: false, reason: 'policy_blocked', policyBlocked: true };
+  }
+  if (st.resumable === false && st.resumableReason) {
+    return { resumable: false, reason: st.resumableReason, policyBlocked };
+  }
+  return { resumable: true, reason: null, policyBlocked: false };
+}
+
+function formatNonResumableReasonPill(reason, loc) {
+  if (reason === 'session_reclaimed') {
+    return { text: t(loc, 'workerNonResumableReclaimed'), cls: 'is-warn' };
+  }
+  if (reason === 'workdir_removed') {
+    return { text: t(loc, 'workerNonResumableWorkdir'), cls: 'is-warn' };
+  }
+  if (reason === 'policy_blocked') {
+    return { text: t(loc, 'workerPolicyBlockedDetail'), cls: 'is-warn' };
+  }
+  if (reason === 'no_thread') {
+    return { text: t(loc, 'workerNonResumableNoThread'), cls: 'is-muted' };
+  }
+  return null;
+}
+
 function resolvePlanMemoryBadge(plan, resolvedStatus, activePlan = null, workerStates = []) {
-  if (!plan) return null;
+  if (!plan) return { kind: 'none', resumableCount: 0, totalCount: 0 };
   if (
     resolvedStatus === 'running' ||
     resolvedStatus === 'stopping' ||
@@ -3070,31 +3267,55 @@ function resolvePlanMemoryBadge(plan, resolvedStatus, activePlan = null, workerS
     resolvedStatus === 'awaiting_approval' ||
     resolvedStatus === 'approved'
   ) {
-    return null;
+    return { kind: 'none', resumableCount: 0, totalCount: 0 };
   }
-  if (
-    plan.hasResumableThread === true ||
-    Number(plan.resumableCount || 0) > 0 ||
-    plan.memoryState === 'resumable'
-  ) {
-    return 'resumable';
+
+  let totalCount = Number(plan.workerCount || 0);
+  let resumableCount = null;
+
+  if (plan.id && plan.id === activePlan?.id && Array.isArray(activePlan.workers) && activePlan.workers.length > 0 && Array.isArray(workerStates) && workerStates.length > 0) {
+    totalCount = activePlan.workers.length;
+    resumableCount = activePlan.workers.reduce((acc, w) => {
+      const st = workerStates.find((x) => x.workerName === w.name) || null;
+      return acc + (resolveUiWorkerResumability(activePlan, w, st).resumable ? 1 : 0);
+    }, 0);
+  } else if (Array.isArray(plan.workersSummary) && plan.workersSummary.length > 0) {
+    totalCount = plan.workersSummary.length;
+    resumableCount = plan.workersSummary.filter((w) => w && w.resumable === true).length;
+  } else if (Object.hasOwn(plan, 'resumableCount') && Number.isFinite(Number(plan.resumableCount))) {
+    resumableCount = Math.max(0, Number(plan.resumableCount));
+  } else if (plan.memoryState === 'archived' || plan.hasResumableThread === false) {
+    resumableCount = 0;
+  } else if (plan.hasResumableThread === true || plan.memoryState === 'resumable') {
+    resumableCount = Math.max(1, totalCount);
   }
-  if (plan.memoryState === 'archived') {
-    return 'archived';
+
+  if (resumableCount === null) {
+    return { kind: 'none', resumableCount: 0, totalCount };
   }
-  if (
-    plan.hasResumableThread === false ||
-    (Object.hasOwn(plan, 'resumableCount') && Number(plan.resumableCount) === 0)
-  ) {
-    return 'archived';
+  if (resumableCount <= 0 || plan.memoryState === 'archived') {
+    return { kind: 'archived', resumableCount: 0, totalCount };
   }
-  if (plan.id && plan.id === activePlan?.id && Array.isArray(workerStates) && workerStates.length > 0) {
-    const anyResumable = workerStates.some(
-      (ws) => ws?.threadId && !ws?.sessionReclaimedAt && ws.status !== 'running' && ws.status !== 'stopping',
-    );
-    return anyResumable ? 'resumable' : 'archived';
+
+  const isFailedOrStopped =
+    resolvedStatus === 'failed' ||
+    resolvedStatus === 'interrupted' ||
+    resolvedStatus === 'cancelled';
+
+  // Never show a loud full-green resumable badge on failed/interrupted/cancelled turns
+  // or when only a subset of workers are resumable — show neutral X/N count instead.
+  if (isFailedOrStopped || (totalCount > 0 && resumableCount < totalCount)) {
+    return {
+      kind: 'partial',
+      resumableCount,
+      totalCount: Math.max(totalCount, resumableCount),
+    };
   }
-  return null;
+  return {
+    kind: 'all_resumable',
+    resumableCount,
+    totalCount: Math.max(totalCount, resumableCount),
+  };
 }
 
 function hasExecutedWorkerEvidence(workerStates) {
@@ -3226,11 +3447,13 @@ function patchConvPlanPicker() {
   });
   const turnById = new Map(creationOrder.map((plan, index) => [plan.id, index + 1]));
 
+  const latestTurnId = creationOrder.length > 0 ? creationOrder[creationOrder.length - 1]?.id : convPlans[0]?.id;
+
   const sig = convPlans
     .map((p) => {
       const st = resolveConvStatus(p);
-      const memBadge = resolvePlanMemoryBadge(p, st, activePlan, workerStates) || '';
-      return `${p.id}|${turnById.get(p.id)}|${st}|${memBadge}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.stoppingCount || 0}|${p.swarmTitle || p.goal || p.id}|${p.updatedAt || p.createdAt || ''}|${loc}`;
+      const memInfo = resolvePlanMemoryBadge(p, st, activePlan, workerStates);
+      return `${p.id}|${turnById.get(p.id)}|${st}|${memInfo.kind}:${memInfo.resumableCount}/${memInfo.totalCount}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.stoppingCount || 0}|${p.swarmTitle || p.goal || p.id}|${p.updatedAt || p.createdAt || ''}|${loc}`;
     })
     .join(';;');
 
@@ -3244,13 +3467,9 @@ function patchConvPlanPicker() {
       const turnPrefix = t(loc, 'convTurnOptionPrefix', { turn: turnNum });
       const resolvedSt = resolveConvStatus(p);
       const stTxt = statusLabel(resolvedSt, loc, 'plan');
-      const memBadge = resolvePlanMemoryBadge(p, resolvedSt, activePlan, workerStates);
+      const memInfo = resolvePlanMemoryBadge(p, resolvedSt, activePlan, workerStates);
       const memSuffix =
-        memBadge === 'resumable'
-          ? ` · ${t(loc, 'convMemoryResumable')}`
-          : memBadge === 'archived'
-            ? ` · ${t(loc, 'convMemoryArchived')}`
-            : '';
+        memInfo.kind === 'archived' ? ` · ${t(loc, 'convMemoryArchived')}` : '';
       const timeStr = formatPlanTimeShort(p.updatedAt || p.createdAt);
       opt.textContent = `${turnPrefix} · [${stTxt}] ${p.swarmTitle || p.goal || p.id} (${p.completedCount || 0}/${p.workerCount || 0})${memSuffix}${timeStr ? ` · ${timeStr}` : ''}`;
       frag.appendChild(opt);
@@ -3263,20 +3482,33 @@ function patchConvPlanPicker() {
     dom.convPlanSelect.value = activeId;
   }
 
+  const isViewingOlderTurn = Boolean(activeId && latestTurnId && activeId !== latestTurnId);
+  dom.convPlanBar.classList.toggle('is-historical', isViewingOlderTurn);
+  dom.convPlanBar.dataset.historical = isViewingOlderTurn ? '1' : '0';
+
   if (dom.convTurnBadge) {
     const selectedSummary = convPlans.find((p) => p.id === activeId) || convPlans[0] || null;
     const selStatus = selectedSummary ? resolveConvStatus(selectedSummary) : null;
-    const selMemBadge = resolvePlanMemoryBadge(selectedSummary, selStatus, activePlan, workerStates);
-    if (selMemBadge === 'resumable') {
-      dom.convTurnBadge.hidden = false;
-      dom.convTurnBadge.className = 'conv-turn-badge is-resumable';
-      dom.convTurnBadge.textContent = t(loc, 'convMemoryResumable');
-    } else if (selMemBadge === 'archived') {
+    const selMem = resolvePlanMemoryBadge(selectedSummary, selStatus, activePlan, workerStates);
+    if (selMem.kind === 'archived') {
       dom.convTurnBadge.hidden = false;
       dom.convTurnBadge.className = 'conv-turn-badge is-archived';
       dom.convTurnBadge.textContent = t(loc, 'convMemoryArchived');
+    } else if (selMem.kind === 'partial') {
+      dom.convTurnBadge.hidden = false;
+      dom.convTurnBadge.className = 'conv-turn-badge is-partial';
+      dom.convTurnBadge.textContent = t(loc, 'convMemoryPartialResumable', {
+        resumable: selMem.resumableCount,
+        total: selMem.totalCount,
+      });
+    } else if (isViewingOlderTurn) {
+      dom.convTurnBadge.hidden = false;
+      dom.convTurnBadge.className = 'conv-turn-badge is-historical';
+      dom.convTurnBadge.textContent = t(loc, 'convTurnHistoricalTag');
     } else {
       dom.convTurnBadge.hidden = true;
+      dom.convTurnBadge.className = 'conv-turn-badge';
+      dom.convTurnBadge.textContent = '';
     }
   }
 }
@@ -3708,11 +3940,51 @@ function patchOverviewSubView(plan, workerStates) {
   dom.tasksAcc.inert = !state.tasksOpen;
   dom.tasksCaret.classList.toggle('is-open', state.tasksOpen);
 
+  // F2: Auto-wake delivery status / failure recovery banner
+  if (dom.autoWakeBanner) {
+    const aw = state.dashboard?.autoWakeStatus || null;
+    const awExhausted =
+      plan.status === 'launched' && aw && aw.disarmedReason === 'max_retries_exceeded';
+    const awRetrying =
+      plan.status === 'launched' && aw && aw.armed && aw.attempts > 0 && Boolean(aw.lastError);
+    const awOffline =
+      plan.status === 'launched' && aw && aw.armed && aw.sidecarAlive === false;
+    const awSig = `${loc}|${plan.id}|${awExhausted ? 'ex' : awRetrying ? 're' : awOffline ? 'off' : 'ok'}|${aw?.attempts || 0}|${aw?.lastError || ''}|${state.autoWakeRetrying ? '1' : '0'}`;
+    if (!awExhausted && !awRetrying && !awOffline) {
+      dom.autoWakeBanner.hidden = true;
+      dom.autoWakeBanner.dataset.sig = '';
+      dom.autoWakeBanner.innerHTML = '';
+    } else if (dom.autoWakeBanner.dataset.sig !== awSig) {
+      dom.autoWakeBanner.dataset.sig = awSig;
+      dom.autoWakeBanner.hidden = false;
+      dom.autoWakeBanner.className = `autowake-banner${awExhausted ? ' is-danger' : ''}`;
+      const titleTxt = awExhausted
+        ? t(loc, 'autoWakeBannerExhaustedTitle', { attempts: aw.attempts || 3 })
+        : awRetrying
+          ? t(loc, 'autoWakeBannerRetryingTitle', { attempts: aw.attempts || 1 })
+          : t(loc, 'autoWakeBannerOfflineTitle');
+      const detailTxt = aw?.lastError ? String(aw.lastError) : '';
+      const showRetryBtn = awExhausted || awRetrying;
+      dom.autoWakeBanner.innerHTML = `
+        <div class="autowake-banner-copy">
+          <div class="autowake-banner-title">${escapeHtml(titleTxt)}</div>
+          ${detailTxt ? `<div class="autowake-banner-detail mono">${escapeHtml(detailTxt)}</div>` : ''}
+        </div>
+        <div class="autowake-banner-actions">
+          ${showRetryBtn ? `<button type="button" id="btn-autowake-retry" class="dala-pill-cta dala-trans" style="padding:4px 12px;" ${state.autoWakeRetrying ? 'disabled' : ''}>${escapeHtml(t(loc, 'autoWakeRetryBtn'))}</button>` : ''}
+          <button type="button" id="btn-autowake-copy" class="dala-ghost-pill dala-trans" style="padding:4px 12px;">${escapeHtml(t(loc, 'autoWakeCopySummaryBtn'))}</button>
+        </div>
+      `;
+    }
+  }
+
   const ovSig = `${loc}|${plan.id}|${workers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
       const eff = getWorkerEffectiveStatus(plan, st);
-      return `${w.name}:${eff}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${st?.turns?.length || 0}:${fastTextHash(st?.currentActivity || '')}:${fastTextHash(st?.lastMessage || '')}`;
+      const rInfo = resolveUiWorkerResumability(plan, w, st);
+      const retrying = state.retryingWorkers.has(`${plan.id}:${w.name}`) ? '1' : '0';
+      return `${w.name}:${eff}:${rInfo.resumable ? '1' : '0'}:${rInfo.reason || ''}:${retrying}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${st?.turns?.length || 0}:${fastTextHash(st?.currentActivity || '')}:${fastTextHash(st?.lastMessage || '')}`;
     })
     .join('|')}`;
 
@@ -3742,7 +4014,7 @@ function patchOverviewSubView(plan, workerStates) {
     })
     .join('');
 
-  // Threads list (real status/activity pills — NO fake guessed percentages!)
+  // Threads list (real status/activity pills + lightweight per-worker follow-up entry)
   dom.overviewThreads.innerHTML = workers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
@@ -3751,8 +4023,23 @@ function patchOverviewSubView(plan, workerStates) {
       const av = getWorkerAvatar(w.name, workers);
       const oneLine = getWorkerOneLine(plan, w, st, loc);
       const prog = getWorkerProgress(plan, st, loc);
+      const rInfo = resolveUiWorkerResumability(plan, w, st);
+      const rowTitle = rInfo.resumable
+        ? t(loc, 'overviewRowFollowupTitle', { name: w.name })
+        : t(loc, 'overviewRowJumpTitle', { name: w.name });
+      const canRetryLaunch = plan.status === 'launched' && eff === 'failed' && !st?.threadId;
+      const isRetryingLaunch = state.retryingWorkers.has(`${plan.id}:${w.name}`);
+      const actionCueHtml = prog.isActive
+        ? ''
+        : canRetryLaunch
+          ? `<button type="button" class="dala-ghost-pill dala-trans thread-followup-btn" data-retry-worker="${escapeHtml(w.name)}" ${isRetryingLaunch ? 'disabled' : ''} title="${escapeHtml(t(loc, 'workerRetryLaunchTitle', { name: w.name }))}">${escapeHtml(isRetryingLaunch ? t(loc, 'workerRetryingBtn') : t(loc, 'workerRetryLaunchBtn'))}</button>`
+          : rInfo.resumable
+            ? `<button type="button" class="dala-ghost-pill dala-trans thread-followup-btn" data-followup-worker="${escapeHtml(w.name)}" title="${escapeHtml(t(loc, 'memberFollowupTitle', { name: w.name }))}">${escapeHtml(t(loc, 'memberFollowupBtn'))}</button>`
+            : rInfo.reason === 'policy_blocked'
+              ? `<span class="thread-resume-tag is-restricted" title="${escapeHtml(t(loc, 'workerPolicyBlockedDetail'))}">${escapeHtml(t(loc, 'workerPolicyBlockedTag'))}</span>`
+              : '';
       return `
-        <div class="dala-row-card dala-trans thread-row" data-jump-worker="${escapeHtml(w.name)}" role="button" tabindex="0">
+        <div class="dala-row-card dala-trans thread-row" data-jump-worker="${escapeHtml(w.name)}" role="button" tabindex="0" title="${escapeHtml(rowTitle)}">
           <div class="thread-left">
             ${renderAvatarBadge(av, 34, eff)}
             <div class="thread-text">
@@ -3764,6 +4051,7 @@ function patchOverviewSubView(plan, workerStates) {
             </div>
           </div>
           <div class="thread-right">
+            ${actionCueHtml}
             <span class="thread-state-pill is-${escapeHtml(prog.norm)}" data-status="${escapeHtml(eff)}" style="color:${sc.text};background:${sc.bg};border-color:${sc.border};">
               ${prog.isActive ? '<span class="spin-ring thread-spin" aria-hidden="true"></span>' : `<span aria-hidden="true">${sc.icon}</span>`}
               <span>${escapeHtml(prog.label)}</span>
@@ -4498,19 +4786,58 @@ function patchFeedStreamOnly(animateBody = false, opts = {}) {
 
   if (state.boardMode === 'chat') {
     stepPayloadByKey.clear();
-    const blocks = [];
-    for (const w of targetWorkers) {
+    const entries = [];
+    targetWorkers.forEach((w, workerIdx) => {
       const st = workerStates.find((x) => x.workerName === w.name);
       const turns = buildWorkerTurnsViewModel(plan, w, st, loc);
-      for (const tr of turns) {
-        blocks.push(renderNativeTurnHtml(plan, w, st, tr, isAll, loc));
-      }
+      turns.forEach((tr, turnIdx) => {
+        const rawTs = tr.ts || tr.events?.[0]?.ts || '';
+        const parsedMs = Date.parse(rawTs);
+        entries.push({
+          w,
+          st,
+          tr,
+          workerIdx,
+          turnIdx,
+          sortMs: Number.isFinite(parsedMs) ? parsedMs : Number.MAX_SAFE_INTEGER,
+        });
+      });
+    });
+    if (isAll && entries.length > 1) {
+      entries.sort(
+        (a, b) =>
+          a.sortMs - b.sortMs || a.workerIdx - b.workerIdx || a.turnIdx - b.turnIdx,
+      );
     }
+    const blocks = entries.map(({ w, st, tr }) =>
+      renderNativeTurnHtml(plan, w, st, tr, isAll, loc),
+    );
+    // V22: Capture focused feed control before innerHTML repaint so keyboard focus is preserved
+    const prevFocusEl =
+      document.activeElement && dom.boardStream.contains(document.activeElement)
+        ? document.activeElement
+        : null;
+    const focusRestoreSelector = prevFocusEl
+      ? prevFocusEl.dataset?.toggleStep
+        ? `button[data-toggle-step="${typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(prevFocusEl.dataset.toggleStep) : prevFocusEl.dataset.toggleStep}"]`
+        : prevFocusEl.dataset?.toggleThought
+          ? `button[data-toggle-thought="${typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(prevFocusEl.dataset.toggleThought) : prevFocusEl.dataset.toggleThought}"]`
+          : prevFocusEl.dataset?.openFile
+            ? `button[data-open-file="${typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(prevFocusEl.dataset.openFile) : prevFocusEl.dataset.openFile}"]`
+            : null
+      : null;
     dom.boardStream.innerHTML = blocks.length
       ? blocks.join('<hr class="board-divider" />')
       : `<div class="tiny" style="text-align:center;padding:24px;">${escapeHtml(t(loc, 'feedEmpty'))}</div>`;
+    if (focusRestoreSelector) {
+      dom.boardStream.querySelector(focusRestoreSelector)?.focus({ preventScroll: true });
+    }
   } else {
     const rows = buildCompactLogEntries(workers, targetWorkers, workerStates);
+    const prevRawFocus =
+      document.activeElement && dom.boardStream.contains(document.activeElement)
+        ? document.activeElement.dataset?.rawKey || null
+        : null;
     if (rows.length === 0) {
       dom.boardStream.innerHTML = `<div class="tiny" style="text-align:center;padding:24px;">${escapeHtml(t(loc, 'feedEmpty'))}</div>`;
     } else {
@@ -4540,6 +4867,10 @@ function patchFeedStreamOnly(animateBody = false, opts = {}) {
             .join('')}
         </div>
       `;
+      if (prevRawFocus) {
+        const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(prevRawFocus) : prevRawFocus;
+        dom.boardStream.querySelector(`.raw-log-row[data-raw-key="${esc}"]`)?.focus({ preventScroll: true });
+      }
     }
   }
 
@@ -4608,34 +4939,44 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
   const norm = normalizeAvatarStatus(eff);
   const isStopping = eff === 'stopping';
   const isRun = norm === 'running';
-  const isReclaimed = Boolean(activeSt?.sessionReclaimedAt);
+  const resumeInfo = resolveUiWorkerResumability(plan, activeWorker, activeSt);
+  const isReclaimed = resumeInfo.reason === 'session_reclaimed';
+  const isWorkdirRemoved = resumeInfo.reason === 'workdir_removed';
+  const isPolicyBlocked = resumeInfo.policyBlocked;
+  const canResumeInFeed = resumeInfo.resumable || isPolicyBlocked;
   const isSending = state.sendingFollowups.has(key);
   const hasThread = Boolean(activeSt?.threadId);
-  const canSend = hasThread && !isRun && !isStopping && !isReclaimed && !isSending;
+  const canSend = hasThread && canResumeInFeed && !isRun && !isStopping && !isSending;
 
   const placeholder = isReclaimed
     ? t(loc, 'followupDisabledReclaimed')
-    : isStopping
-      ? t(loc, 'composerPlaceholderStopping', { name: activeWorker.name })
-      : isRun
-        ? t(loc, 'composerPlaceholderRunning', { name: activeWorker.name })
-        : !hasThread
-          ? t(loc, 'followupDisabledNoThread')
-          : t(loc, 'composerPlaceholder', { name: activeWorker.name });
+    : isWorkdirRemoved
+      ? t(loc, 'followupDisabledWorkdirRemoved')
+      : isStopping
+        ? t(loc, 'composerPlaceholderStopping', { name: activeWorker.name })
+        : isRun
+          ? t(loc, 'composerPlaceholderRunning', { name: activeWorker.name })
+          : !hasThread
+            ? t(loc, 'followupDisabledNoThread')
+            : t(loc, 'composerPlaceholder', { name: activeWorker.name });
 
   const hintText = isReclaimed
     ? t(loc, 'followupDisabledReclaimed')
-    : isStopping
-      ? t(loc, 'composerHintStopping')
-      : !hasThread
-        ? t(loc, 'followupDisabledNoThread')
-        : norm === 'failed'
-          ? t(loc, 'composerHintFailed')
-          : norm === 'interrupted'
-            ? t(loc, 'composerHintInterrupted')
-            : isRun
-              ? t(loc, 'composerHintRunning')
-              : t(loc, 'composerHintReady');
+    : isWorkdirRemoved
+      ? t(loc, 'followupDisabledWorkdirRemoved')
+      : isStopping
+        ? t(loc, 'composerHintStopping')
+        : !hasThread
+          ? t(loc, 'followupDisabledNoThread')
+          : isPolicyBlocked
+            ? t(loc, 'composerHintPolicyBlocked')
+            : norm === 'failed'
+              ? t(loc, 'composerHintFailed')
+              : norm === 'interrupted'
+                ? t(loc, 'composerHintInterrupted')
+                : isRun
+                  ? t(loc, 'composerHintRunning')
+                  : t(loc, 'composerHintReady');
 
   const tokTxt = formatWorkerTokens(activeSt, loc);
   const sendLabel = isSending
@@ -4723,16 +5064,17 @@ function patchMembersSubView() {
   const workerStates = state.dashboard.workerStates || [];
   const workers = plan.workers || [];
 
-  const sig = `${loc}|${plan.id}|${state.stopSingleArmed || ''}|${[...state.expandedMembers].join(',')}|${workers
+  const sig = `${loc}|${plan.id}|${state.stopSingleArmed || ''}|${[...state.retryingWorkers].join(',')}|${[...state.expandedMembers].join(',')}|${workers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
       const eff = getWorkerEffectiveStatus(plan, st);
+      const rInfo = resolveUiWorkerResumability(plan, w, st);
       const singleStopKey = `${plan.id}:${w.name}`;
       const stopping =
         eff === 'stopping' ||
         state.stoppingKeys.has(singleStopKey) ||
         state.stoppingKeys.has(`${plan.id}:__all__`);
-      return `${w.name}:${eff}:${w.workspace || 'share'}:${w.sandbox || ''}:${stopping ? '1' : '0'}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${fastTextHash(st?.lastMessage || '')}:${fastTextHash(st?.currentActivity || '')}:${Boolean(st?.sessionReclaimedAt)}`;
+      return `${w.name}:${eff}:${rInfo.resumable ? '1' : '0'}:${rInfo.reason || ''}:${w.workspace || 'share'}:${w.sandbox || ''}:${stopping ? '1' : '0'}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${fastTextHash(st?.lastMessage || '')}:${fastTextHash(st?.currentActivity || '')}:${Boolean(st?.sessionReclaimedAt)}`;
     })
     .join('|')}`;
 
@@ -4767,6 +5109,21 @@ function patchMembersSubView() {
       const wsTip = formatWorkspaceTooltip(wsMode, loc);
       const sandboxLabel = w.sandbox ? formatSandboxLabel(w.sandbox, loc) : '';
       const sandboxCls = w.sandbox === 'read-only' ? 'is-ro' : 'is-rw';
+      const resumeInfo = resolveUiWorkerResumability(plan, w, st);
+      const nonResumablePill = !isRun && !resumeInfo.resumable
+        ? formatNonResumableReasonPill(resumeInfo.reason, loc)
+        : null;
+      const canRetryLaunch = plan.status === 'launched' && eff === 'failed' && !st?.threadId;
+      const isRetryingLaunch = state.retryingWorkers.has(`${plan.id}:${w.name}`);
+      const headActionHtml = isRun
+        ? `<button type="button" class="dala-danger-pill${armed ? ' is-solid is-armed' : ''} dala-trans worker-card-stop-btn" data-stop-worker-card="${escapeHtml(w.name)}" data-stop-worker="${escapeHtml(w.name)}" data-armed="${armed ? '1' : '0'}" ${stopping ? 'disabled' : ''} title="${escapeHtml(t(loc, 'workerStopTitle', { name: w.name }))}">${escapeHtml(stopping ? t(loc, 'statusStopping') : armed ? t(loc, 'workerCardStopConfirm') : t(loc, 'workerCardStopBtn'))}</button>`
+        : canRetryLaunch
+          ? `<button type="button" class="dala-ghost-pill dala-trans member-followup-btn" data-retry-worker="${escapeHtml(w.name)}" ${isRetryingLaunch ? 'disabled' : ''} title="${escapeHtml(t(loc, 'workerRetryLaunchTitle', { name: w.name }))}">${escapeHtml(isRetryingLaunch ? t(loc, 'workerRetryingBtn') : t(loc, 'workerRetryLaunchBtn'))}</button>`
+          : resumeInfo.resumable
+            ? `<button type="button" class="dala-ghost-pill dala-trans member-followup-btn" data-followup-worker="${escapeHtml(w.name)}" title="${escapeHtml(t(loc, 'memberFollowupTitle', { name: w.name }))}">${escapeHtml(t(loc, 'memberFollowupBtn'))}</button>`
+            : resumeInfo.reason === 'policy_blocked'
+              ? `<span class="member-status-tag is-restricted" title="${escapeHtml(t(loc, 'workerPolicyBlockedDetail'))}">${escapeHtml(t(loc, 'workerPolicyBlockedTag'))}</span>`
+              : '';
 
       return `
         <div class="dala-surface member-card">
@@ -4781,11 +5138,7 @@ function patchMembersSubView() {
               <div class="member-head-right">
                 ${durTxt || tokTxt ? `<span class="tiny mono">${escapeHtml([durTxt, tokTxt].filter(Boolean).join(' · '))}</span>` : ''}
                 <span style="color:${sc.text};font-weight:500;">${sc.icon} ${escapeHtml(statusLabel(eff, loc, 'worker'))}</span>
-                ${
-                  isRun
-                    ? `<button type="button" class="dala-danger-pill${armed ? ' is-solid is-armed' : ''} dala-trans worker-card-stop-btn" data-stop-worker-card="${escapeHtml(w.name)}" data-stop-worker="${escapeHtml(w.name)}" data-armed="${armed ? '1' : '0'}" ${stopping ? 'disabled' : ''} title="${escapeHtml(t(loc, 'workerStopTitle', { name: w.name }))}">${escapeHtml(stopping ? t(loc, 'statusStopping') : armed ? t(loc, 'workerCardStopConfirm') : t(loc, 'workerCardStopBtn'))}</button>`
-                    : ''
-                }
+                ${headActionHtml}
               </div>
             </div>
             <div class="member-oneline">${escapeHtml(oneLine)}</div>
@@ -4813,8 +5166,8 @@ function patchMembersSubView() {
                         : ''
                     }
                     ${
-                      st?.sessionReclaimedAt
-                        ? `<span class="meta-pill" style="color:var(--saffron);border-color:var(--saffron-border);">${escapeHtml(t(loc, 'workerReclaimedTag'))}</span>`
+                      nonResumablePill
+                        ? `<span class="meta-pill ${nonResumablePill.cls}" data-non-resumable-reason="${escapeHtml(resumeInfo.reason)}">${escapeHtml(nonResumablePill.text)}</span>`
                         : ''
                     }
                   </div>
@@ -5090,90 +5443,8 @@ function patchGraphSubView(forceRelayout = false) {
   const cy = H / 2;
   const m = collectPlanMetrics(plan, workerStates);
 
-  const ambientTris = [
-    { x: 0.10, y: 0.16, c: 'var(--graph-edge-running, var(--iris))', s: 7, r: 12 },
-    { x: 0.88, y: 0.14, c: 'var(--graph-edge-stopping, var(--saffron))', s: 6, r: 44 },
-    { x: 0.14, y: 0.84, c: 'var(--graph-edge-completed, var(--ok))', s: 7, r: -18 },
-    { x: 0.90, y: 0.82, c: 'var(--graph-edge-running, var(--iris))', s: 6, r: 28 },
-    { x: 0.62, y: 0.10, c: 'var(--iris-text)', s: 5, r: 70 },
-    { x: 0.34, y: 0.90, c: 'var(--graph-edge-stopping, var(--saffron))', s: 5, r: -35 },
-  ]
-    .map((tr) => {
-      const px = (tr.x * W).toFixed(1);
-      const py = (tr.y * H).toFixed(1);
-      return `<polygon points="0,-${tr.s} ${tr.s},${tr.s} -${tr.s},${tr.s}" transform="translate(${px},${py}) rotate(${tr.r})" fill="none" stroke="${tr.c}" stroke-width="1" opacity="0.30" />`;
-    })
-    .join('');
-
-  dom.graphStage.innerHTML = `
-    <svg id="hive-edges-svg" class="hive-edges-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.25, 195)}" ry="${Math.min(H * 0.27, 130)}" fill="none" stroke="var(--graph-ring-inner, var(--iris-border))" stroke-width="1" stroke-dasharray="4 6" />
-      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.40, 325)}" ry="${Math.min(H * 0.39, 185)}" fill="none" stroke="var(--graph-ring-outer, var(--border-2))" stroke-width="1" stroke-dasharray="3 8" />
-      ${ambientTris}
-      <g id="hive-edge-group"></g>
-    </svg>
-
-    <div class="hive-node is-hub" style="left:${cx}px;top:${cy}px;">
-      <div class="hive-halo">
-        ${renderAvatarBadge(COORDINATOR_BEE_CFG, 60, m.running > 0 ? 'running' : 'coordinator', m.running > 0 ? 'st-running' : 'st-coordinator')}
-      </div>
-      <div class="hive-node-pill" style="border-color:var(--graph-hub-border, var(--saffron-border));">
-        <span style="font-weight:500;">${escapeHtml(t(loc, 'graphCoordinatorTitle'))}</span>
-        <span style="color:var(--saffron);">${m.completed}/${m.total}</span>
-      </div>
-    </div>
-
-    ${workers
-      .map((w) => {
-        const st = workerStates.find((x) => x.workerName === w.name);
-        const eff = getWorkerEffectiveStatus(plan, st);
-        const norm = normalizeAvatarStatus(eff);
-        const pos = graphPhysics.nodes.get(w.name) || { x: cx, y: cy };
-        const av = getWorkerAvatar(w.name, workers);
-        const sc = statusPalette(eff);
-        const tipBelow = pos.y < 140;
-        const pillBorder =
-          eff === 'stopping'
-            ? 'border:1px dashed var(--saffron);'
-            : norm === 'running'
-              ? 'border-color:transparent;'
-              : norm === 'interrupted'
-                ? 'border:1px dashed var(--saffron);'
-                : `border-color:${sc.border};`;
-        const durTxt = st?.lastDurationMs ? formatDurationMs(st.lastDurationMs) : '';
-        const tokTxt = formatWorkerTokens(st, loc);
-        const wsMode = w.workspace || 'share';
-        const wsLabel = formatWorkspaceLabel(wsMode, loc);
-        const wsTip = formatWorkspaceTooltip(wsMode, loc);
-        const shortName = w.name.length > 14 ? `${w.name.slice(0, 13)}…` : w.name;
-        const stLabelText = statusLabel(eff, loc, 'worker');
-
-        return `
-          <div class="hive-node${tipBelow ? ' tip-below' : ''}" data-hive-node="${escapeHtml(w.name)}" role="button" tabindex="0" aria-label="@${escapeHtml(w.name)} (${escapeHtml(stLabelText)})" style="left:${pos.x.toFixed(1)}px;top:${pos.y.toFixed(1)}px;">
-            <div class="hive-tooltip">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                <span class="mono" style="font-weight:500;color:var(--fg);">@${escapeHtml(w.name)}</span>
-                <span style="color:${sc.text};">${sc.icon} ${escapeHtml(stLabelText)}</span>
-              </div>
-              <div class="tiny" style="color:var(--fg-2);">${escapeHtml(stripMarkdownInline(w.task || w.role || '', 72))}</div>
-              <div class="tiny mono">${escapeHtml(w.modelDisplayName || w.model)} · ${escapeHtml(w.reasoningEffort || 'high')}${durTxt ? ` · ${escapeHtml(durTxt)}` : ''}</div>
-              <div class="tiny mono" title="${escapeHtml(wsTip)}">${escapeHtml([tokTxt, wsLabel].filter(Boolean).join(' · '))}</div>
-            </div>
-            <div class="hive-halo">
-              ${renderAvatarBadge(av, 48, eff)}
-            </div>
-            <div class="hive-node-pill" style="${pillBorder}">
-              <span class="hive-pill-dot" style="background:${sc.main};"></span>
-              <span class="mono">${escapeHtml(shortName)}</span>
-            </div>
-          </div>
-        `;
-      })
-      .join('')}
-  `;
-
-  const edgeGroup = document.getElementById('hive-edge-group');
-  const drawSteadyEdges = () => {
+  const renderGraphEdges = () => {
+    const edgeGroup = document.getElementById('hive-edge-group');
     if (!edgeGroup) return;
     const html = [];
     workers.forEach((w, idx) => {
@@ -5204,7 +5475,161 @@ function patchGraphSubView(forceRelayout = false) {
     });
     edgeGroup.innerHTML = html.join('');
   };
-  drawSteadyEdges();
+  graphPhysics.drawEdgesFn = renderGraphEdges;
+
+  const buildNodeParts = (w) => {
+    const st = workerStates.find((x) => x.workerName === w.name);
+    const eff = getWorkerEffectiveStatus(plan, st);
+    const norm = normalizeAvatarStatus(eff);
+    const pos = graphPhysics.nodes.get(w.name) || { x: cx, y: cy };
+    const av = getWorkerAvatar(w.name, workers);
+    const sc = statusPalette(eff);
+    const tipBelow = pos.y < 140;
+    const pillBorder =
+      eff === 'stopping'
+        ? 'border:1px dashed var(--saffron);'
+        : norm === 'running'
+          ? 'border-color:transparent;'
+          : norm === 'interrupted'
+            ? 'border:1px dashed var(--saffron);'
+            : `border-color:${sc.border};`;
+    const durTxt = st?.lastDurationMs ? formatDurationMs(st.lastDurationMs) : '';
+    const tokTxt = formatWorkerTokens(st, loc);
+    const wsMode = w.workspace || 'share';
+    const wsLabel = formatWorkspaceLabel(wsMode, loc);
+    const wsTip = formatWorkspaceTooltip(wsMode, loc);
+    const shortName = w.name.length > 14 ? `${w.name.slice(0, 13)}…` : w.name;
+    const stLabelText = statusLabel(eff, loc, 'worker');
+    const tooltipHtml = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <span class="mono" style="font-weight:500;color:var(--fg);">@${escapeHtml(w.name)}</span>
+        <span style="color:${sc.text};">${sc.icon} ${escapeHtml(stLabelText)}</span>
+      </div>
+      <div class="tiny" style="color:var(--fg-2);">${escapeHtml(stripMarkdownInline(w.task || w.role || '', 72))}</div>
+      <div class="tiny mono">${escapeHtml(w.modelDisplayName || w.model)} · ${escapeHtml(w.reasoningEffort || 'high')}${durTxt ? ` · ${escapeHtml(durTxt)}` : ''}</div>
+      <div class="tiny mono" title="${escapeHtml(wsTip)}">${escapeHtml([tokTxt, wsLabel].filter(Boolean).join(' · '))}</div>
+    `;
+    return { eff, pos, av, sc, tipBelow, pillBorder, shortName, stLabelText, tooltipHtml };
+  };
+
+  const canPatchInPlace =
+    !forceRelayout &&
+    !planChanged &&
+    !widthChanged &&
+    !namesChanged &&
+    graphPhysics.renderedLocale === loc &&
+    Boolean(dom.graphStage.querySelector('#hive-edges-svg')) &&
+    dom.graphStage.querySelectorAll('[data-hive-node]').length === workers.length;
+
+  if (canPatchInPlace) {
+    const hubEl = dom.graphStage.querySelector('.hive-node.is-hub');
+    const hubRunningKey = m.running > 0 ? 'running' : 'coordinator';
+    if (hubEl) {
+      const hubHalo = hubEl.querySelector('.hive-halo');
+      if (hubHalo && hubHalo.dataset.hubState !== hubRunningKey) {
+        hubHalo.dataset.hubState = hubRunningKey;
+        hubHalo.innerHTML = renderAvatarBadge(
+          COORDINATOR_BEE_CFG,
+          60,
+          hubRunningKey,
+          hubRunningKey === 'running' ? 'st-running' : 'st-coordinator',
+        );
+      }
+      const hubCount = hubEl.querySelector('[data-hub-count]');
+      if (hubCount) hubCount.textContent = `${m.completed}/${m.total}`;
+    }
+
+    const existingNodes = new Map();
+    dom.graphStage.querySelectorAll('[data-hive-node]').forEach((el) => {
+      existingNodes.set(el.dataset.hiveNode, el);
+    });
+
+    for (const w of workers) {
+      const el = existingNodes.get(w.name);
+      if (!el) continue;
+      const parts = buildNodeParts(w);
+      if (graphPhysics.activeDragName !== w.name) {
+        el.style.left = `${parts.pos.x.toFixed(1)}px`;
+        el.style.top = `${parts.pos.y.toFixed(1)}px`;
+        el.classList.toggle('tip-below', parts.tipBelow);
+      }
+      el.setAttribute('aria-label', `@${w.name} (${parts.stLabelText})`);
+      const tipEl = el.querySelector('.hive-tooltip');
+      if (tipEl) tipEl.innerHTML = parts.tooltipHtml;
+      const haloEl = el.querySelector('.hive-halo');
+      if (haloEl && haloEl.dataset.eff !== parts.eff) {
+        haloEl.dataset.eff = parts.eff;
+        haloEl.innerHTML = renderAvatarBadge(parts.av, 48, parts.eff);
+      }
+      const pillEl = el.querySelector('.hive-node-pill');
+      if (pillEl) pillEl.setAttribute('style', parts.pillBorder);
+      const dotEl = el.querySelector('.hive-pill-dot');
+      if (dotEl) dotEl.style.background = parts.sc.main;
+      positionGraphTooltip(el, dom.graphStage, W, H);
+    }
+
+    renderGraphEdges();
+    return;
+  }
+
+  const focusedNodeName =
+    document.activeElement?.closest?.('[data-hive-node]')?.dataset?.hiveNode || null;
+  graphPhysics.renderedLocale = loc;
+
+  const ambientTris = [
+    { x: 0.10, y: 0.16, c: 'var(--graph-edge-running, var(--iris))', s: 7, r: 12 },
+    { x: 0.88, y: 0.14, c: 'var(--graph-edge-stopping, var(--saffron))', s: 6, r: 44 },
+    { x: 0.14, y: 0.84, c: 'var(--graph-edge-completed, var(--ok))', s: 7, r: -18 },
+    { x: 0.90, y: 0.82, c: 'var(--graph-edge-running, var(--iris))', s: 6, r: 28 },
+    { x: 0.62, y: 0.10, c: 'var(--iris-text)', s: 5, r: 70 },
+    { x: 0.34, y: 0.90, c: 'var(--graph-edge-stopping, var(--saffron))', s: 5, r: -35 },
+  ]
+    .map((tr) => {
+      const px = (tr.x * W).toFixed(1);
+      const py = (tr.y * H).toFixed(1);
+      return `<polygon points="0,-${tr.s} ${tr.s},${tr.s} -${tr.s},${tr.s}" transform="translate(${px},${py}) rotate(${tr.r})" fill="none" stroke="${tr.c}" stroke-width="1" opacity="0.30" />`;
+    })
+    .join('');
+
+  const hubRunningKey = m.running > 0 ? 'running' : 'coordinator';
+  dom.graphStage.innerHTML = `
+    <svg id="hive-edges-svg" class="hive-edges-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.25, 195)}" ry="${Math.min(H * 0.27, 130)}" fill="none" stroke="var(--graph-ring-inner, var(--iris-border))" stroke-width="1" stroke-dasharray="4 6" />
+      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.40, 325)}" ry="${Math.min(H * 0.39, 185)}" fill="none" stroke="var(--graph-ring-outer, var(--border-2))" stroke-width="1" stroke-dasharray="3 8" />
+      ${ambientTris}
+      <g id="hive-edge-group"></g>
+    </svg>
+
+    <div class="hive-node is-hub" style="left:${cx}px;top:${cy}px;">
+      <div class="hive-halo" data-hub-state="${hubRunningKey}">
+        ${renderAvatarBadge(COORDINATOR_BEE_CFG, 60, hubRunningKey, hubRunningKey === 'running' ? 'st-running' : 'st-coordinator')}
+      </div>
+      <div class="hive-node-pill" style="border-color:var(--graph-hub-border, var(--saffron-border));">
+        <span style="font-weight:500;">${escapeHtml(t(loc, 'graphCoordinatorTitle'))}</span>
+        <span data-hub-count style="color:var(--saffron);">${m.completed}/${m.total}</span>
+      </div>
+    </div>
+
+    ${workers
+      .map((w) => {
+        const parts = buildNodeParts(w);
+        return `
+          <div class="hive-node${parts.tipBelow ? ' tip-below' : ''}" data-hive-node="${escapeHtml(w.name)}" role="button" tabindex="0" aria-label="@${escapeHtml(w.name)} (${escapeHtml(parts.stLabelText)})" style="left:${parts.pos.x.toFixed(1)}px;top:${parts.pos.y.toFixed(1)}px;">
+            <div class="hive-tooltip">${parts.tooltipHtml}</div>
+            <div class="hive-halo" data-eff="${escapeHtml(parts.eff)}">
+              ${renderAvatarBadge(parts.av, 48, parts.eff)}
+            </div>
+            <div class="hive-node-pill" style="${parts.pillBorder}">
+              <span class="hive-pill-dot" style="background:${parts.sc.main};"></span>
+              <span class="mono">${escapeHtml(parts.shortName)}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join('')}
+  `;
+
+  renderGraphEdges();
 
   // Steady hover + keyboard activation + clamped tooltip + smooth pointer drag
   dom.graphStage.querySelectorAll('[data-hive-node]').forEach((el) => {
@@ -5213,12 +5638,12 @@ function patchGraphSubView(forceRelayout = false) {
     const onActivateVisual = () => {
       graphPhysics.hoveredName = name;
       positionGraphTooltip(el, dom.graphStage, W, H);
-      drawSteadyEdges();
+      graphPhysics.drawEdgesFn?.();
     };
     const onDeactivateVisual = () => {
       if (graphPhysics.hoveredName === name) {
         graphPhysics.hoveredName = null;
-        drawSteadyEdges();
+        graphPhysics.drawEdgesFn?.();
       }
     };
     el.addEventListener('pointerenter', onActivateVisual);
@@ -5231,11 +5656,26 @@ function patchGraphSubView(forceRelayout = false) {
         jumpToWorkerChat(name);
       }
     });
+    let suppressNextClick = false;
+    el.addEventListener('click', () => {
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        return;
+      }
+      jumpToWorkerChat(name);
+    });
     el.addEventListener('pointerdown', (e) => {
       e.preventDefault();
-      el.setPointerCapture(e.pointerId);
+      if (typeof el.setPointerCapture === 'function') {
+        try {
+          el.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore synthetic pointer events without active pointerId
+        }
+      }
       const phys = graphPhysics.nodes.get(name);
       if (!phys) return;
+      graphPhysics.activeDragName = name;
       const startClientX = e.clientX;
       const startClientY = e.clientY;
       const startX = phys.x;
@@ -5253,18 +5693,29 @@ function patchGraphSubView(forceRelayout = false) {
         el.style.top = `${phys.y.toFixed(1)}px`;
         el.classList.toggle('tip-below', phys.y < 140);
         positionGraphTooltip(el, dom.graphStage, W, H);
-        drawSteadyEdges();
+        graphPhysics.drawEdgesFn?.();
       };
-      const onUp = () => {
+      const cleanup = () => {
+        if (graphPhysics.activeDragName === name) graphPhysics.activeDragName = null;
         el.removeEventListener('pointermove', onMove);
         el.removeEventListener('pointerup', onUp);
-        el.removeEventListener('pointercancel', onUp);
+        el.removeEventListener('pointercancel', onCancel);
+      };
+      const onUp = () => {
+        cleanup();
+        suppressNextClick = true;
         if (!moved) jumpToWorkerChat(name);
+      };
+      const onCancel = () => {
+        cleanup();
       };
       el.addEventListener('pointermove', onMove);
       el.addEventListener('pointerup', onUp);
-      el.addEventListener('pointercancel', onUp);
+      el.addEventListener('pointercancel', onCancel);
     });
+    if (focusedNodeName && focusedNodeName === name) {
+      el.focus?.({ preventScroll: true });
+    }
   });
 }
 
@@ -5762,6 +6213,21 @@ function patchModelsIncremental(animate = false) {
   dom.modelsSurface.hidden = false;
 
   const isAgentMode = s.modelSelectionMode === 'agent_auto';
+  if (dom.modelsWhitelistWarn) {
+    const showWhitelistWarn =
+      isAgentMode &&
+      Boolean(state.dashboard?.agentAllowedWhitelistFallback) &&
+      Array.isArray(state.dashboard?.agentAllowedStaleSlugs) &&
+      state.dashboard.agentAllowedStaleSlugs.length > 0;
+    dom.modelsWhitelistWarn.hidden = !showWhitelistWarn;
+    if (showWhitelistWarn) {
+      dom.modelsWhitelistWarn.textContent = t(loc, 'modelsWhitelistFallbackWarn', {
+        slugs: state.dashboard.agentAllowedStaleSlugs.join(', '),
+      });
+    } else {
+      dom.modelsWhitelistWarn.textContent = '';
+    }
+  }
   const visibleGroup = allGroups.find((g) => !g.hidden);
   const hiddenGroup = allGroups.find((g) => g.hidden);
   const orderedGroups = [visibleGroup, hiddenGroup].filter(Boolean);
@@ -6018,63 +6484,135 @@ function patchReclaimSettings() {
   dom.badgeRcSkipDirty.classList.toggle('checked', skipDirty);
 
   const isWorking = state.reclaiming || Boolean(stats.isReclaiming);
-  dom.rcBtnSafe.disabled = isWorking;
+  // V10 (UI-1): Never allow executing reclaim while switching sessions or when cached
+  // reclaimStats do not belong to the currently bound conversation!
+  const statsMatchSession =
+    !state.boundConversationId ||
+    !state.dashboard?.boundConversationId ||
+    state.dashboard.boundConversationId === state.boundConversationId;
+  const statsReady = Boolean(state.dashboard?.reclaimStats) && !state.switchingContext && statsMatchSession;
+
+  dom.rcBtnSafe.disabled = isWorking || !statsReady;
   dom.rcBtnSafe.textContent = isWorking ? t(loc, 'reclaimRunningBtn') : t(loc, 'reclaimNowBtn');
 
-  dom.rcBtnDirty.hidden = dirtyCount === 0;
-  dom.rcBtnDirty.disabled = isWorking;
+  dom.rcBtnDirty.hidden = dirtyCount === 0 || !statsReady;
+  dom.rcBtnDirty.disabled = isWorking || !statsReady;
   dom.rcBtnDirty.textContent = t(loc, 'reclaimForceDirtyBtn', { count: dirtyCount });
 
   // Safe inline two-step confirmation accordion
-  if (!isOpen || !state.reclaimPending || isWorking) {
+  if (!isOpen || !state.reclaimPending || isWorking || !statsReady) {
     dom.rcConfirmAcc.classList.remove('is-open');
     dom.rcConfirmAcc.setAttribute('aria-hidden', 'true');
     dom.rcConfirmAcc.inert = true;
+    dom.rcConfirmBox.dataset.sig = '';
     dom.rcConfirmBox.replaceChildren(); // revoke the previous confirmation and its keyboard action
     return;
   }
 
-  if (state.reclaimPending === 'safe') {
-    dom.rcConfirmBox.className = 'reclaim-confirm-box';
-    dom.rcConfirmBox.innerHTML = `
-      <div style="font-weight:500;color:var(--fg);">${escapeHtml(t(loc, 'reclaimConfirmSafeTitle'))}</div>
-      <div style="color:var(--fg-2);line-height:1.55;">${escapeHtml(
-        t(loc, 'reclaimConfirmSafeDesc', {
-          sessions: stats.reclaimableSessions || 0,
-          worktrees: stats.reclaimableWorktrees || 0,
-          dirty: dirtyCount,
-        }),
-      )}</div>
-      <div style="display:flex;align-items:center;gap:8px;">
-        <button type="button" id="rc-do-safe" class="dala-pill-cta dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'reclaimConfirmSafeBtn'))}</button>
-        <button type="button" id="rc-do-cancel" class="dala-ghost-pill dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
+  const confirmGen = contextGen;
+  const confirmCid = state.boundConversationId;
+  const isConvReclaimScope =
+    stats.scope === 'conversation' || Boolean(state.isSidecar || state.boundConversationId);
+  const scopeLabel = t(
+    loc,
+    isConvReclaimScope ? 'reclaimScopeConversation' : 'reclaimScopeGlobal',
+  );
+  const protectedPlanTitle = state.dashboard?.activePlan
+    ? state.dashboard.activePlan.swarmTitle ||
+      state.dashboard.activePlan.goal ||
+      state.dashboard.activePlan.id
+    : '';
+  const dirtyDetails = Array.isArray(stats.dirtyWorktreeDetails)
+    ? stats.dirtyWorktreeDetails
+    : [];
+  const confirmSig = `${state.reclaimPending}|${loc}|${confirmGen}|${confirmCid || ''}|${scopeLabel}|${protectedPlanTitle}|${stats.reclaimableSessions || 0}|${stats.reclaimableWorktrees || 0}|${dirtyCount}|${dirtyDetails.map((d) => `${d.workerName}:${d.branch || d.worktreePath}`).join(',')}`;
+
+  // V22: Skip rewriting confirm box innerHTML when nothing changed so keyboard focus stays intact!
+  if (dom.rcConfirmBox.dataset.sig !== confirmSig) {
+    dom.rcConfirmBox.dataset.sig = confirmSig;
+    const scopeMetaHtml = `
+      <div class="reclaim-scope-meta">
+        <div>${escapeHtml(scopeLabel)}</div>
+        ${protectedPlanTitle ? `<div>${escapeHtml(t(loc, 'reclaimProtectedPlanNote', { title: protectedPlanTitle }))}</div>` : ''}
       </div>
     `;
-    document.getElementById('rc-do-safe')?.addEventListener('click', () => {
+    if (state.reclaimPending === 'safe') {
+      dom.rcConfirmBox.className = 'reclaim-confirm-box';
+      dom.rcConfirmBox.innerHTML = `
+        <div style="font-weight:500;color:var(--fg);">${escapeHtml(t(loc, 'reclaimConfirmSafeTitle'))}</div>
+        ${scopeMetaHtml}
+        <div style="color:var(--fg-2);line-height:1.55;">${escapeHtml(
+          t(loc, 'reclaimConfirmSafeDesc', {
+            sessions: stats.reclaimableSessions || 0,
+            worktrees: stats.reclaimableWorktrees || 0,
+            dirty: dirtyCount,
+          }),
+        )}</div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button type="button" id="rc-do-safe" class="dala-pill-cta dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'reclaimConfirmSafeBtn'))}</button>
+          <button type="button" id="rc-do-cancel" class="dala-ghost-pill dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
+        </div>
+      `;
+      document.getElementById('rc-do-safe')?.addEventListener('click', () => {
+        if (
+          confirmGen !== contextGen ||
+          confirmCid !== state.boundConversationId ||
+          state.switchingContext ||
+          state.reclaimPending !== 'safe'
+        ) {
+          revokeReclaimConfirmationDom();
+          return;
+        }
+        state.reclaimPending = null;
+        runProactiveReclaim('safe', confirmGen, confirmCid);
+      });
+    } else {
+      const dirtyListHtml =
+        dirtyDetails.length > 0
+          ? `
+            <div style="font-size:11.5px;font-weight:500;color:var(--fg);">${escapeHtml(t(loc, 'reclaimDirtyListHeader'))}</div>
+            <ul class="reclaim-dirty-list mono">
+              ${dirtyDetails
+                .map(
+                  (d) =>
+                    `<li>@${escapeHtml(d.workerName)}${d.branch ? ` · ${escapeHtml(d.branch)}` : ''}${d.worktreePath ? ` (${escapeHtml(d.worktreePath)})` : ''}</li>`,
+                )
+                .join('')}
+            </ul>
+          `
+          : '';
+      dom.rcConfirmBox.className = 'reclaim-confirm-box is-danger';
+      dom.rcConfirmBox.innerHTML = `
+        <div style="font-weight:500;color:var(--danger);">${escapeHtml(t(loc, 'reclaimConfirmDirtyTitle'))}</div>
+        ${scopeMetaHtml}
+        <div style="color:var(--fg);line-height:1.55;">${escapeHtml(
+          t(loc, 'reclaimConfirmDirtyDesc', { count: dirtyCount }),
+        )}</div>
+        ${dirtyListHtml}
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button type="button" id="rc-do-dirty" class="dala-danger-pill is-solid dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'reclaimConfirmDirtyBtn'))}</button>
+          <button type="button" id="rc-do-cancel" class="dala-ghost-pill dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
+        </div>
+      `;
+      document.getElementById('rc-do-dirty')?.addEventListener('click', () => {
+        if (
+          confirmGen !== contextGen ||
+          confirmCid !== state.boundConversationId ||
+          state.switchingContext ||
+          state.reclaimPending !== 'dirty'
+        ) {
+          revokeReclaimConfirmationDom();
+          return;
+        }
+        state.reclaimPending = null;
+        runProactiveReclaim('dirty', confirmGen, confirmCid);
+      });
+    }
+    document.getElementById('rc-do-cancel')?.addEventListener('click', () => {
       state.reclaimPending = null;
-      runProactiveReclaim('safe');
-    });
-  } else {
-    dom.rcConfirmBox.className = 'reclaim-confirm-box is-danger';
-    dom.rcConfirmBox.innerHTML = `
-      <div style="font-weight:500;color:var(--danger);">${escapeHtml(t(loc, 'reclaimConfirmDirtyTitle'))}</div>
-      <div style="color:var(--fg);line-height:1.55;">${escapeHtml(
-        t(loc, 'reclaimConfirmDirtyDesc', { count: dirtyCount }),
-      )}</div>
-      <div style="display:flex;align-items:center;gap:8px;">
-        <button type="button" id="rc-do-dirty" class="dala-danger-pill is-solid dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'reclaimConfirmDirtyBtn'))}</button>
-        <button type="button" id="rc-do-cancel" class="dala-ghost-pill dala-trans" style="padding:6px 14px;">${escapeHtml(t(loc, 'confirmCancel'))}</button>
-      </div>
-    `;
-    document.getElementById('rc-do-dirty')?.addEventListener('click', () => {
-      state.reclaimPending = null;
-      runProactiveReclaim('dirty');
+      patchReclaimSettings();
     });
   }
-  document.getElementById('rc-do-cancel')?.addEventListener('click', () => {
-    state.reclaimPending = null;
-    patchReclaimSettings();
-  });
   dom.rcConfirmAcc.classList.add('is-open');
   dom.rcConfirmAcc.setAttribute('aria-hidden', 'false');
   dom.rcConfirmAcc.inert = false;
@@ -6083,8 +6621,19 @@ function patchReclaimSettings() {
 // =========================================================================
 // SERVER ACTIONS & SMART POLLING
 // =========================================================================
-async function runProactiveReclaim(mode = 'safe') {
-  if (state.reclaiming) return;
+async function runProactiveReclaim(
+  mode = 'safe',
+  expectedGen = contextGen,
+  expectedCid = state.boundConversationId,
+) {
+  if (
+    state.reclaiming ||
+    state.switchingContext ||
+    expectedGen !== contextGen ||
+    expectedCid !== state.boundConversationId
+  ) {
+    return;
+  }
   state.reclaiming = true;
   patchReclaimSettings();
 
@@ -6099,10 +6648,17 @@ async function runProactiveReclaim(mode = 'safe') {
           forceAllFinished: true,
           forceDirtyWorktrees: false,
         };
+    if (state.boundConversationId && !state.isSidecar) {
+      args.conversationId = state.boundConversationId;
+    }
     if (state.dashboard?.activePlan?.id) {
       args.protectPlanId = state.dashboard.activePlan.id;
     }
     const res = await callTool('codex_reclaim_resources', args);
+    // V10 (E2E-9): Discard stale reclaim response if user switched conversations while in flight!
+    if (expectedGen !== contextGen || expectedCid !== state.boundConversationId) {
+      return;
+    }
     if (res?.isError) throw new Error(res.content?.[0]?.text || 'Reclaim failed');
 
     const sc = res?.structuredContent;
@@ -6110,11 +6666,24 @@ async function runProactiveReclaim(mode = 'safe') {
     if (sc?.reclaimStats && state.dashboard) {
       state.dashboard.reclaimStats = sc.reclaimStats;
     }
-    const s = sc?.summary;
-    if (s) {
+    // V21 (UI-7 + E2E-10): Surface skipped and per-item failure results explicitly instead of "nothing to reclaim"
+    if (sc?.skipped) {
+      showToast(t(loc, 'toastReclaimSkipped', { reason: sc.reason || 'skipped' }), 'warn');
+    } else if (sc?.summary) {
+      const s = sc.summary;
+      const failedCount = (s.failedSessions || 0) + (s.failedWorktrees || 0);
       const totalCleaned =
         (s.reclaimedSessions || 0) + (s.reclaimedWorktrees || 0) + (s.reclaimedPlans || 0);
-      if (totalCleaned === 0 && (s.skippedDirtyWorktrees || 0) === 0) {
+      if (failedCount > 0 || (Array.isArray(s.errors) && s.errors.length > 0)) {
+        showToast(
+          t(loc, 'toastReclaimFailedItems', {
+            failed: Math.max(failedCount, Array.isArray(s.errors) ? s.errors.length : 0),
+            sessions: s.reclaimedSessions || 0,
+            worktrees: s.reclaimedWorktrees || 0,
+          }),
+          'error',
+        );
+      } else if (totalCleaned === 0 && (s.skippedDirtyWorktrees || 0) === 0) {
         showToast(t(loc, 'toastReclaimNothing'), 'info');
       } else if ((s.skippedDirtyWorktrees || 0) > 0) {
         showToast(
@@ -6138,11 +6707,85 @@ async function runProactiveReclaim(mode = 'safe') {
     }
     await loadState(true);
   } catch (err) {
-    showToast(t(getLocale(), 'toastReclaimFailed', { error: err?.message || err }), 'error');
+    if (expectedGen === contextGen && expectedCid === state.boundConversationId) {
+      showToast(t(getLocale(), 'toastReclaimFailed', { error: err?.message || err }), 'error');
+    }
   } finally {
     state.reclaiming = false;
     patchReclaimSettings();
   }
+}
+
+async function retryFailedWorkerAction(planId, workerName) {
+  if (!planId || !workerName || state.switchingContext) return;
+  const key = `${planId}:${workerName}`;
+  if (state.retryingWorkers.has(key)) return;
+  const expectedGen = contextGen;
+  const expectedCid = state.boundConversationId;
+  state.retryingWorkers.add(key);
+  patchMonitorViews();
+  try {
+    const args = { planId, retryFailedWorkers: [workerName] };
+    if (state.boundConversationId && !state.isSidecar) {
+      args.conversationId = state.boundConversationId;
+    }
+    const res = await callTool('codex_swarm_run', args);
+    if (expectedGen !== contextGen || expectedCid !== state.boundConversationId) return;
+    if (res?.isError) {
+      throw new Error(res.content?.[0]?.text || 'Retry failed');
+    }
+    showToast(t(getLocale(), 'toastWorkerRetryStarted', { name: workerName }), 'success');
+    await loadState(true);
+  } catch (err) {
+    if (expectedGen === contextGen && expectedCid === state.boundConversationId) {
+      showToast(t(getLocale(), 'toastWorkerRetryFailed', { error: err?.message || err }), 'error');
+    }
+  } finally {
+    state.retryingWorkers.delete(key);
+    patchMonitorViews();
+  }
+}
+
+async function retryAutoWakeAction(planId) {
+  if (!planId || state.autoWakeRetrying || state.switchingContext) return;
+  const expectedGen = contextGen;
+  const expectedCid = state.boundConversationId;
+  state.autoWakeRetrying = true;
+  patchMonitorViews();
+  try {
+    const args = { planId };
+    if (state.boundConversationId && !state.isSidecar) {
+      args.conversationId = state.boundConversationId;
+    }
+    const res = await callTool('app_retry_auto_wake', args);
+    if (expectedGen !== contextGen || expectedCid !== state.boundConversationId) return;
+    if (res?.isError) {
+      throw new Error(res.content?.[0]?.text || 'Retry wake failed');
+    }
+    showToast(t(getLocale(), 'toastAutoWakeRearmed'), 'success');
+    await loadState(true);
+  } catch (err) {
+    if (expectedGen === contextGen && expectedCid === state.boundConversationId) {
+      showToast(t(getLocale(), 'toastAutoWakeRetryFailed', { error: err?.message || err }), 'error');
+    }
+  } finally {
+    state.autoWakeRetrying = false;
+    patchMonitorViews();
+  }
+}
+
+async function copyPlanSummaryAction(plan, workerStates = []) {
+  if (!plan) return;
+  const loc = getLocale();
+  const lines = [`Plan \`${plan.id}\` (${plan.swarmTitle || plan.goal || plan.id}) — status=${plan.status}`];
+  for (const w of plan.workers || []) {
+    const st = workerStates.find((x) => x.workerName === w.name);
+    const eff = getWorkerEffectiveStatus(plan, st);
+    const snippet = String(st?.error || st?.lastMessage || st?.currentActivity || '').trim().slice(0, 180);
+    lines.push(`- @${w.name} [${eff}]${snippet ? `: ${snippet}` : ''}`);
+  }
+  const ok = await copyTextToClipboard(lines.join('\n'));
+  showToast(t(loc, ok ? 'toastSummaryCopied' : 'toastCopyFailed'), ok ? 'info' : 'warn');
 }
 
 async function sendFollowupAction(planId, workerName, expectedConversationId = undefined) {
@@ -6166,9 +6809,12 @@ async function sendFollowupAction(planId, workerName, expectedConversationId = u
 
   const key = `${planId}:${workerName}`;
   if (state.sendingFollowups.has(key)) return;
+  const curWorker = workers.find((w) => w.name === workerName) || null;
   const curSt = (sc.workerStates || []).find((x) => x.workerName === workerName);
   const curEff = getWorkerEffectiveStatus(activePlan, curSt);
   if (curEff === 'running' || curEff === 'stopping') return;
+  const resumeInfo = resolveUiWorkerResumability(activePlan, curWorker, curSt);
+  if (!resumeInfo.resumable && !resumeInfo.policyBlocked) return;
   const draft = String(state.followupDrafts.get(key) || '').trim();
   if (!draft) return;
 
@@ -6184,10 +6830,15 @@ async function sendFollowupAction(planId, workerName, expectedConversationId = u
       workerName,
       message: draft,
     });
-    const hasExpectedPayload =
+    // V20 (E2E-7): Reject empty { content: [] } without structuredContent so draft is never lost!
+    const hasNonEmptyText =
+      Array.isArray(res?.content) &&
+      res.content.some((c) => typeof c?.text === 'string' && c.text.trim().length > 0);
+    const hasExpectedPayload = Boolean(
       res &&
-      typeof res === 'object' &&
-      (Array.isArray(res.content) || res.structuredContent !== undefined);
+        typeof res === 'object' &&
+        ((res.structuredContent && typeof res.structuredContent === 'object') || hasNonEmptyText),
+    );
     if (!hasExpectedPayload || res.isError) {
       const errText =
         res?.content?.find?.((c) => typeof c?.text === 'string' && c.text.trim())?.text ||
@@ -6321,6 +6972,38 @@ async function saveSettingsPatch(patch, okMsgBuilder, animateModels = false) {
     // Immediately invalidate any earlier in-flight loadState so it can never revert the new settings
     dashboardRequestId++;
 
+    // V21 (UI-7): Always apply authoritative structuredContent locally immediately before
+    // background loadState(true) so UI reflects saved settings even if silent refresh fails!
+    const sc = res?.structuredContent;
+    if (sc && state.dashboard) {
+      if (sc.settings) state.dashboard.settings = sc.settings;
+      if (sc.effectiveSettings) {
+        state.dashboard.effectiveSettings = sc.effectiveSettings;
+      } else if (sc.settings && (isConvPolicyPatch || !state.dashboard.overrideActive)) {
+        state.dashboard.effectiveSettings = sc.settings;
+      }
+      if (sc.globalSettings) {
+        state.dashboard.globalSettings = sc.globalSettings;
+      } else if (!isConvPolicyPatch && sc.settings) {
+        state.dashboard.globalSettings = sc.settings;
+      }
+      if (Object.hasOwn(sc, 'settingsOverride')) {
+        state.dashboard.settingsOverride = sc.settingsOverride || {};
+      }
+      if (Object.hasOwn(sc, 'overrideActive')) {
+        state.dashboard.overrideActive = Boolean(sc.overrideActive);
+      }
+      if (Array.isArray(sc.overriddenKeys)) {
+        state.dashboard.overriddenKeys = sc.overriddenKeys;
+      }
+      if (sc.effectiveAgentAllowedModels) {
+        state.dashboard.effectiveAgentAllowedModels = sc.effectiveAgentAllowedModels;
+      }
+      patchStaticI18n();
+      patchSettingsView(animateModels);
+      patchMonitorViews();
+    }
+
     const refreshBoundSession =
       !isConvPolicyPatch && state.surface === 'aux_pane' && Boolean(currentCid);
 
@@ -6330,35 +7013,6 @@ async function saveSettingsPatch(patch, okMsgBuilder, animateModels = false) {
         return;
       }
     } else {
-      const sc = res?.structuredContent;
-      if (sc && state.dashboard) {
-        if (sc.settings) state.dashboard.settings = sc.settings;
-        if (sc.effectiveSettings) {
-          state.dashboard.effectiveSettings = sc.effectiveSettings;
-        } else if (sc.settings && (isConvPolicyPatch || !state.dashboard.overrideActive)) {
-          state.dashboard.effectiveSettings = sc.settings;
-        }
-        if (sc.globalSettings) {
-          state.dashboard.globalSettings = sc.globalSettings;
-        } else if (!isConvPolicyPatch && sc.settings) {
-          state.dashboard.globalSettings = sc.settings;
-        }
-        if (Object.hasOwn(sc, 'settingsOverride')) {
-          state.dashboard.settingsOverride = sc.settingsOverride || {};
-        }
-        if (Object.hasOwn(sc, 'overrideActive')) {
-          state.dashboard.overrideActive = Boolean(sc.overrideActive);
-        }
-        if (Array.isArray(sc.overriddenKeys)) {
-          state.dashboard.overriddenKeys = sc.overriddenKeys;
-        }
-        if (sc.effectiveAgentAllowedModels) {
-          state.dashboard.effectiveAgentAllowedModels = sc.effectiveAgentAllowedModels;
-        }
-        patchStaticI18n();
-        patchSettingsView(animateModels);
-        patchMonitorViews();
-      }
       loadState(true);
     }
 
@@ -6536,6 +7190,10 @@ let dashboardRequestId = 0;
 async function loadState(isSilent = false) {
   const requestId = ++dashboardRequestId;
   const requestGen = contextGen;
+  dashboardLoadInFlight = true;
+  inFlightLoadContextGen = requestGen;
+  const targetSidecarRev =
+    state.pendingSidecarRev !== null ? state.pendingSidecarRev : state.lastSeenSidecarRev;
   const scopedArgs = buildScopedArgs();
   const requestPlanId = scopedArgs.planId || null;
   try {
@@ -6584,6 +7242,13 @@ async function loadState(isSilent = false) {
     state.loadError = '';
     state.switchingContext = false;
     state.consecutivePollErrors = 0;
+    state.sidecarRevRetryErrors = 0;
+    if (targetSidecarRev !== null) {
+      state.lastAppliedSidecarRev = targetSidecarRev;
+      if (state.pendingSidecarRev === targetSidecarRev) {
+        state.pendingSidecarRev = null;
+      }
+    }
 
     const nextDashLocale =
       sc.globalSettings?.locale || sc.settings?.locale
@@ -6614,6 +7279,13 @@ async function loadState(isSilent = false) {
 
     patchAll();
     scheduleSmartPoll();
+    if (
+      isSidecarRuntime() &&
+      state.pendingSidecarRev !== null &&
+      state.pendingSidecarRev !== state.lastAppliedSidecarRev
+    ) {
+      scheduleSidecarStateSync(100);
+    }
 
     // Instant open with local snapshot -> seamlessly upgrade to live RPC once background check finishes
     if (
@@ -6641,7 +7313,19 @@ async function loadState(isSilent = false) {
         state.consecutivePollErrors = Math.min(state.consecutivePollErrors + 1, 5);
         const retryDelayMs = Math.min(10000, 1500 * Math.pow(2, state.consecutivePollErrors - 1));
         scheduleSmartPoll(retryDelayMs);
+      } else if (
+        isSidecarRuntime() &&
+        state.pendingSidecarRev !== null &&
+        state.pendingSidecarRev !== state.lastAppliedSidecarRev
+      ) {
+        state.sidecarRevRetryErrors = Math.min(state.sidecarRevRetryErrors + 1, 5);
+        const retryDelayMs = Math.min(10000, 1000 * Math.pow(2, state.sidecarRevRetryErrors - 1));
+        scheduleSidecarStateSync(retryDelayMs);
       }
+    }
+  } finally {
+    if (requestId === dashboardRequestId) {
+      dashboardLoadInFlight = false;
     }
   }
 }
@@ -6656,6 +7340,10 @@ function onPaneBecameVisible() {
   }
   if (now - lastPaneWakeAt < 400) return;
   lastPaneWakeAt = now;
+  if (state.isSidecar && sidecarRevConsecutive404 > 0) {
+    sidecarRevConsecutive404 = 0;
+    sidecarRevUnsupported = false;
+  }
   if (state.isSidecar && !sidecarRevUnsupported && !sidecarRevTimer) {
     startSidecarLiveSync();
   }
@@ -6739,7 +7427,7 @@ app.ontoolinput = ({ arguments: args }) => {
   if (contextChanged) {
     bumpContextGeneration();
     state.switchingContext = true;
-    clearTransientMonitorContext();
+    clearTransientMonitorContext({ clearConversation: true });
   }
 
   state.requestedTab = args?.tab || null;
@@ -6809,7 +7497,7 @@ app.ontoolresult = (result) => {
   if (contextChanged) {
     bumpContextGeneration();
     state.switchingContext = true;
-    clearTransientMonitorContext();
+    clearTransientMonitorContext({ clearConversation: true });
   }
 
   state.sawToolInput = false;
@@ -6898,7 +7586,7 @@ app.onhostcontextchanged = (ctx) => {
   if (contextChanged) {
     bumpContextGeneration();
     state.switchingContext = true;
-    clearTransientMonitorContext();
+    clearTransientMonitorContext({ clearConversation: true });
   }
 
   if (shouldReload && state.mounted) {

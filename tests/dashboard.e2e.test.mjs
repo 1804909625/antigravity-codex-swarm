@@ -40,7 +40,10 @@ test('four tabs render the plan; All is read-only; follow-up retries the same wo
     assert.equal(name, 'codex_worker_send');
     if (++attempts === 1) return { isError: true, content: [{ type: 'text', text: 'fixture busy' }] };
     sc.workerStates[0].turns.push({ turnIndex: 2, resumed: true, prompt: 'Try again', response: 'Second answer' });
-    return {};
+    return {
+      content: [{ type: 'text', text: 'Resumed Codex worker tester.' }],
+      structuredContent: { planId: 'A', worker: { workerName: 'tester', status: 'running' } },
+    };
   });
   const panes = ['overview', 'feed', 'members', 'graph'];
   for (const [i, tab] of ['overview', 'feed', 'workers', 'graph'].entries()) {

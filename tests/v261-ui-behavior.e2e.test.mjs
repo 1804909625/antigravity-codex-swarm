@@ -156,7 +156,7 @@ test('v2.6.1 A1 Sidecar Chrome: 0-click auto-bind via window.sidecar, theme-chan
   assert.match(cardText, /最近活跃|Most recent/i);
 });
 
-test('v2.6.1 A2 UI: #conv-plan-select excludes unlaunched 0/N drafts and renders 可续聊 / 已归档 badges', async t => {
+test('v2.6.1 A2 UI: #conv-plan-select excludes unlaunched 0/N drafts, trims noisy 可续聊 clutter & shows quiet 已归档 badge', async t => {
   const convPlans = [
     {
       id: 'draft-dead', conversationId: 'conv-a2', swarmTitle: 'Cancelled Draft',
@@ -174,28 +174,41 @@ test('v2.6.1 A2 UI: #conv-plan-select excludes unlaunched 0/N drafts and renders
       workerCount: 1, completedCount: 1, runningCount: 0, createdAt: '2026-12-07T01:00:00.000Z',
     },
   ];
+  let selectedPlanId = 'turn-2-resumable';
   const host = await openApp({
     htmlPath: appHtmlPath,
     locale: 'zh-CN',
     toolResult: { structuredContent: { conversationId: 'conv-a2', planId: 'turn-2-resumable' } },
-    onTool: async () => snapshot({
-      surface: 'aux_pane',
-      boundConversationId: 'conv-a2',
-      unboundSession: false,
-      settings: { locale: 'zh-CN' },
-      effectiveSettings: { locale: 'zh-CN' },
-      globalSettings: { locale: 'zh-CN' },
-      overrideActive: false,
-      overriddenKeys: [],
-      catalog: modelsCatalog,
-      conversationPlans: convPlans,
-      recentPlans: convPlans,
-      activePlan: {
-        id: 'turn-2-resumable', conversationId: 'conv-a2', swarmTitle: 'Resumable Turn', goal: 'Active turn',
-        status: 'launched', workers: [{ name: 'dev', role: 'author', model: 'gpt-a', reasoningEffort: 'high', workspace: 'inherit', task: 'Work' }],
-      },
-      workerStates: [{ workerName: 'dev', status: 'completed', threadId: 't2', turns: [{ turnIndex: 1, response: 'ok' }], recentEvents: [] }],
-    }),
+    onTool: async (_name, args) => {
+      if (args?.planId) selectedPlanId = args.planId;
+      const isArchived = selectedPlanId === 'turn-1-archived';
+      return snapshot({
+        surface: 'aux_pane',
+        boundConversationId: 'conv-a2',
+        unboundSession: false,
+        settings: { locale: 'zh-CN' },
+        effectiveSettings: { locale: 'zh-CN' },
+        globalSettings: { locale: 'zh-CN' },
+        overrideActive: false,
+        overriddenKeys: [],
+        catalog: modelsCatalog,
+        conversationPlans: convPlans,
+        recentPlans: convPlans,
+        activePlan: {
+          id: selectedPlanId,
+          conversationId: 'conv-a2',
+          swarmTitle: isArchived ? 'Archived Turn' : 'Resumable Turn',
+          goal: isArchived ? 'Archived turn' : 'Active turn',
+          status: 'launched',
+          workers: [{ name: 'dev', role: 'author', model: 'gpt-a', reasoningEffort: 'high', workspace: 'inherit', task: 'Work' }],
+        },
+        workerStates: [
+          isArchived
+            ? { workerName: 'dev', status: 'completed', threadId: 't1', sessionReclaimedAt: '2026-12-07T02:30:00.000Z', turns: [{ turnIndex: 1, response: 'old' }], recentEvents: [] }
+            : { workerName: 'dev', status: 'completed', threadId: 't2', turns: [{ turnIndex: 1, response: 'ok' }], recentEvents: [] },
+        ],
+      });
+    },
   });
   t.after(async () => {
     await host.close();
@@ -207,12 +220,20 @@ test('v2.6.1 A2 UI: #conv-plan-select excludes unlaunched 0/N drafts and renders
   const optionValues = await frame.locator('#conv-plan-select option').evaluateAll(opts => opts.map(o => o.value));
   assert.deepEqual(optionValues, ['turn-2-resumable', 'turn-1-archived'],
     'unlaunched 0/N draft must be excluded from #conv-plan-select');
-  assert.match(await frame.locator('#lbl-conv-plan-picker').textContent(), /共 2 轮/);
+  assert.match(await frame.locator('#lbl-conv-plan-picker').textContent(), /历史 · 共 2 轮/);
 
   const optResumable = await frame.locator('#conv-plan-select option[value="turn-2-resumable"]').textContent();
   const optArchived = await frame.locator('#conv-plan-select option[value="turn-1-archived"]').textContent();
-  assert.match(optResumable, /可续聊/);
+  assert.doesNotMatch(optResumable, /可续聊/, 'fully resumable completed option must stay concise without redundant suffix');
   assert.match(optArchived, /已归档/);
+  // Latest fully-resumable turn hides the badge instead of flashing a bright green pill
+  assert.equal(await frame.locator('#conv-turn-badge').isVisible(), false);
+
+  // Switching to the archived older turn surfaces the quiet neutral 已归档 badge + historical cue
+  await frame.locator('#conv-plan-select').selectOption('turn-1-archived');
+  await frame.locator('#conv-turn-badge.is-archived').waitFor({ state: 'visible' });
+  assert.equal((await frame.locator('#conv-turn-badge').textContent()).trim(), '已归档');
+  assert.equal(await frame.locator('#conv-plan-bar').getAttribute('data-historical'), '1');
 });
 
 test('v2.6.1 UI P1-1 & P1-2 (approval-card): late autosave after Reject stays locked; failed revision sendMessage shows Retry Notify', async t => {

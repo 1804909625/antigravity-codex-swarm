@@ -1071,7 +1071,7 @@ test('v2.6 P2 UI: completed picker badge, stable creation-order turns, updatedAt
   await frame.locator('#btn-single-stop-arm').waitFor({ state: 'visible' });
   await frame.locator('#btn-single-stop-arm').click();
   await frame.locator('#btn-single-stop-yes').click();
-  await frame.getByText('Stopping', { exact: true }).first().waitFor();
+  await frame.getByRole('status').filter({ hasText: /Stopping/i }).first().waitFor({ state: 'visible' });
   const toasts = await frame.locator('[role="status"]').allTextContents();
   assert.equal(toasts.some(txt => txt.includes('Stopped @builder')), false,
     `timed-out stop must NOT show Stopped @builder toast, got: ${JSON.stringify(toasts)}`);

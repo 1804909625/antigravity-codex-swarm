@@ -159,7 +159,7 @@ async function stdioFixture(t) {
 
 test('v2.6.1 A1: sidecar manifest, shared plugin dataDir, bridge HTML/whitelist, global-only MCP entrypoint & SessionStart hook', async t => {
   const temp = makeTempDir(t, '.v261-a1-');
-  const sidecarDir = path.join(repoRoot, 'sidecars', 'codex_swarm_board');
+  const sidecarDir = path.join(root, 'sidecars', 'codex_swarm_board');
   const sidecarJson = JSON.parse(fs.readFileSync(path.join(sidecarDir, 'sidecar.json'), 'utf8'));
   assert.equal(sidecarJson.command, 'node');
   assert.deepEqual(sidecarJson.args, ['main.mjs']);

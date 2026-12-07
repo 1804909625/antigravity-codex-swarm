@@ -190,9 +190,14 @@ export function resolveAgentAllowedPool(catalog, settings = DEFAULT_SETTINGS) {
 
   if (configured.length > 0 && allModels.length > 0) {
     const matchedSlugs = new Set();
+    const staleSlugs = [];
     for (const raw of configured) {
       const entry = findCodexModel(catalog, raw);
-      if (entry) matchedSlugs.add(entry.slug);
+      if (entry) {
+        matchedSlugs.add(entry.slug);
+      } else {
+        staleSlugs.push(raw);
+      }
     }
     const orderedAllowed = allModels.filter((m) => matchedSlugs.has(m.slug));
     if (orderedAllowed.length > 0) {
@@ -200,14 +205,25 @@ export function resolveAgentAllowedPool(catalog, settings = DEFAULT_SETTINGS) {
         isCustom: true,
         models: orderedAllowed,
         slugs: orderedAllowed.map((m) => m.slug),
+        whitelistFallback: false,
+        staleSlugs,
       };
     }
+    return {
+      isCustom: false,
+      models: defaultPool,
+      slugs: defaultPool.map((m) => m.slug),
+      whitelistFallback: true,
+      staleSlugs: configured,
+    };
   }
 
   return {
     isCustom: false,
     models: defaultPool,
     slugs: defaultPool.map((m) => m.slug),
+    whitelistFallback: false,
+    staleSlugs: [],
   };
 }
 
@@ -678,10 +694,23 @@ export function resolveWorkerDraft(
         workerCount,
       });
 
+      const roleOv = getRoleOverride(mergedSettings, role);
+      const roleOvModelEntry = roleOv?.model
+        ? findCodexModel(catalog, roleOv.model)
+        : null;
+      const matchedRoleServiceTier =
+        roleOv?.serviceTier &&
+        (!roleOv.model || roleOvModelEntry?.slug === modelEntry.slug)
+          ? roleOv.serviceTier
+          : null;
+
       const validated = validateCodexSelection(catalog, {
         model: modelEntry.slug,
         reasoningEffort: concreteEffort,
-        serviceTier: draft.serviceTier || mergedSettings.defaultCodexServiceTier,
+        serviceTier:
+          draft.serviceTier ||
+          matchedRoleServiceTier ||
+          mergedSettings.defaultCodexServiceTier,
         allowAutoEffort: false,
       });
       if (!validated.ok) {

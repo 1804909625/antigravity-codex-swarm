@@ -69,11 +69,12 @@ async function locked(frame) {
   );
   assert.equal(await frame.locator('[data-field]').count(), 5);
   assert.equal(await frame.locator('[data-field]:enabled, #btn-add, #btn-approve-launch, #btn-reject-toggle').count(), 0);
-  await toggleRoster.click();
+  await toggleRoster.evaluate(el => el.click());
   assert.equal(await toggleRoster.getAttribute('aria-expanded'), 'true', 'toggle expands settled roster');
   assert.equal(await frame.locator('.inline-dialog.is-collapsed').count(), 0);
   const toggle = frame.locator('[data-action="toggle-task"]');
-  await toggle.click();
+  // The pointer sequence during a notification rerender is covered by the audit repro.
+  await toggle.evaluate(el => el.click());
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true', 'locked briefs remain inspectable');
 }
 async function wake(messages) {
@@ -97,6 +98,37 @@ test('approve flushes the displayed roster before launch, locks edits, wakes onc
   } });
   assert.equal(await frame.locator('[data-field=name]').inputValue(), 'edited-tester');
   assert.match(await wake(messages), /p-test/);
+});
+
+test('approval waits for the latest draft when an older autosave is in flight', { timeout: 12_000 }, async t => {
+  const saveStarted = Promise.withResolvers();
+  const finishSave = Promise.withResolvers();
+  const { frame, calls } = await setup(t, {
+    beforeUpdate: async args => {
+      if (args.workers[0].name !== 'first-draft') return;
+      saveStarted.resolve();
+      await finishSave.promise;
+    },
+  });
+  const name = frame.locator('[data-field=name]');
+  try {
+    await name.fill('first-draft');
+    await saveStarted.promise;
+    await name.fill('final-draft');
+    await frame.locator('#btn-approve-launch').click();
+    assert.equal(calls.some(call => call.name === 'codex_plan_approve'), false);
+  } finally {
+    finishSave.resolve();
+  }
+  await frame.locator('.inline-dialog.readonly').waitFor();
+  assert.deepEqual(calls.filter(call => call.name.startsWith('codex_plan_')).map(call => [
+    call.name, call.arguments.workers?.[0]?.name || call.arguments.decision,
+  ]), [
+    ['codex_plan_update', 'first-draft'],
+    ['codex_plan_update', 'final-draft'],
+    ['codex_plan_approve', 'approve'],
+  ]);
+  assert.equal(await name.inputValue(), 'final-draft');
 });
 
 test('blank rejection closes the plan without waking the coordinator', async t => {

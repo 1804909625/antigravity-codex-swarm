@@ -6,6 +6,7 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { isolateGitEnvironment } from './helpers/git-environment.mjs';
+import { git, setupWorktrees as setup } from './helpers/worktree-fixture.mjs';
 
 isolateGitEnvironment();
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -15,41 +16,6 @@ const { prepareWorkerWorkspace } = await load('codex-runner');
 const { CodexResourceReclaimer, inspectWorktreeState } = await load('reclaimer');
 const { CodexSwarmStore } = await load('store');
 const sessionId = '00000000-0000-4000-8000-000000000001';
-const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], {
-  encoding: 'utf8', windowsHide: true, timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'],
-}).trim();
-
-// Real commits and worktrees, but never touch a user's repo, session or global Git config.
-function setup(t, names) {
-  const temp = fs.mkdtempSync(path.join(testDir, '.wt-'));
-  t.after(() => {
-    assert.equal(path.dirname(fs.realpathSync(temp)), fs.realpathSync(testDir));
-    assert.match(path.basename(temp), /^\.wt-[a-zA-Z0-9]+$/);
-    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
-  });
-  const repo = path.join(temp, 'repo');
-  const cwd = path.join(repo, 'app');
-  fs.mkdirSync(cwd, { recursive: true });
-  git(repo, 'init', '-q');
-  git(repo, 'config', 'user.name', 'E2E');
-  git(repo, 'config', 'user.email', 'e2e@example.invalid');
-  git(repo, 'config', 'commit.gpgsign', 'false');
-  git(repo, 'config', 'core.hooksPath', path.join(temp, 'no-hooks'));
-  fs.writeFileSync(path.join(cwd, 'seed'), 'seed\n');
-  git(repo, 'add', 'app/seed');
-  git(repo, 'commit', '-qm', 'seed');
-
-  const store = new CodexSwarmStore(path.join(temp, 'data'));
-  const workers = names.map(([name, workspace]) => ({ name, workspace }));
-  const plan = store.createPlan({ workers, cwd, conversationId: 'test', approvalMode: 'auto' });
-  store.markPlanLaunched(plan.id);
-  const prepare = worker => prepareWorkerWorkspace({ plan, worker, worktreesDir: store.worktreesDir });
-  const spaces = Object.fromEntries(workers.map(worker => [worker.name, prepare(worker)]));
-  const state = (name, patch) => store.upsertWorkerState(plan.id, name, {
-    ...spaces[name], status: 'completed', ...patch,
-  });
-  return { temp, repo, cwd, store, workers, plan, prepare, spaces, state };
-}
 
 test('Git isolation ignores inherited repo, index, system and global config overrides', t => {
   const { repo, temp } = setup(t, []);
@@ -154,6 +120,9 @@ test('reclaim protects dirty, unmerged and active work; replay after restart del
   assert.equal(fs.readFileSync(path.join(spaces.dirty.workingDirectory, 'notes'), 'utf8'), 'keep this\n');
   assert.equal(git(spaces.ahead.worktreePath, 'log', '-1', '--format=%s'), 'unmerged');
   assert.ok(fs.existsSync(spaces.live.worktreePath));
+  const afterSafe = reclaimer.getReclaimStats();
+  assert.equal(afterSafe.dirtyWorktrees, 2);
+  assert.equal(afterSafe.reclaimableWorktrees, 0);
   const reopened = new CodexSwarmStore(path.join(temp, 'data'));
   const second = await createReclaimer(reopened).reclaim(opts);
   assert.equal(second.summary.reclaimedSessions, 0);
@@ -164,6 +133,7 @@ test('reclaim protects dirty, unmerged and active work; replay after restart del
   const forced = await reclaimer.reclaim({ ...opts, forceDirtyWorktrees: true });
   assert.equal(forced.summary.reclaimedWorktrees, 2);
   assert.equal(forced.summary.skippedRunning, 1);
+  assert.equal(reclaimer.getReclaimStats().dirtyWorktrees, 0);
   assert.ok(fs.existsSync(spaces.live.worktreePath));
   state('live', { status: 'completed' });
   const pinned = await reclaimer.reclaim({ ...opts, protectedPlanIds: [plan.id] });

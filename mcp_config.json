@@ -6,7 +6,7 @@
         "${PLUGIN_ROOT}/src/server.mjs",
         "--data-dir=${PLUGIN_DATA}",
         "--plugin-root=${PLUGIN_ROOT}",
-        "--plugin-version=2.7.3"
+        "--plugin-version=2.7.4"
       ],
       "tools": {
         "codex_list_models": {

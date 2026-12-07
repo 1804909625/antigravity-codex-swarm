@@ -31,8 +31,8 @@ import {
 import {
   CodexSwarmStore,
   CONVERSATION_OVERRIDABLE_KEYS,
+  inspectWorkerResumability,
   isExecutedMemoryPlan,
-  isWorkerWorkingDirResumable,
   normalizeConversationId,
   TERMINAL_WORKER_STATUSES,
 } from './store.mjs';
@@ -187,14 +187,12 @@ function buildConversationMemoryFromSnapshot(
           (plan.status === 'launched' ? 'pending' : plan.status || 'pending'),
       ).trim();
       const threadId = ws?.threadId ? String(ws.threadId).trim() : null;
+      const resumeInfo = inspectWorkerResumability(ws, planWorker);
       const resumable = Boolean(
         ws &&
-          threadId &&
-          !ws.sessionReclaimedAt &&
-          !ws.reclaimedAt &&
           status !== 'running' &&
           status !== 'stopping' &&
-          isWorkerWorkingDirResumable(ws, planWorker),
+          resumeInfo.resumable,
       );
       const lastTurn =
         Array.isArray(ws?.turns) && ws.turns.length > 0
@@ -225,6 +223,8 @@ function buildConversationMemoryFromSnapshot(
         status,
         threadId,
         resumable,
+        resumableReason: resumeInfo.reason,
+        policyBlocked: resumeInfo.policyBlocked,
         lastSummary: compactInlineText(rawSummary, SNAPSHOT_MAX_MEMORY_SUMMARY_CHARS),
       };
     };
@@ -435,7 +435,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '2.7.3',
+    version: '2.7.4',
   });
 
   function isWorkerSummariesSettled(planObj, workerSummaries) {
@@ -456,6 +456,31 @@ export function createCodexSwarmServer({
   function readAutoWakeAvailability() {
     const nowMs = typeof nowFn === 'function' ? nowFn() : Date.now();
     return store.isSidecarAutoWakeAlive({ nowMs }).alive;
+  }
+
+  function tryArmPlanAutoWake(
+    planId,
+    { reason = 'launch', forceBump = false, settledNow = false, nowMs } = {},
+  ) {
+    if (settledNow) {
+      return { autoWakeAvailable: false, armed: false, armError: null };
+    }
+    const ts =
+      Number.isFinite(nowMs) ? nowMs : typeof nowFn === 'function' ? nowFn() : Date.now();
+    let armedPlan = null;
+    let armError = null;
+    try {
+      armedPlan = store.armPlanAutoWake(planId, { reason, forceBump, nowMs: ts });
+    } catch (err) {
+      armError = err?.message || String(err);
+      console.error(
+        `[codex-swarm] failed to arm auto-wake for plan ${planId}: ${armError}`,
+      );
+    }
+    const hasConversation = Boolean(normalizeConversationId(armedPlan?.conversationId));
+    const armed = Boolean(hasConversation && armedPlan?.autoWake?.armed === true);
+    const autoWakeAvailable = armed && readAutoWakeAvailability();
+    return { autoWakeAvailable, armed, armError };
   }
 
   function readStrictEffectiveSettingsOrError(cid) {
@@ -603,123 +628,26 @@ export function createCodexSwarmServer({
     }
   }
 
-  const SNAPSHOT_FRESH_DRAFT_GRACE_MS = 15 * 60 * 1000;
-  const SNAPSHOT_UNLAUNCHED_DRAFT_STATUSES = new Set([
-    'awaiting_approval',
-    'approved',
-    'cancelled',
-    'revision_requested',
-  ]);
-
-  function computeSnapshotReclaimStats(
-    plans,
-    { protectedPlanIds = [], getWorkerStates = (id) => store.listWorkerStates(id) } = {},
-  ) {
-    const protectedSet = new Set(
-      (Array.isArray(protectedPlanIds) ? protectedPlanIds : []).filter(Boolean),
-    );
-    const nowMs =
-      typeof reclaimer.nowFn === 'function' ? reclaimer.nowFn() : Date.now();
-    let reclaimableSessions = 0;
-    let reclaimableWorktrees = 0;
-    let dirtyWorktrees = 0;
-    let reclaimablePlans = 0;
-
-    for (const plan of Array.isArray(plans) ? plans : []) {
-      if (!plan || !plan.id) continue;
-      const states = getWorkerStates(plan.id) || [];
-      const stateByName = new Map();
-      for (const st of states) {
-        if (st?.workerName) stateByName.set(st.workerName, st);
-      }
-      const rosterNames = (Array.isArray(plan.workers) ? plan.workers : [])
-        .map((w) => String(w?.name || '').trim())
-        .filter(Boolean);
-
-      let planHasActive = false;
-      let planHasDirty = false;
-      let planHasFinishedWorkers =
-        rosterNames.length > 0 ? true : states.length > 0;
-
-      if (plan.status === 'launched') {
-        for (const wName of rosterNames) {
-          if (!stateByName.has(wName)) {
-            planHasFinishedWorkers = false;
-            if (runner.isWorkerActive(plan.id, wName)) {
-              planHasActive = true;
-            }
-          }
-        }
-      }
-
-      for (const st of states) {
-        if (reclaimer.isWorkerActive(plan.id, st.workerName, st)) {
-          planHasActive = true;
-          continue;
-        }
-        if (
-          st.status === 'running' ||
-          st.status === 'pending' ||
-          st.status === 'stopping'
-        ) {
-          planHasFinishedWorkers = false;
-          continue;
-        }
-        if (st.threadId && isValidUuid(st.threadId) && !st.sessionReclaimedAt) {
-          reclaimableSessions++;
-        }
-        if (st.worktreePath && !st.worktreeReclaimedAt) {
-          const wt = inspectWorktreeState(st.worktreePath, {
-            repoRoot: st.repoRoot,
-            branch: st.branch,
-            worktreesRoot: store.worktreesDir,
-          });
-          if (wt.exists) {
-            if (wt.dirty) {
-              dirtyWorktrees++;
-              planHasDirty = true;
-            } else {
-              reclaimableWorktrees++;
-            }
-          }
-        }
-      }
-
-      const isUnlaunchedEmptyDraft =
-        SNAPSHOT_UNLAUNCHED_DRAFT_STATUSES.has(plan.status) &&
-        states.length === 0 &&
-        !isExecutedMemoryPlan(plan, states);
-      const createdMs = Date.parse(plan.createdAt || '') || 0;
-      const updatedMs = Date.parse(plan.updatedAt || '') || 0;
-      const draftLatestMs = Math.max(createdMs, updatedMs);
-      const isFreshActiveDraft =
-        (plan.status === 'awaiting_approval' || plan.status === 'approved') &&
-        draftLatestMs > 0 &&
-        nowMs - draftLatestMs < SNAPSHOT_FRESH_DRAFT_GRACE_MS;
-      const isStaleActiveDraft = isUnlaunchedEmptyDraft && !isFreshActiveDraft;
-
-      const planFinished =
-        !planHasActive &&
-        !planHasDirty &&
-        (plan.status === 'cancelled' ||
-          plan.status === 'revision_requested' ||
-          (plan.status === 'launched' && planHasFinishedWorkers) ||
-          isStaleActiveDraft);
-      if (planFinished && !protectedSet.has(plan.id)) {
-        reclaimablePlans++;
-      }
-    }
-
-    const persisted = store.getReclaimStatus();
+  // V14 + F4: Reuse reclaimer.computeStatsForPlans directly so dashboard preview counts
+  // (including abandoned 0-worker launched plans and dirty worktree details) never drift from reclaim().
+  function buildAutoWakeSummary(planObj) {
+    const aw = planObj?.autoWake;
+    if (!aw || typeof aw !== 'object') return null;
+    const alive = readAutoWakeAvailability();
     return {
-      reclaimableSessions,
-      reclaimableWorktrees,
-      dirtyWorktrees,
-      reclaimablePlans,
-      isReclaiming: Boolean(reclaimer.isRunning),
-      lastReclaimAt: persisted.lastReclaimAt,
-      lastReclaimMode: persisted.lastReclaimMode,
-      lastSummary: persisted.lastSummary,
+      armed: Boolean(aw.armed),
+      generation: Number.isInteger(aw.generation) ? aw.generation : 0,
+      triggeredGeneration: Number.isInteger(aw.triggeredGeneration)
+        ? aw.triggeredGeneration
+        : 0,
+      attempts: Number.isInteger(aw.attempts) ? aw.attempts : 0,
+      lastError: aw.lastError || null,
+      lastAttemptAt: aw.lastAttemptAt || null,
+      lastWakeAt: aw.lastWakeAt || null,
+      disarmedReason: aw.disarmedReason || null,
+      disarmedAt: aw.disarmedAt || null,
+      suppressedDeltaKey: aw.suppressedDeltaKey || null,
+      sidecarAlive: alive,
     };
   }
 
@@ -733,6 +661,7 @@ export function createCodexSwarmServer({
     let stoppingCount = 0;
     let failedCount = 0;
     let resumableCount = 0;
+    let policyBlockedCount = 0;
     const workersSummary = [];
     for (const w of workers) {
       const st = stateByName.get(w.name) || null;
@@ -746,15 +675,17 @@ export function createCodexSwarmServer({
         failedCount++;
       }
       const isActive = effStatus === 'running' || effStatus === 'stopping';
-      const isResumable = Boolean(
-        st &&
-          st.threadId &&
-          !st.sessionReclaimedAt &&
-          !st.reclaimedAt &&
-          isWorkerWorkingDirResumable(st, w) &&
-          !isActive,
-      );
+      const resumeInfo = st
+        ? inspectWorkerResumability(st, w)
+        : {
+            resumable: false,
+            reason: 'no_state',
+            workingDirResumable: false,
+            policyBlocked: false,
+          };
+      const isResumable = Boolean(!isActive && resumeInfo.resumable);
       if (isResumable) resumableCount++;
+      if (resumeInfo.policyBlocked) policyBlockedCount++;
       workersSummary.push({
         name: w.name,
         role: w.role || 'coder',
@@ -763,6 +694,9 @@ export function createCodexSwarmServer({
           st?.modelDisplayName || w.modelDisplayName || st?.model || w.model || '',
         status: effStatus,
         resumable: isResumable,
+        resumableReason: resumeInfo.reason,
+        policyBlocked: resumeInfo.policyBlocked,
+        workingDirResumable: resumeInfo.workingDirResumable,
         durationMs: computeWorkerDurationMs(st),
         currentActivity: compactInlineText(st?.currentActivity || '', 140),
         error: st?.error ? compactInlineText(st.error, 200) : null,
@@ -793,12 +727,34 @@ export function createCodexSwarmServer({
       failedCount,
       executed,
       resumableCount,
+      policyBlockedCount,
       hasResumableThread,
       memoryState,
       workersSummary,
       createdAt: p.createdAt || null,
       updatedAt: p.updatedAt || null,
     };
+  }
+
+  function enrichDashboardWorkerStates(planObj, rawStates = []) {
+    if (!planObj || !Array.isArray(rawStates) || rawStates.length === 0) {
+      return Array.isArray(rawStates) ? rawStates : [];
+    }
+    const planWorkerByName = new Map(
+      (Array.isArray(planObj.workers) ? planObj.workers : []).map((w) => [w.name, w]),
+    );
+    return rawStates.map((ws) => {
+      if (!ws || typeof ws !== 'object') return ws;
+      const planWorker = planWorkerByName.get(ws.workerName) || null;
+      const info = inspectWorkerResumability(ws, planWorker);
+      return {
+        ...ws,
+        resumable: info.resumable,
+        resumableReason: info.reason,
+        workingDirResumable: info.workingDirResumable,
+        policyBlocked: info.policyBlocked,
+      };
+    });
   }
 
   function buildDashboardState({ planId, conversationId, surface } = {}) {
@@ -819,7 +775,11 @@ export function createCodexSwarmServer({
     const getCachedWorkerStates = (id) => {
       if (!id) return [];
       if (!workerStatesCache.has(id)) {
-        workerStatesCache.set(id, store.listWorkerStates(id));
+        const effectiveStates =
+          typeof runner.getEffectiveWorkerStates === 'function'
+            ? runner.getEffectiveWorkerStates(id)
+            : store.listWorkerStates(id);
+        workerStatesCache.set(id, effectiveStates);
       }
       return workerStatesCache.get(id);
     };
@@ -873,16 +833,17 @@ export function createCodexSwarmServer({
         }
 
         const workerStates = activePlan
-          ? getCachedWorkerStates(activePlan.id)
+          ? enrichDashboardWorkerStates(activePlan, getCachedWorkerStates(activePlan.id))
           : [];
         const conversationMemory = buildConversationMemoryFromSnapshot(
           executedRawPlans,
           getCachedWorkerStates,
           { limit: 5 },
         );
-        const reclaimStats = computeSnapshotReclaimStats(allConvPlans, {
+        const reclaimStats = reclaimer.computeStatsForPlans(allConvPlans, {
           protectedPlanIds: activePlan ? [activePlan.id] : [],
           getWorkerStates: getCachedWorkerStates,
+          scope: 'conversation',
         });
 
         return {
@@ -898,7 +859,10 @@ export function createCodexSwarmServer({
           overrideReadError: eff.overrideReadError || null,
           catalog,
           effectiveAgentAllowedModels: effectiveAgentPool.slugs,
+          agentAllowedWhitelistFallback: Boolean(effectiveAgentPool.whitelistFallback),
+          agentAllowedStaleSlugs: effectiveAgentPool.staleSlugs || [],
           activePlan,
+          autoWakeStatus: buildAutoWakeSummary(activePlan),
           requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
           workerStates,
           conversationPlans,
@@ -914,13 +878,17 @@ export function createCodexSwarmServer({
       const effectiveAgentPool = resolveAgentAllowedPool(catalog, globalSettings);
       if (cleanPlanId) {
         const workerStates = scoped.activePlan
-          ? getCachedWorkerStates(scoped.activePlan.id)
+          ? enrichDashboardWorkerStates(
+              scoped.activePlan,
+              getCachedWorkerStates(scoped.activePlan.id),
+            )
           : [];
-        const reclaimStats = computeSnapshotReclaimStats(
+        const reclaimStats = reclaimer.computeStatsForPlans(
           scoped.activePlan ? [scoped.activePlan] : [],
           {
             protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
             getWorkerStates: getCachedWorkerStates,
+            scope: 'conversation',
           },
         );
         return {
@@ -935,7 +903,10 @@ export function createCodexSwarmServer({
           overriddenKeys: [],
           catalog,
           effectiveAgentAllowedModels: effectiveAgentPool.slugs,
+          agentAllowedWhitelistFallback: Boolean(effectiveAgentPool.whitelistFallback),
+          agentAllowedStaleSlugs: effectiveAgentPool.staleSlugs || [],
           activePlan: scoped.activePlan,
+          autoWakeStatus: buildAutoWakeSummary(scoped.activePlan),
           requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
           workerStates,
           conversationPlans: scoped.activePlan
@@ -969,7 +940,10 @@ export function createCodexSwarmServer({
         overriddenKeys: [],
         catalog,
         effectiveAgentAllowedModels: effectiveAgentPool.slugs,
+        agentAllowedWhitelistFallback: Boolean(effectiveAgentPool.whitelistFallback),
+        agentAllowedStaleSlugs: effectiveAgentPool.staleSlugs || [],
         activePlan: null,
+        autoWakeStatus: null,
         requestedPlanMissing: false,
         workerStates: [],
         recentPlans: [],
@@ -993,7 +967,10 @@ export function createCodexSwarmServer({
     const eff = store.getEffectiveSettings(effectiveCid);
     const effectiveAgentPool = resolveAgentAllowedPool(catalog, eff.settings);
     const workerStates = scoped.activePlan
-      ? getCachedWorkerStates(scoped.activePlan.id)
+      ? enrichDashboardWorkerStates(
+          scoped.activePlan,
+          getCachedWorkerStates(scoped.activePlan.id),
+        )
       : [];
     const convRawPlans = effectiveCid
       ? store.listPlansForConversation(effectiveCid, 0)
@@ -1024,9 +1001,10 @@ export function createCodexSwarmServer({
         )
       : [];
     const reclaimStats = effectiveCid
-      ? computeSnapshotReclaimStats(convRawPlans, {
+      ? reclaimer.computeStatsForPlans(convRawPlans, {
           protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
           getWorkerStates: getCachedWorkerStates,
+          scope: 'conversation',
         })
       : reclaimer.getReclaimStats({
           protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
@@ -1043,7 +1021,10 @@ export function createCodexSwarmServer({
       overriddenKeys: eff.overriddenKeys,
       catalog,
       effectiveAgentAllowedModels: effectiveAgentPool.slugs,
+      agentAllowedWhitelistFallback: Boolean(effectiveAgentPool.whitelistFallback),
+      agentAllowedStaleSlugs: effectiveAgentPool.staleSlugs || [],
       activePlan: scoped.activePlan,
+      autoWakeStatus: buildAutoWakeSummary(scoped.activePlan),
       requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
       workerStates,
       recentPlans,
@@ -1176,6 +1157,11 @@ export function createCodexSwarmServer({
           `Warning: Failed to read conversation settings override (${eff.overrideReadError}); falling back to global display temporarily — plan mutations will fail closed until resolved.`,
         );
       }
+      if (effectiveAllowed.whitelistFallback) {
+        lines.push(
+          `Warning: None of the configured agentAllowedModels (${(effectiveAllowed.staleSlugs || []).join(', ')}) exist in local models_cache.json; temporarily falling back to all visible models (${effectiveAllowed.slugs.join(', ')}). Update agentAllowedModels in Codex Swarm settings.`,
+        );
+      }
       if (effectiveRoleOverrides.length > 0) {
         const roDesc = effectiveRoleOverrides
           .map((ro) => {
@@ -1275,6 +1261,8 @@ export function createCodexSwarmServer({
           conversationId: cid || null,
           conversationMemory,
           effectiveAgentAllowedModels: effectiveAllowed.slugs,
+          agentAllowedWhitelistFallback: Boolean(effectiveAllowed.whitelistFallback),
+          agentAllowedStaleSlugs: effectiveAllowed.staleSlugs || [],
           effectiveAgentModelEfforts,
           effectiveRoleOverrides,
         },
@@ -1931,12 +1919,13 @@ export function createCodexSwarmServer({
         resolved.warnings && resolved.warnings.length > 0
           ? `\n\n> **Warning**: ${resolved.warnings.join(' ')}`
           : '';
-      const autoWakeAvailable = readAutoWakeAvailability();
+      const autoWakeLikely =
+        Boolean(normalizeConversationId(plan.conversationId)) && readAutoWakeAvailability();
       const nextStepNote =
         plan.status === 'awaiting_approval'
           ? '\n\nSTOP HERE AND END YOUR TURN NOW. Do NOT call `ask_question`, `codex_plan_approve`, `codex_swarm_run`, or any other tool. Wait for the user to click Approve or Reject directly on the inline roster card.'
-          : autoWakeAvailable
-            ? '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}`, output a concise 1-line launch status with `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` in the SAME turn, and END YOUR TURN IMMEDIATELY (Sidecar auto-wake is active; do not loop `codex_swarm_wait`).'
+          : autoWakeLikely
+            ? '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}`, output a concise 1-line launch status with `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` in the SAME turn, and follow the `autoWakeAvailable` result from `codex_swarm_run` (end turn if `true`, otherwise wait via `codex_swarm_wait{planId}`).'
             : '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}`, output a concise 1-line launch status with `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` in the SAME turn, and then wait via `codex_swarm_wait{planId}`.';
 
       return {
@@ -2153,12 +2142,18 @@ export function createCodexSwarmServer({
             args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== null
               ? String(args.expectedUpdatedAt).trim()
               : '';
+          // V9: Enforce expectedUpdatedAt optimistic concurrency guard across ALL decisions
+          // (approve, revise, cancel) whenever supplied by the caller.
+          const decisionAlreadyMatchesStatus =
+            (args.decision === 'approve' &&
+              (existing.status === 'approved' || existing.status === 'launched')) ||
+            (args.decision === 'cancel' && existing.status === 'cancelled') ||
+            (args.decision === 'revise' && existing.status === 'revision_requested');
           if (
             expectedUpdatedAt &&
-            args.decision === 'approve' &&
-            existing.status === 'awaiting_approval' &&
-            existing.updatedAt &&
-            existing.updatedAt !== expectedUpdatedAt
+            !decisionAlreadyMatchesStatus &&
+            ((existing.updatedAt && existing.updatedAt !== expectedUpdatedAt) ||
+              existing.status !== 'awaiting_approval')
           ) {
             return {
               errorResponse: {
@@ -2166,7 +2161,7 @@ export function createCodexSwarmServer({
                 content: [
                   {
                     type: 'text',
-                    text: `PLAN_REVISION_CONFLICT: Plan "${args.planId}" was updated remotely (expected updatedAt=${expectedUpdatedAt}, current updatedAt=${existing.updatedAt}). Reload the latest roster before approving.`,
+                    text: `PLAN_REVISION_CONFLICT: Plan "${args.planId}" was updated remotely (status=${existing.status}, expected updatedAt=${expectedUpdatedAt}, current updatedAt=${existing.updatedAt}). Reload the latest roster before submitting "${args.decision}".`,
                   },
                 ],
                 structuredContent: {
@@ -2174,6 +2169,7 @@ export function createCodexSwarmServer({
                   planId: existing.id,
                   expectedUpdatedAt,
                   currentUpdatedAt: existing.updatedAt,
+                  currentStatus: existing.status,
                   plan: existing,
                 },
               },
@@ -2258,24 +2254,28 @@ export function createCodexSwarmServer({
         try {
           launched = runner.startPlan(updated.id);
         } catch (err) {
+          // V12: Surface authoritative updated plan + approvedNotLaunched so the card can offer Retry Launch
           return {
             isError: true,
             content: [{ type: 'text', text: err.message }],
+            structuredContent: {
+              errorCode: err?.code || 'LAUNCH_FAILED',
+              plan: updated,
+              approvedNotLaunched: updated.status === 'approved',
+            },
           };
         }
-        const nowMs = typeof nowFn === 'function' ? nowFn() : Date.now();
-        try {
-          store.armPlanAutoWake(launched.plan.id, { reason: 'launch', nowMs });
-        } catch {
-          // non-fatal; codex_swarm_wait fallback still works
-        }
-        const autoWakeAvailable = readAutoWakeAvailability();
         const settledNow = isWorkerSummariesSettled(launched.plan, launched.workers);
+        const { autoWakeAvailable, armError } = tryArmPlanAutoWake(launched.plan.id, {
+          reason: 'launch',
+          settledNow,
+        });
+        const armErrSuffix = armError ? ` (registration failed: ${armError})` : '';
         const approveHeader = settledNow
           ? `Approved & completed ${launched.workers.length} Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). All workers already settled — read results above or call \`codex_worker_status{planId: "${launched.plan.id}"}\`.`
           : autoWakeAvailable
-            ? `Approved & launched ${launched.workers.length} Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Sidecar auto-wake is ACTIVE — output a concise 1-line status with \`[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)\` and END YOUR TURN IMMEDIATELY (zero polling; Sidecar will automatically wake this conversation when all workers settle).`
-            : `Approved & launched ${launched.workers.length} Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Sidecar auto-wake is unavailable; fall back to \`codex_swarm_wait{planId: "${launched.plan.id}"}\` to collect results.`;
+            ? `Approved & launched ${launched.workers.length} Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Sidecar auto-wake is ACTIVE — output a concise 1-line status with \`[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)\` and END YOUR TURN IMMEDIATELY (zero polling; Sidecar will automatically wake this conversation on any worker state change and when all workers settle).`
+            : `Approved & launched ${launched.workers.length} Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Sidecar auto-wake is unavailable${armErrSuffix}; fall back to \`codex_swarm_wait{planId: "${launched.plan.id}"}\` to collect results.`;
         return {
           content: [
             {
@@ -2287,6 +2287,7 @@ export function createCodexSwarmServer({
             ...launched,
             autoWakeAvailable,
             settled: settledNow,
+            ...(armError ? { autoWakeError: armError } : {}),
           },
         };
       }
@@ -2314,10 +2315,16 @@ export function createCodexSwarmServer({
     {
       title: 'Run Approved Codex Swarm',
       description:
-        'Validate that a plan is approved, allocate isolated git worktrees for share/branch workers, and immediately launch all Codex workers concurrently via @openai/codex-sdk in the background (returns in <1s). When autoWakeAvailable is true, END YOUR TURN IMMEDIATELY and let Sidecar auto-wake this conversation on completion; otherwise fall back to codex_swarm_wait.',
+        'Validate that a plan is approved, allocate isolated git worktrees for share/branch workers, and immediately launch all Codex workers concurrently via @openai/codex-sdk in the background (returns in <1s). When autoWakeAvailable is true, END YOUR TURN IMMEDIATELY and let Sidecar auto-wake this conversation on any worker state change or final settlement; otherwise fall back to codex_swarm_wait.',
       inputSchema: {
         conversationId: z.string().optional(),
         planId: z.string().describe('Approved plan ID from codex_plan_create'),
+        retryFailedWorkers: z
+          .union([z.boolean(), z.array(z.string())])
+          .optional()
+          .describe(
+            'Optional: true to retry startup-failed workers with no threadId, or a list of specific failed worker names to relaunch',
+          ),
       },
     },
     async (args, extra) => {
@@ -2336,27 +2343,31 @@ export function createCodexSwarmServer({
       }
       let launched;
       try {
-        launched = runner.startPlan(args.planId);
+        launched = runner.startPlan(args.planId, {
+          retryFailedWorkers: args.retryFailedWorkers ?? false,
+        });
       } catch (err) {
         return {
           isError: true,
           content: [{ type: 'text', text: err.message }],
+          ...(err?.code ? { structuredContent: { errorCode: err.code } } : {}),
         };
       }
 
-      const nowMs = typeof nowFn === 'function' ? nowFn() : Date.now();
-      try {
-        store.armPlanAutoWake(launched.plan.id, { reason: 'launch', nowMs });
-      } catch {
-        // non-fatal
-      }
-      const autoWakeAvailable = readAutoWakeAvailability();
       const settledNow = isWorkerSummariesSettled(launched.plan, launched.workers);
+      const hasRetried =
+        Array.isArray(launched.retriedWorkers) && launched.retriedWorkers.length > 0;
+      const { autoWakeAvailable, armError } = tryArmPlanAutoWake(launched.plan.id, {
+        reason: hasRetried ? 'retry_failed' : 'launch',
+        forceBump: hasRetried,
+        settledNow,
+      });
+      const armErrSuffix = armError ? `; registration failed: ${armError}` : '';
       const runHeader = settledNow
         ? `Plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}") already settled (${launched.workers.length} worker(s)). Output \`[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)\` and proceed directly to verification/summary.`
         : autoWakeAvailable
-          ? `Launched ${launched.workers.length} direct Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Output a concise 1-line status update with \`[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)\` in this turn and END YOUR TURN IMMEDIATELY (zero polling). Sidecar auto-wake is ACTIVE and will automatically wake this conversation as soon as all workers settle — do NOT loop \`codex_swarm_wait\`.`
-          : `Launched ${launched.workers.length} direct Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Output a concise 1-line status update with \`[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)\` in this turn, then call \`codex_swarm_wait{planId: "${launched.plan.id}"}\` (Sidecar auto-wake unavailable).`;
+          ? `Launched ${launched.workers.length} direct Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Output a concise 1-line status update with \`[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)\` in this turn and END YOUR TURN IMMEDIATELY (zero polling). Sidecar auto-wake is ACTIVE and will automatically wake this conversation whenever any worker changes state (finishes/fails/stops) and when all workers settle — do NOT loop \`codex_swarm_wait\`.`
+          : `Launched ${launched.workers.length} direct Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Output a concise 1-line status update with \`[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)\` in this turn, then call \`codex_swarm_wait{planId: "${launched.plan.id}"}\` (Sidecar auto-wake unavailable${armErrSuffix}).`;
 
       return {
         content: [
@@ -2369,6 +2380,7 @@ export function createCodexSwarmServer({
           ...launched,
           autoWakeAvailable,
           settled: settledNow,
+          ...(armError ? { autoWakeError: armError } : {}),
         },
       };
     },
@@ -2410,6 +2422,7 @@ export function createCodexSwarmServer({
       try {
         result = await runner.waitForPlan(args.planId, {
           timeoutSec: args.timeoutSec,
+          signal: extra?.signal || null,
         });
       } catch (err) {
         return {
@@ -2418,13 +2431,32 @@ export function createCodexSwarmServer({
         };
       }
 
-      if (result.settled) {
-        try {
-          store.disarmPlanAutoWake(args.planId, 'collected_by_wait', {
-            nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
-          });
-        } catch {
-          // non-fatal
+      const waitAborted = Boolean(result?.aborted || extra?.signal?.aborted);
+      // V6: Never acknowledge/disarm autoWake if the caller cancelled/aborted the wait,
+      // and always pass the exact snapshotStates returned to the caller.
+      if (!waitAborted) {
+        const snapStates = Array.isArray(result.snapshotStates)
+          ? result.snapshotStates
+          : null;
+        if (result.settled) {
+          try {
+            store.disarmPlanAutoWake(args.planId, 'collected_by_wait', {
+              snapshotStates: snapStates,
+              nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
+            });
+          } catch {
+            // non-fatal
+          }
+        } else if (result.triggeredBy) {
+          try {
+            store.markPlanAutoWakeWorkersNotified(args.planId, null, {
+              disarmIfSettled: false,
+              snapshotStates: snapStates,
+              nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
+            });
+          } catch {
+            // non-fatal
+          }
         }
       }
 
@@ -2495,22 +2527,20 @@ export function createCodexSwarmServer({
       }
 
       let autoWakeAvailable = false;
+      let armError = null;
       if (!isSidecarBridge) {
-        try {
-          store.armPlanAutoWake(args.planId, {
-            reason: 'followup',
-            forceBump: true,
-            nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
-          });
-        } catch {
-          // non-fatal
-        }
-        autoWakeAvailable = readAutoWakeAvailability();
+        const wakeRes = tryArmPlanAutoWake(args.planId, {
+          reason: 'followup',
+          forceBump: true,
+        });
+        autoWakeAvailable = wakeRes.autoWakeAvailable;
+        armError = wakeRes.armError;
       }
 
+      const armErrSuffix = armError ? ` (auto-wake registration failed: ${armError})` : '';
       const sendNote = autoWakeAvailable
-        ? `Resumed Codex worker \`${workerSummary.workerName}\` (threadId=${workerSummary.threadId}). Sidecar auto-wake is ACTIVE — END YOUR TURN IMMEDIATELY (zero polling; Sidecar will wake this conversation when the follow-up settles).`
-        : `Resumed Codex worker \`${workerSummary.workerName}\` (threadId=${workerSummary.threadId}). Call \`codex_swarm_wait{planId: "${args.planId}"}\` to await completion.`;
+        ? `Resumed Codex worker \`${workerSummary.workerName}\` (threadId=${workerSummary.threadId}). Sidecar auto-wake is ACTIVE — END YOUR TURN IMMEDIATELY (zero polling; Sidecar will wake this conversation on any worker state change or final settlement).`
+        : `Resumed Codex worker \`${workerSummary.workerName}\` (threadId=${workerSummary.threadId})${armErrSuffix}. Call \`codex_swarm_wait{planId: "${args.planId}"}\` to await completion.`;
 
       return {
         content: [
@@ -2523,6 +2553,7 @@ export function createCodexSwarmServer({
           planId: args.planId,
           worker: workerSummary,
           autoWakeAvailable,
+          ...(armError ? { autoWakeError: armError } : {}),
         },
       };
     },
@@ -2580,11 +2611,23 @@ export function createCodexSwarmServer({
         };
       }
 
-      if (!args.workerName && isSidecarBridge) {
+      if (!isSidecarBridge) {
+        // Coordinator already receives the exact stop outcome in this tool return;
+        // mark stopped workers as seen (and disarm if all workers are now settled & seen)
+        // to avoid a redundant self-echo wake while keeping armed for remaining runners.
+        // When stopped by the user from Sidecar UI (isSidecarBridge === true), keep armed
+        // so Sidecar auto-wakes the main agent once with the cancelled state change.
         try {
-          store.disarmPlanAutoWake(args.planId, 'stopped_by_user', {
-            nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
-          });
+          const stoppedNames = (Array.isArray(res?.stopped) ? res.stopped : [])
+            .map((s) => s?.workerName)
+            .filter(Boolean);
+          if (stoppedNames.length > 0) {
+            store.markPlanAutoWakeWorkersNotified(args.planId, stoppedNames, {
+              disarmIfSettled: true,
+              disarmReason: 'stopped_by_coordinator',
+              nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
+            });
+          }
         } catch {
           // non-fatal
         }
@@ -2648,12 +2691,23 @@ export function createCodexSwarmServer({
           },
         };
       }
-      const states = store.listWorkerStates(plan.id);
-      if (!isSidecarBridge && plan.autoWake?.armed === true && isWorkerSummariesSettled(plan, states)) {
+      const states =
+        typeof runner.getEffectiveWorkerStates === 'function'
+          ? runner.getEffectiveWorkerStates(plan.id)
+          : store.listWorkerStates(plan.id);
+      if (!isSidecarBridge && plan.autoWake?.armed === true) {
         try {
-          store.disarmPlanAutoWake(plan.id, 'collected_by_status', {
-            nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
-          });
+          // V6: Acknowledge ONLY the exact snapshot states actually being returned to the caller!
+          store.markPlanAutoWakeWorkersNotified(
+            plan.id,
+            args.workerName ? [args.workerName] : null,
+            {
+              disarmIfSettled: true,
+              disarmReason: 'collected_by_status',
+              snapshotStates: states,
+              nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
+            },
+          );
         } catch {
           // non-fatal
         }
@@ -2706,13 +2760,21 @@ export function createCodexSwarmServer({
           .array(z.string())
           .optional()
           .describe('Optional list of specific planIds to scope reclamation'),
+        conversationId: z
+          .string()
+          .optional()
+          .describe('Optional conversationId to scope reclamation strictly to plans in that conversation'),
+        scope: z
+          .enum(['conversation', 'global'])
+          .optional()
+          .describe('Optional explicit scope override ("conversation" restricts to the bound conversation; "global" sweeps across all conversations)'),
         protectPlanId: z
           .string()
           .optional()
           .describe('Optional currently viewed planId to keep in history while reclaiming its sessions/worktrees'),
       },
     },
-    async (args = {}) => {
+    async (args = {}, extra) => {
       if (args.dirtyWorktreesOnly === true && args.forceAllFinished === true) {
         return {
           isError: true,
@@ -2727,10 +2789,62 @@ export function createCodexSwarmServer({
           },
         };
       }
+      // V2: Fail closed on blank/whitespace-only planId or all-blank non-empty planIds
+      // instead of silently widening to a global reclaim sweep!
+      if (args.planId !== undefined && args.planId !== null && !String(args.planId).trim()) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: 'INVALID_PLAN_ID: planId cannot be blank or whitespace-only.',
+            },
+          ],
+          structuredContent: {
+            errorCode: 'INVALID_PLAN_ID',
+          },
+        };
+      }
+      if (
+        Array.isArray(args.planIds) &&
+        args.planIds.length > 0 &&
+        args.planIds.some((id) => !String(id || '').trim())
+      ) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: 'INVALID_PLAN_ID: planIds cannot contain blank or whitespace-only entries.',
+            },
+          ],
+          structuredContent: {
+            errorCode: 'INVALID_PLAN_ID',
+          },
+        };
+      }
+
+      const cid = extractConversationId(args, extra);
+      const useConversationScope =
+        args.scope === 'conversation' ||
+        (args.scope !== 'global' && (isSidecarBridge || Boolean(cid)));
       const protectedPlanIds = args.protectPlanId ? [args.protectPlanId] : [];
-      const planIds = Array.isArray(args.planIds)
+      const requestedPlanIds = Array.isArray(args.planIds)
         ? args.planIds.map((id) => String(id || '').trim()).filter(Boolean)
         : null;
+      const requestedPlanId = String(args.planId || '').trim() || null;
+
+      let effectivePlanId = requestedPlanId;
+      let effectivePlanIds = requestedPlanIds;
+      let effectiveScopedPlanIds = null;
+      if (useConversationScope) {
+        const convPlans = cid ? store.listPlansForConversation(cid, 0) : [];
+        const convIdSet = new Set(convPlans.map((p) => p.id));
+        // V1: Pass conversation scope via scopedPlanIds rather than explicit planIds so
+        // fresh awaiting_approval / unlaunched approved drafts keep their 15-min protection!
+        effectiveScopedPlanIds = [...convIdSet];
+      }
+
       let result;
       try {
         result = await reclaimer.reclaim({
@@ -2738,8 +2852,9 @@ export function createCodexSwarmServer({
           forceAllFinished: Boolean(args.forceAllFinished),
           forceDirtyWorktrees: Boolean(args.forceDirtyWorktrees),
           dirtyWorktreesOnly: Boolean(args.dirtyWorktreesOnly),
-          planId: args.planId || null,
-          planIds,
+          planId: effectivePlanId,
+          planIds: effectivePlanIds,
+          scopedPlanIds: effectiveScopedPlanIds,
           protectPlanId: args.protectPlanId || null,
           protectedPlanIds,
         });
@@ -2750,7 +2865,12 @@ export function createCodexSwarmServer({
           ...(err?.code ? { structuredContent: { errorCode: err.code } } : {}),
         };
       }
-      const reclaimStats = reclaimer.getReclaimStats({ protectedPlanIds });
+      const reclaimStats = useConversationScope
+        ? reclaimer.computeStatsForPlans(
+            cid ? store.listPlansForConversation(cid, 0) : [],
+            { protectedPlanIds, scope: 'conversation' },
+          )
+        : reclaimer.getReclaimStats({ protectedPlanIds });
 
       if (result.skipped) {
         return {
@@ -2882,6 +3002,81 @@ export function createCodexSwarmServer({
       return {
         content: [{ type: 'text', text: `Codex status refreshed (${codexStatus.source}).` }],
         structuredContent: { codexStatus },
+      };
+    },
+  );
+
+  // 15. App-only manual auto-wake re-arm tool (F2: recovery CTA when wake retries fail/exhaust)
+  server.registerTool(
+    'app_retry_auto_wake',
+    {
+      title: 'Retry Sidecar Auto-Wake',
+      description:
+        'App-only recovery action that re-arms Sidecar auto-wake for a launched plan whose delivery failed or exhausted retries.',
+      inputSchema: {
+        conversationId: z.string().optional(),
+        planId: z.string(),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args, extra) => {
+      const cid = extractConversationId(args, extra);
+      const { activePlan: plan } = resolveScopedPlan({
+        planId: args.planId,
+        conversationId: cid,
+      });
+      if (!plan) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
+          structuredContent: { errorCode: 'PLAN_NOT_FOUND' },
+        };
+      }
+      if (plan.status !== 'launched') {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `Plan "${plan.id}" is "${plan.status}"; auto-wake can only be retried for launched plans.`,
+            },
+          ],
+          structuredContent: { errorCode: 'PLAN_NOT_LAUNCHED' },
+        };
+      }
+      if (!normalizeConversationId(plan.conversationId)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `Plan "${plan.id}" has no bound conversationId for auto-wake.`,
+            },
+          ],
+          structuredContent: { errorCode: 'MISSING_CONVERSATION_ID' },
+        };
+      }
+      const nowMs = typeof nowFn === 'function' ? nowFn() : Date.now();
+      const updated = store.armPlanAutoWake(plan.id, {
+        reason: 'manual_retry',
+        forceBump: true,
+        nowMs,
+      });
+      const autoWakeStatus = buildAutoWakeSummary(updated);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Re-armed auto-wake for plan "${plan.id}" (generation=${autoWakeStatus?.generation || 0}).`,
+          },
+        ],
+        structuredContent: {
+          planId: plan.id,
+          autoWakeStatus,
+          autoWakeAvailable: Boolean(autoWakeStatus?.armed && autoWakeStatus?.sidecarAlive),
+        },
       };
     },
   );

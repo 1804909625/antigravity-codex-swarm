@@ -2,7 +2,7 @@
 
 **简体中文（当前）** | [English](./README.en.md)
 
-> 极简、纯直连的 **Google Antigravity** 多代理插件（`v2.7.1`）：直接基于 OpenAI 官方开源的 **`@openai/codex-sdk`** 驱动本机官方 Rust `codex` 二进制并发执行多代理任务（**零原生 Swarm 桥接层、零 Gemini 传话壳**）。内置 **右侧 `aux_pane` Sidecar 对话工作台（零点击自动绑定当前对话，含 SSE 实时推送、四视图实时看板、完整 Codex 执行时间线、配额监控与设置中心）**、**按会话独立记忆与策略覆盖**、**零超时行内审批与修订卡片（`✓ 同意并启动` / `拒绝（附修改意见）`）**、**严格 Git Worktree 隔离防误改保护**、**Codex 账户与实时配额监控**，以及 **归档优先（默认 `7d` 保留、设置页默认折叠防误点）的工作树与历史清理系统**。
+> 极简、纯直连的 **Google Antigravity** 多代理插件（`v2.7.4`）：直接基于 OpenAI 官方开源的 **`@openai/codex-sdk`** 驱动本机官方 Rust `codex` 二进制并发执行多代理任务（**零原生 Swarm 桥接层、零 Gemini 传话壳**）。内置 **右侧 `aux_pane` Sidecar 对话工作台（零点击自动绑定当前对话，含 `/api/rev` 短轮询实时同步、零轮询子代理状态变更自动唤醒、四视图实时看板、完整 Codex 执行时间线、配额监控与设置中心）**、**按会话独立记忆与策略覆盖**、**零超时行内审批与修订卡片（`✓ 同意并启动` / `拒绝（附修改意见）`）**、**严格 Git Worktree 隔离防误改保护**、**Codex 账户与实时配额监控**，以及 **归档优先（默认 `7d` 保留、设置页默认折叠防误点）的工作树与历史清理系统**。
 
 ---
 
@@ -12,12 +12,12 @@
 - **零点击自动绑定当前对话（`sidecars/codex_swarm_board`）**：
   - 由插件内置 Sidecar（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`）原生承载，通过 `/preload.js` 读取 `window.sidecar.conversationId` 实现 **零点击自动绑定当前对话**，无需手动挑选会话；
   - 支持 **`window.sidecar.ui.toggleConversation`** 跨会话一键跳转与 `toggleAuxPane` 侧栏文件预览；
-  - 与 MCP Server 通过共享模块 `src/data-dir.mjs` 统一解析同一份 `plugin_data/codex-swarm` 持久化数据目录，通过白名单受控的 `/api/tool` 进程内 MCP 桥接执行面板操作，并通过 SSE `/api/events`（配合 `/api/rev` 轻量回退）实时推送状态变更，经磁盘持久化停止信号（`stopRequestedAt`）实现跨进程安全中止；
+  - 与 MCP Server 通过共享模块 `src/data-dir.mjs` 统一解析同一份 `plugin_data/codex-swarm` 持久化数据目录，通过白名单受控的 `/api/tool` 进程内 MCP 桥接执行面板操作，并通过短连接 `/api/rev` 修订轮询实时同步状态变更（服务端同时提供受限 SSE `/api/events` 接口及零轮询自动唤醒），经磁盘持久化停止信号（`stopRequestedAt`）实现跨进程安全中止；
   - 也可在对话中通过 `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` 快捷打开，点击顶部 **`⚙ 设置`** 即可集中管理 Codex 实时配额、全局默认策略 / 本会话策略覆盖与资源回收。
 - **四视图零闪烁看板（暗色 / 亮色 WCAG AA `>= 4.5:1` 高对比主题 + 320px/420px 窄栏自适应 + 中英双语）**：
   - **`总览（Overview）`**：目标卡片、任务进度清单、子代理真实运行状态胶囊与团队网格，点击直达对应子代理；
-  - **`实况流（Live Feed）`**：原生对话气泡流 + 紧凑原始日志双模式切换，完整还原 Codex 命令输出（单条命令输出上限 **8,000 字符**，按 UTF-8 / 码点边界安全首尾截断并显示总字节数，可展开查看 stdout/stderr）、思考过程、正文/GFM 表格（单条 `agent_message` 时间线事件上限 **12,000 字符**，单轮事件归档总负载按 UTF-8 字节受控于 **180 KiB** 预算内），并自动跟随最新消息滚动；
-  - **`子代理（Workers）`**：完整多轮对话记录（每轮 `prompt` 与最终答复 `response` 上限 **40,000 字符**）、可点击改动文件列表、卡片级单人停止按钮，以及底部 **`Ctrl+Enter` 快捷追问输入框**（调用 `codex_worker_send` 续接官方 `resumeThread()`）；
+  - **`实况流（Live Feed）`**：原生对话气泡流 + 紧凑原始日志双模式切换，完整还原 Codex 命令输出（单条命令输出上限 **8,000 字符**，按 UTF-8 / 码点边界安全首尾截断并显示总字节数，可展开查看 stdout/stderr）、思考过程、正文/GFM 表格（单条 `agent_message` 时间线事件上限 **12,000 字符**，单轮事件归档总负载按 UTF-8 字节受控于 **180 KiB** 预算内），并自动跟随最新消息滚动；切至单个子代理时底部提供 **`Enter` 发送 / `Shift+Enter` 换行** 的快捷追问输入框（调用 `codex_worker_send` 续接官方 `resumeThread()`）；
+  - **`子代理（Workers）`**：完整多轮对话记录（每轮 `prompt` 与最终答复 `response` 上限 **40,000 字符**）、可点击改动文件列表、卡片级单人停止按钮，点击成员卡片直达单成员实况流继续追问；
   - **`关系图（Graph）`**：原生 SVG + 10 种动态蜜蜂头像组成的有机星型拓扑，支持拖拽与一键重排，悬浮/聚焦提示框自动钳制在画布边界内不裁切。
 
 ### 2. 按会话独立记忆（`conversations/<cid>.json`）与会话级策略覆盖
@@ -119,7 +119,7 @@ node scripts/sync-plugin.mjs --dry-run
 node scripts/sync-plugin.mjs
 if ($LASTEXITCODE -ne 0) { throw "sync-plugin failed" }
 
-# 4. 核对已安装版本号（应均为 2.7.1）
+# 4. 核对已安装版本号（应均为 2.7.4）
 $dst = "$env:USERPROFILE\.gemini\config\plugins\codex-swarm"
 (Get-Content (Join-Path $dst 'plugin.json')  -Raw | ConvertFrom-Json).version
 (Get-Content (Join-Path $dst 'package.json') -Raw | ConvertFrom-Json).version
@@ -147,7 +147,7 @@ node scripts/sync-plugin.mjs --target ~/.gemini/config/plugins/codex-swarm
    ```
    主对话会立即渲染实时自动保存的行内成员审批卡片：直接微调模型/推理等级/隔离模式/任务简报，点击 **`✓ 同意并启动`** 一键并发启动，或点击 **`拒绝`** 填写修改意见让协调器重新调整方案。
 3. **在右侧 Sidecar 面板零点击监控、追问与设置会话级覆盖**：
-   - 打开右侧辅助栏 **`Codex Swarm`**，面板会自动绑定当前对话：在 `总览 / 实况流 / 子代理 / 关系图` 中实时查看执行进度，在历史已执行轮次间自由切换（查看 **`可续聊` / `已归档`** 状态），在 `子代理` 底部直接 `Ctrl+Enter` 追问，或在 `设置` 中为当前对话单独配置会话级策略覆盖。
+   - 打开右侧辅助栏 **`Codex Swarm`**，面板会自动绑定当前对话：在 `总览 / 实况流 / 子代理 / 关系图` 中实时查看执行进度，在历史已执行轮次间自由切换（查看 **`可续聊` / `已归档`** 状态），点击子代理进入单成员 `实况流` 底部直接按 `Enter` 追问（`Shift+Enter` 换行），或在 `设置` 中为当前对话单独配置会话级策略覆盖。
 4. **自动放行模式**：
    ```text
    /codex-swarm --auto 并行修复 parser 和 formatter 的边界 bug 并交叉审查
@@ -159,13 +159,13 @@ node scripts/sync-plugin.mjs --target ~/.gemini/config/plugins/codex-swarm
 
 ```text
 antigravity-codex-swarm/
-├── plugin.json                            # Antigravity 插件清单（v2.7.1）
+├── plugin.json                            # Antigravity 插件清单（v2.7.4）
 ├── mcp_config.json                        # stdio MCP Server 注册配置（9 个核心工具 eager 加载）
 ├── hooks.json                             # SessionStart / PreInvocation / PostToolUse 轻量活跃会话跟踪 Hook
 ├── hooks/sync-approval.mjs                # 记录 last-active-conversation.json 及全量反向流式审批同步
 ├── sidecars/codex_swarm_board/
 │   ├── sidecar.json                       # 右侧 aux_pane 内置 Sidecar 清单（SIDECAR_UI_ENTRYPOINT_AUX_PANE）
-│   └── main.mjs                           # Sidecar HTTP 服务、SSE /api/events 实时推送、/api/rev 与 /api/tool 桥接
+│   └── main.mjs                           # Sidecar HTTP 服务、/api/rev 修订同步、自动唤醒、受限 SSE /api/events 与 /api/tool 桥接
 ├── skills/codex-swarm/SKILL.md            # /codex-swarm 协调器直连与行内审批规范
 ├── src/
 │   ├── data-dir.mjs                       # MCP / Sidecar / Hook 共享 plugin_data 目录唯一解析模块
@@ -182,7 +182,7 @@ antigravity-codex-swarm/
 │   ├── bee-avatars.js                     # 10 种动态蜜蜂头像与蜂王标志 SVG
 │   ├── feed-utils.js                      # 对话轮次聚合、实况活动清洗与紧凑日志构造
 │   ├── shared.js                          # 共享模型选择与行内审批成员编辑器
-│   ├── app.js                             # 右侧 Sidecar 增量 DOM 工作台（零点击自动绑定 + SSE + 四视图 + 设置中心）
+│   ├── app.js                             # 右侧 Sidecar 增量 DOM 工作台（零点击自动绑定 + /api/rev 同步 + 四视图 + 设置中心）
 │   └── approval-card.js                   # 零超时行内审批/修订卡片（expectedUpdatedAt 保护 + 重试通知）
 ├── ui/                                    # esbuild 预构建单文件自包含 HTML 产物（严格 CSP 兼容）
 ├── scripts/

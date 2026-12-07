@@ -21,11 +21,10 @@ const appHtmlPath = path.join(uiDir, 'app.html');
 const cardHtmlPath = path.join(uiDir, 'approval-card.html');
 
 const loadSrc = (name) => import(pathToFileURL(path.join(root, 'src', `${name}.mjs`)).href);
-const loadRepoSrc = (name) => import(pathToFileURL(path.join(repoRoot, 'src', `${name}.mjs`)).href);
 const loadUiSrc = (name) => import(pathToFileURL(path.join(root, 'ui-src', `${name}.js`)).href);
 const loadHook = (name) => import(pathToFileURL(path.join(root, 'hooks', `${name}.mjs`)).href);
 const loadSidecar = () =>
-  import(pathToFileURL(path.join(repoRoot, 'sidecars', 'codex_swarm_board', 'main.mjs')).href);
+  import(pathToFileURL(path.join(root, 'sidecars', 'codex_swarm_board', 'main.mjs')).href);
 
 const requireFromPlugin = createRequire(path.join(root, 'package.json'));
 const { Client } = requireFromPlugin('@modelcontextprotocol/sdk/client/index.js');
@@ -449,10 +448,9 @@ test('v2.7.1 Backend B4/B5/B6/B7: fail-closed JSON/EIO, pid-aware locks, expecte
   const store = new CodexSwarmStore(dataDir);
 
   // --- B7: Exact identity between src/store.mjs and sidecars/codex_swarm_board/main.mjs ---
-  const repoStoreMod = await loadRepoSrc('store');
   const sidecarMod = await loadSidecar();
   assert.equal(
-    repoStoreMod.resolveSharedPluginDataDir,
+    storeMod.resolveSharedPluginDataDir,
     sidecarMod.resolveSharedPluginDataDir,
     'src/store.mjs and sidecars/codex_swarm_board/main.mjs must re-export the exact same resolveSharedPluginDataDir function',
   );
@@ -1166,6 +1164,10 @@ test('v2.7.1 UX A/C & U3: SKILL/plan link parity, ui/open-link capability gating
   );
   await ef.locator('#btn-retry-notify').click();
   await ef.locator('#btn-retry-notify').waitFor({ state: 'detached' });
+  const retryDeadline = Date.now() + 3000;
+  while (wakeAttempts < 2 && Date.now() < retryDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
   assert.equal(wakeAttempts, 2, 'clicking #btn-retry-notify must retry coordinator wake');
 });
 
@@ -1583,6 +1585,10 @@ test('v2.7.1 UX C Dashboard + U2/U4/U5/U7/U8 & P2 UI (worker card stop, checklis
   // Arm + confirm sends 1 codex_worker_stop call for dev
   await cardStop.click();
   await cardStop.click();
+  const stopDeadline = Date.now() + 3000;
+  while (stopCalls.length < 1 && Date.now() < stopDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
   assert.equal(stopCalls.length, 1);
   assert.deepEqual(stopCalls[0], { planId: 'p-7a', workerName: 'dev' });
 
@@ -2209,9 +2215,9 @@ test('v2.7.1 U1/U6/GFM/CompactLog/ObjectError unit checks + WCAG AA focus/chevro
 });
 
 // ============================================================================
-// 9. v2.7.3 Plan A: Sidecar Zero-Polling Completion Auto-Wake (End-to-End)
+// 9. v2.7.3 -> v2.7.4: Sidecar Zero-Polling Per-Worker Auto-Wake (End-to-End)
 // ============================================================================
-test('v2.7.3 Plan A: Sidecar heartbeat, zero-polling auto-wake on all-settled, idempotency, follow-up wake, dead-PID recovery, retry backoff & offline fallback', async (t) => {
+test('v2.7.4: Sidecar heartbeat, per-worker partial + final auto-wake, dedup, follow-up wake, dead-PID recovery, retry backoff & offline fallback', async (t) => {
   const dir = makeTempDir(t, 'v273-autowake');
   const dataDir = path.join(dir, 'data');
   const cachePath = makeFakeModelsCache(dir);
@@ -2300,7 +2306,7 @@ test('v2.7.3 Plan A: Sidecar heartbeat, zero-polling auto-wake on all-settled, i
     }),
   });
   const [cT, sT] = InMemoryTransport.createLinkedPair();
-  const mcpClient = new Client({ name: 'v273-test-client', version: '2.7.3' });
+  const mcpClient = new Client({ name: 'v274-test-client', version: '2.7.4' });
   await mcpSrv.server.connect(sT);
   await mcpClient.connect(cT);
   const mcp = {
@@ -2352,47 +2358,88 @@ test('v2.7.3 Plan A: Sidecar heartbeat, zero-polling auto-wake on all-settled, i
   await mcp.call('codex_swarm_run', { conversationId: cid, planId: plan.id });
   assert.equal(bridge.store.getPlan(plan.id).autoWake.generation, 1);
 
-  // Worker 1 finishes while Worker 2 is still running -> MUST NOT wake prematurely
+  const waitForWakes = async (expectedCount, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (sentWakes.length < expectedCount && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+  };
+
+  // Worker 1 finishes while Worker 2 is still running -> MUST wake ONCE with partial progress notice
+  // and keep armed=true so Worker 2's later completion still wakes!
   bridge.store.upsertWorkerState(plan.id, 'w1', { status: 'completed', lastMessage: 'w1 done' });
   await bridge.autoWake.scanNow();
-  assert.equal(sentWakes.length, 0, 'Must NOT wake while w2 is still running');
+  await waitForWakes(1);
+  assert.equal(sentWakes.length, 1, 'Must wake immediately when w1 completes while w2 is still running');
+  assert.equal(sentWakes[0].conversationId, cid);
+  assert.equal(sentWakes[0].opts.projectId, `proj-${cid}`);
+  assert.match(sentWakes[0].message, new RegExp(plan.id));
+  assert.match(sentWakes[0].message, /@w1/);
+  assert.match(sentWakes[0].message, /codex_worker_status/);
+  assert.match(sentWakes[0].message, /仍有 1 个运行中|1 still running/);
+  const afterPartial = bridge.store.getPlan(plan.id).autoWake;
+  assert.equal(afterPartial.armed, true, 'Plan must remain armed after partial progress wake');
+  assert.equal(afterPartial.triggeredGeneration, 0, 'Partial wake must not mark generation fully settled');
+  assert.ok(afterPartial.notifiedWorkers?.w1, 'w1 terminal signature must be recorded');
+
+  // Re-scanning or writing unrelated metadata on w1 while w2 is still running MUST NOT duplicate-wake
+  bridge.store.upsertWorkerState(plan.id, 'w1', { worktreeCleaned: true });
+  await bridge.autoWake.scanNow();
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(sentWakes.length, 1, 'Metadata write & rescan while w2 runs must NOT trigger duplicate wake');
 
   // Worker 2 finishes (with transient failure on attempt 1 -> backoff retry succeeds on attempt 2!)
   failOnce = true;
   bridge.store.upsertWorkerState(plan.id, 'w2', { status: 'completed', lastMessage: 'w2 done' });
-  const deadline1 = Date.now() + 3000;
-  while (sentWakes.length < 1 && Date.now() < deadline1) {
-    await new Promise((r) => setTimeout(r, 40));
-  }
-  assert.equal(sentWakes.length, 1, 'Sidecar must wake exactly once after transient retry succeeds');
-  assert.equal(sentWakes[0].conversationId, cid);
-  assert.equal(sentWakes[0].opts.projectId, `proj-${cid}`);
-  assert.match(sentWakes[0].message, new RegExp(plan.id));
-  assert.match(sentWakes[0].message, /codex_worker_status/);
-  const afterWake1 = bridge.store.getPlan(plan.id).autoWake;
-  assert.equal(afterWake1.armed, false);
-  assert.equal(afterWake1.triggeredGeneration, 1);
+  await waitForWakes(2, 3500);
+  assert.equal(sentWakes.length, 2, 'Sidecar must send final all-settled wake after transient retry succeeds');
+  assert.equal(sentWakes[1].conversationId, cid);
+  assert.equal(sentWakes[1].opts.projectId, `proj-${cid}`);
+  assert.match(sentWakes[1].message, new RegExp(plan.id));
+  assert.match(sentWakes[1].message, /@w2/);
+  assert.match(sentWakes[1].message, /已全部结束|plan settled/);
+  const afterWakeFinal = bridge.store.getPlan(plan.id).autoWake;
+  assert.equal(afterWakeFinal.armed, false);
+  assert.equal(afterWakeFinal.triggeredGeneration, 1);
 
   // Re-scanning or replaying codex_swarm_run after already settled+woken MUST NOT double-wake
   await mcp.call('codex_swarm_run', { conversationId: cid, planId: plan.id });
   await bridge.autoWake.scanNow();
-  assert.equal(sentWakes.length, 1, 'Settled plan replay must never double-wake');
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(sentWakes.length, 2, 'Settled plan replay must never double-wake');
 
-  // 3. Follow-up turn (generation=2) + dead-PID lease recovery wakes automatically!
+  // 3. Follow-up turn (generation=2): w1 is already completed -> must NOT spuriously re-wake for w1;
+  // dead-PID lease recovery on w2 must recover to interrupted and wake ONCE!
+  bridge.store.upsertWorkerState(plan.id, 'w2', {
+    status: 'running',
+    ownerInstanceId: 'crashed-mcp',
+    ownerPid: process.pid,
+    heartbeatAt: new Date().toISOString(),
+  });
+  bridge.store.armPlanAutoWake(plan.id, { reason: 'followup', forceBump: true });
+  const armedGen2 = bridge.store.getPlan(plan.id).autoWake;
+  assert.equal(armedGen2.generation, 2);
+  assert.ok(armedGen2.notifiedWorkers?.w1, 'Post-settlement follow-up must snapshot already-completed sibling w1');
+  assert.equal(armedGen2.notifiedWorkers?.w2, undefined, 'Running follow-up worker w2 must not be pre-notified');
+  await bridge.autoWake.scanNow();
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(sentWakes.length, 2, 'Already-completed sibling w1 must NOT trigger spurious wake during w2 follow-up');
+
+  // Now simulate w2 owner process crash (dead PID + expired lease) -> recovers to interrupted & wakes!
   bridge.store.upsertWorkerState(plan.id, 'w2', {
     status: 'running',
     ownerInstanceId: 'crashed-mcp',
     ownerPid: 999999,
     heartbeatAt: new Date(Date.now() - 10_000).toISOString(),
   });
-  bridge.store.armPlanAutoWake(plan.id, { reason: 'followup', forceBump: true });
-  assert.equal(bridge.store.getPlan(plan.id).autoWake.generation, 2);
   await bridge.autoWake.scanNow();
-  assert.equal(sentWakes.length, 2, 'Dead-PID expired follow-up must recover to interrupted and wake once');
+  await waitForWakes(3);
+  assert.equal(sentWakes.length, 3, 'Dead-PID expired follow-up must recover to interrupted and wake once');
   assert.equal(bridge.store.getWorkerState(plan.id, 'w2').status, 'interrupted');
   assert.equal(bridge.store.getPlan(plan.id).autoWake.triggeredGeneration, 2);
+  assert.equal(bridge.store.getPlan(plan.id).autoWake.armed, false);
 
-  // 4. Sidecar UI bridge codex_worker_send MUST NOT arm main-chat auto-wake
+  // 4. Sidecar UI bridge codex_worker_send AFTER settled MUST NOT arm main-chat auto-wake
   bridge.store.upsertWorkerState(plan.id, 'w1', { status: 'completed', threadId: '00000000-1111-4222-8333-000000000001' });
   const sidecarSend = await bridge.handleToolCall({
     name: 'codex_worker_send',
@@ -2408,4 +2455,599 @@ test('v2.7.3 Plan A: Sidecar heartbeat, zero-polling auto-wake on all-settled, i
   assert.equal(preStore.isSidecarAutoWakeAlive().alive, false, 'Stopped Sidecar heartbeat must report alive=false');
   const runOffline = await mcp.call('codex_swarm_run', { conversationId: cid, planId: plan.id });
   assert.equal(runOffline.structuredContent.autoWakeAvailable, false);
+});
+
+// ============================================================================
+// 10. v2.7.4 Per-Worker State-Change Edge Cases (Failure/Retry, Coalescing,
+//     Sidecar UI Stop vs Coordinator Stop, Mid-Run Follow-Up Preservation)
+// ============================================================================
+test('v2.7.4 edge cases: failure->retry re-wake, simultaneous coalescing, Sidecar UI stop wakes once, Coordinator stop avoids self-echo, mid-run follow-up preserves unnotified sibling', async (t) => {
+  const dir = makeTempDir(t, 'v274-edge');
+  const dataDir = path.join(dir, 'data');
+  const cachePath = makeFakeModelsCache(dir);
+  const { createCodexSwarmServer } = await loadSrc('server');
+  const { PlanAutoWakeManager, createCodexSwarmSidecarBridge } = await loadSidecar();
+  const cid = 'conv-v274-edge';
+
+  const sentWakes = [];
+  const bridge = await createCodexSwarmSidecarBridge({
+    dataDir,
+    modelsCachePath: cachePath,
+    enableAutoWake: false,
+    disableScheduler: true,
+  });
+  const manager = new PlanAutoWakeManager({
+    store: bridge.store,
+    watcher: null,
+    scanIntervalMs: 60_000,
+    sendMessageFn: async (conversationId, message, opts) => {
+      sentWakes.push({ conversationId, message, opts });
+    },
+  });
+  t.after(async () => {
+    manager.close();
+    await bridge.close();
+  });
+
+  const mcpSrv = createCodexSwarmServer({
+    dataDir,
+    modelsCachePath: cachePath,
+    disableScheduler: true,
+    createCodexClient: () => ({
+      startThread: () => ({ id: 't-edge', runStreamed: async () => ({ events: (async function* () {})() }) }),
+      resumeThread: () => ({ id: 't-edge', runStreamed: async () => ({ events: (async function* () {})() }) }),
+    }),
+  });
+  const [cT, sT] = InMemoryTransport.createLinkedPair();
+  const mcpClient = new Client({ name: 'v274-edge-client', version: '2.7.4' });
+  await mcpSrv.server.connect(sT);
+  await mcpClient.connect(cT);
+  t.after(async () => {
+    await mcpSrv.runner.shutdownAll().catch(() => {});
+    await mcpClient.close().catch(() => {});
+    await mcpSrv.server.close().catch(() => {});
+    await cT.close().catch(() => {});
+    await sT.close().catch(() => {});
+  });
+
+  // Scenario A: 3 workers — failure wakes immediately, retry-and-fail-again re-wakes with new finishedAt,
+  // then 2 workers finishing together coalesce into ONE single wake!
+  const planA = bridge.store.createPlan({
+    conversationId: cid,
+    swarmTitle: 'Failure Retry & Coalesce Plan',
+    goal: 'Test partial failure wake, retry re-wake, and coalescing',
+    cwd: dir,
+    approvalMode: 'auto',
+    workers: [
+      { name: 'auditor', role: 'auditor', model: 'gpt-5.3-codex', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'Audit' },
+      { name: 'ui', role: 'verifier', model: 'gpt-5.3-codex', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'UI' },
+      { name: 'e2e', role: 'tester', model: 'gpt-5.3-codex', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'E2E' },
+    ],
+  });
+  bridge.store.markPlanLaunched(planA.id);
+  for (const name of ['auditor', 'ui', 'e2e']) {
+    bridge.store.upsertWorkerState(planA.id, name, {
+      status: 'running',
+      ownerInstanceId: 'live-owner',
+      ownerPid: process.pid,
+      heartbeatAt: new Date().toISOString(),
+    });
+  }
+  bridge.store.armPlanAutoWake(planA.id, { reason: 'launch' });
+
+  // 1) auditor fails -> immediate wake #1 (partial)
+  bridge.store.upsertWorkerState(planA.id, 'auditor', {
+    status: 'failed',
+    error: 'flagged for possible cybersecurity risk',
+    finishedAt: '2026-12-07T13:55:10.000Z',
+  });
+  await manager.scanNow();
+  assert.equal(sentWakes.length, 1);
+  assert.match(sentWakes[0].message, /@auditor/);
+  assert.match(sentWakes[0].message, /失败|failed/);
+  assert.match(sentWakes[0].message, /仍有 2 个运行中|2 still running/);
+  assert.equal(bridge.store.getPlan(planA.id).autoWake.armed, true);
+
+  // 2) auditor is retried (running -> clears finishedAt) and fails AGAIN with new finishedAt -> wake #2!
+  bridge.store.upsertWorkerState(planA.id, 'auditor', {
+    status: 'running',
+    ownerInstanceId: 'live-owner',
+    ownerPid: process.pid,
+    heartbeatAt: new Date().toISOString(),
+  });
+  assert.equal(bridge.store.getWorkerState(planA.id, 'auditor').finishedAt, null);
+  bridge.store.upsertWorkerState(planA.id, 'auditor', {
+    status: 'failed',
+    error: 'flagged again',
+    finishedAt: '2026-12-07T13:56:08.000Z',
+  });
+  await manager.scanNow();
+  assert.equal(sentWakes.length, 2, 'Retry failing again with new finishedAt must re-wake');
+  assert.match(sentWakes[1].message, /@auditor/);
+
+  // 3) Mid-run follow-up on auditor while `ui` ALSO just finished right before armPlanAutoWake:
+  // `ui` (never notified yet) MUST be preserved as unnotified and still wake!
+  bridge.store.upsertWorkerState(planA.id, 'auditor', {
+    status: 'running',
+    ownerInstanceId: 'live-owner',
+    ownerPid: process.pid,
+    heartbeatAt: new Date().toISOString(),
+  });
+  bridge.store.upsertWorkerState(planA.id, 'ui', {
+    status: 'completed',
+    finishedAt: '2026-12-07T13:57:00.000Z',
+  });
+  bridge.store.armPlanAutoWake(planA.id, { reason: 'followup', forceBump: true });
+  await manager.scanNow();
+  assert.equal(sentWakes.length, 3, 'Unnotified sibling ui must still wake after mid-run follow-up arm');
+  assert.match(sentWakes[2].message, /@ui/);
+  assert.equal(bridge.store.getPlan(planA.id).autoWake.armed, true);
+
+  // 4) Remaining 2 workers (auditor + e2e) finish together before next scan -> coalesced into ONE final wake!
+  bridge.store.upsertWorkerState(planA.id, 'auditor', {
+    status: 'completed',
+    finishedAt: '2026-12-07T13:58:00.000Z',
+  });
+  bridge.store.upsertWorkerState(planA.id, 'e2e', {
+    status: 'completed',
+    finishedAt: '2026-12-07T13:58:01.000Z',
+  });
+  await manager.scanNow();
+  assert.equal(sentWakes.length, 4, 'Simultaneous completions must coalesce into one final wake');
+  assert.match(sentWakes[3].message, /@auditor/);
+  assert.match(sentWakes[3].message, /@e2e/);
+  assert.match(sentWakes[3].message, /已全部结束|plan settled/);
+  assert.equal(bridge.store.getPlan(planA.id).autoWake.armed, false);
+
+  // Scenario B: User clicks Stop All in Sidecar UI (isSidecarBridge=true) -> wakes main agent ONCE and disarms!
+  const planB = bridge.store.createPlan({
+    conversationId: cid,
+    swarmTitle: 'Sidecar UI Stop Wake Plan',
+    goal: 'User stop in Sidecar wakes main agent once',
+    cwd: dir,
+    approvalMode: 'auto',
+    workers: [
+      { name: 'b1', role: 'reviewer', model: 'gpt-5.3-codex', reasoningEffort: 'medium', workspace: 'inherit', sandbox: 'read-only', task: 'B1' },
+      { name: 'b2', role: 'verifier', model: 'gpt-5.3-codex', reasoningEffort: 'medium', workspace: 'inherit', sandbox: 'read-only', task: 'B2' },
+    ],
+  });
+  bridge.store.markPlanLaunched(planB.id);
+  bridge.store.upsertWorkerState(planB.id, 'b1', { status: 'running', ownerInstanceId: 'other', ownerPid: 999998 });
+  bridge.store.upsertWorkerState(planB.id, 'b2', { status: 'running', ownerInstanceId: 'other', ownerPid: 999998 });
+  bridge.store.armPlanAutoWake(planB.id, { reason: 'launch' });
+
+  const uiStopRes = await bridge.handleToolCall({
+    name: 'codex_worker_stop',
+    arguments: { planId: planB.id },
+    conversationId: cid,
+  });
+  assert.equal(uiStopRes.isError, false);
+  assert.equal(bridge.store.getPlan(planB.id).autoWake.armed, true, 'Sidecar UI stop must keep armed so main agent gets woken once');
+  await manager.scanNow();
+  assert.equal(sentWakes.length, 5, 'Sidecar UI stop must wake main agent once with cancelled state');
+  assert.match(sentWakes[4].message, /@b1/);
+  assert.match(sentWakes[4].message, /@b2/);
+  assert.equal(bridge.store.getPlan(planB.id).autoWake.armed, false);
+
+  // Scenario C: Main Coordinator itself calls codex_worker_stop -> no redundant self-echo wake!
+  const planC = bridge.store.createPlan({
+    conversationId: cid,
+    swarmTitle: 'Coordinator Self-Stop Plan',
+    goal: 'Coordinator stop must not echo back to itself',
+    cwd: dir,
+    approvalMode: 'auto',
+    workers: [
+      { name: 'c1', role: 'reviewer', model: 'gpt-5.3-codex', reasoningEffort: 'medium', workspace: 'inherit', sandbox: 'read-only', task: 'C1' },
+    ],
+  });
+  bridge.store.markPlanLaunched(planC.id);
+  bridge.store.upsertWorkerState(planC.id, 'c1', { status: 'running', ownerInstanceId: 'other', ownerPid: 999997 });
+  bridge.store.armPlanAutoWake(planC.id, { reason: 'launch' });
+
+  const coordStopRes = await mcpClient.callTool({
+    name: 'codex_worker_stop',
+    arguments: { conversationId: cid, planId: planC.id },
+  });
+  assert.ok(!coordStopRes.isError);
+  assert.equal(bridge.store.getPlan(planC.id).autoWake.armed, false, 'Coordinator stop of all workers must disarm cleanly');
+  await manager.scanNow();
+  assert.equal(sentWakes.length, 5, 'Coordinator self-stop must NOT trigger redundant self-echo wake');
+});
+
+// ============================================================================
+// 11. v2.7.4 History Bar De-Noising, Per-Worker Resumability & Follow-Up UX
+// ============================================================================
+test('v2.7.4 UI/Backend: i18n parity, hardened resumability (policy block / offline UUID / workdir), de-noised history bar, per-worker follow-up focus & 320/420 dark/light AA', async (t) => {
+  // 1. i18n 100% key and {var} placeholder parity between zh-CN and en
+  const { DICTIONARIES } = await import(pathToFileURL(path.join(root, 'ui-src/i18n.js')).href);
+  const zhKeys = Object.keys(DICTIONARIES['zh-CN']).sort();
+  const enKeys = Object.keys(DICTIONARIES.en).sort();
+  assert.deepEqual(zhKeys, enKeys, 'zh-CN and en i18n dictionaries must have identical key sets');
+  const extractVars = (str) => [...String(str || '').matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+  for (const key of zhKeys) {
+    assert.deepEqual(
+      extractVars(DICTIONARIES['zh-CN'][key]),
+      extractVars(DICTIONARIES.en[key]),
+      `i18n placeholders mismatch for key "${key}"`,
+    );
+  }
+
+  // 2. Backend resumability hardening (offline mock UUIDs, policy block, workdir removal, reclaimed)
+  const dir = makeTempDir(t, 'v274-resumability');
+  const dataDir = path.join(dir, 'data');
+  const liveCwd = path.join(dir, 'live-repo');
+  const goneCwd = path.join(dir, 'removed-repo');
+  fs.mkdirSync(liveCwd, { recursive: true });
+  const cachePath = makeFakeModelsCache(dir);
+  const { inspectWorkerResumability, isWorkerStateResumable } = await loadSrc('store');
+  const { createCodexSwarmSidecarBridge } = await loadSidecar();
+
+  const bridge = await createCodexSwarmSidecarBridge({
+    dataDir,
+    modelsCachePath: cachePath,
+    enableAutoWake: false,
+    disableScheduler: true,
+  });
+  t.after(async () => {
+    await bridge.close();
+  });
+
+  const cid = 'conv-v274-resumable';
+  const plan = bridge.store.createPlan({
+    conversationId: cid,
+    swarmTitle: 'Mixed Outcome Audit',
+    goal: 'Verify accurate per-worker resumability & policy block handling',
+    cwd: liveCwd,
+    approvalMode: 'auto',
+    workers: [
+      { name: 'w-ok', role: 'reviewer', model: 'gpt-5.3-codex', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'Review' },
+      { name: 'w-policy', role: 'auditor', model: 'gpt-5.3-codex', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'Audit' },
+      { name: 'w-fail-retry', role: 'tester', model: 'gpt-5.3-codex', reasoningEffort: 'medium', workspace: 'inherit', sandbox: 'read-only', task: 'Test' },
+      { name: 'w-reclaimed', role: 'verifier', model: 'gpt-5.3-codex', reasoningEffort: 'medium', workspace: 'inherit', sandbox: 'read-only', task: 'Verify' },
+      { name: 'w-gone-dir', role: 'coder', model: 'gpt-5.3-codex', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'workspace-write', task: 'Code' },
+      { name: 'w-nothread', role: 'docs', model: 'gpt-5.3-codex', reasoningEffort: 'low', workspace: 'inherit', sandbox: 'read-only', task: 'Docs' },
+    ],
+  });
+  bridge.store.markPlanLaunched(plan.id);
+  bridge.store.upsertWorkerState(plan.id, 'w-ok', {
+    status: 'completed',
+    threadId: '00000000-1111-4222-8333-000000000101',
+    workingDirectory: liveCwd,
+    turns: [{ turnIndex: 1, response: 'All checks green' }],
+  });
+  bridge.store.upsertWorkerState(plan.id, 'w-policy', {
+    status: 'failed',
+    threadId: '00000000-1111-4222-8333-000000000102',
+    workingDirectory: liveCwd,
+    error: 'This content was flagged for possible cybersecurity risk. Apply for Daybreak access before retrying.',
+    turns: [{ turnIndex: 1, status: 'failed', error: 'This content was flagged for possible cybersecurity risk.' }],
+  });
+  bridge.store.upsertWorkerState(plan.id, 'w-fail-retry', {
+    status: 'failed',
+    threadId: '00000000-1111-4222-8333-000000000103',
+    workingDirectory: liveCwd,
+    error: 'Unit test assertion failed',
+    turns: [{ turnIndex: 1, status: 'failed', error: 'Unit test assertion failed' }],
+  });
+  bridge.store.upsertWorkerState(plan.id, 'w-reclaimed', {
+    status: 'completed',
+    threadId: '00000000-1111-4222-8333-000000000104',
+    workingDirectory: liveCwd,
+    sessionReclaimedAt: '2026-12-07T10:00:00.000Z',
+    turns: [{ turnIndex: 1, response: 'Old result' }],
+  });
+  bridge.store.upsertWorkerState(plan.id, 'w-gone-dir', {
+    status: 'completed',
+    threadId: '00000000-1111-4222-8333-000000000105',
+    workingDirectory: goneCwd,
+    turns: [{ turnIndex: 1, response: 'Removed dir result' }],
+  });
+  bridge.store.upsertWorkerState(plan.id, 'w-nothread', {
+    status: 'failed',
+    workingDirectory: liveCwd,
+    error: 'Spawn failed before thread started',
+    turns: [],
+  });
+
+  // Direct store helper verification (offline mock UUIDs must remain resumable!)
+  assert.equal(isWorkerStateResumable(bridge.store.getWorkerState(plan.id, 'w-ok')), true);
+  assert.deepEqual(
+    inspectWorkerResumability(bridge.store.getWorkerState(plan.id, 'w-policy')),
+    { resumable: false, reason: 'policy_blocked', workingDirResumable: true, policyBlocked: true },
+  );
+  assert.equal(isWorkerStateResumable(bridge.store.getWorkerState(plan.id, 'w-fail-retry')), true);
+  assert.equal(inspectWorkerResumability(bridge.store.getWorkerState(plan.id, 'w-reclaimed')).reason, 'session_reclaimed');
+  assert.equal(inspectWorkerResumability(bridge.store.getWorkerState(plan.id, 'w-gone-dir')).reason, 'workdir_removed');
+  assert.equal(inspectWorkerResumability(bridge.store.getWorkerState(plan.id, 'w-nothread')).reason, 'no_thread');
+
+  // Server dashboard summary must accurately count ONLY genuinely resumable workers (w-ok + w-fail-retry = 2/6)
+  const dashRes = await bridge.handleToolCall({
+    name: 'app_get_dashboard_state',
+    arguments: { surface: 'aux_pane', conversationId: cid, planId: plan.id },
+    conversationId: cid,
+  });
+  assert.equal(dashRes.isError, false);
+  const summary = dashRes.structuredContent.conversationPlans.find((p) => p.id === plan.id);
+  assert.equal(summary.workerCount, 6);
+  assert.equal(summary.resumableCount, 2, 'only genuinely resumable workers (w-ok & w-fail-retry) count');
+  assert.equal(summary.policyBlockedCount, 1);
+  assert.equal(summary.hasResumableThread, true);
+  assert.equal(summary.memoryState, 'resumable');
+  const enrichedGone = dashRes.structuredContent.workerStates.find((w) => w.workerName === 'w-gone-dir');
+  assert.equal(enrichedGone.workingDirResumable, false);
+  assert.equal(enrichedGone.resumableReason, 'workdir_removed');
+  const enrichedPolicy = dashRes.structuredContent.workerStates.find((w) => w.workerName === 'w-policy');
+  assert.equal(enrichedPolicy.policyBlocked, true);
+  assert.equal(enrichedPolicy.resumable, false);
+
+  // 3. Browser UI regression: failed/interrupted turns, neutral partial count, per-worker follow-up focus & 320/420 dark/light AA
+  const browser = await getBrowser();
+  const convPlans = [
+    {
+      id: 'turn-3-failed',
+      conversationId: cid,
+      swarmTitle: 'Failed Partial Turn',
+      status: 'launched',
+      executed: true,
+      workerCount: 5,
+      completedCount: 2,
+      failedCount: 3,
+      runningCount: 0,
+      resumableCount: 1,
+      policyBlockedCount: 1,
+      hasResumableThread: true,
+      memoryState: 'resumable',
+      createdAt: '2026-12-07T03:00:00.000Z',
+    },
+    {
+      id: 'turn-2-interrupted',
+      conversationId: cid,
+      swarmTitle: 'Interrupted Turn',
+      status: 'launched',
+      executed: true,
+      workerCount: 2,
+      completedCount: 1,
+      failedCount: 1,
+      runningCount: 0,
+      resumableCount: 2,
+      hasResumableThread: true,
+      memoryState: 'resumable',
+      createdAt: '2026-12-07T02:00:00.000Z',
+    },
+    {
+      id: 'turn-1-archived',
+      conversationId: cid,
+      swarmTitle: 'Archived Turn',
+      status: 'launched',
+      executed: true,
+      workerCount: 1,
+      completedCount: 1,
+      failedCount: 0,
+      runningCount: 0,
+      resumableCount: 0,
+      hasResumableThread: false,
+      memoryState: 'archived',
+      createdAt: '2026-12-07T01:00:00.000Z',
+    },
+  ];
+  const makeUiSnapshot = (planId, locale = 'zh-CN') => {
+    if (planId === 'turn-1-archived') {
+      return snapshot({
+        surface: 'aux_pane',
+        boundConversationId: cid,
+        unboundSession: false,
+        settings: { locale },
+        effectiveSettings: { locale },
+        globalSettings: { locale },
+        catalog: modelsCatalog,
+        conversationPlans: convPlans,
+        recentPlans: convPlans,
+        activePlan: {
+          id: 'turn-1-archived',
+          conversationId: cid,
+          swarmTitle: 'Archived Turn',
+          goal: 'Archived turn goal',
+          status: 'launched',
+          workers: [{ name: 'w-old', role: 'reviewer', model: 'gpt-5.3-codex', reasoningEffort: 'medium', workspace: 'inherit', task: 'Old' }],
+        },
+        workerStates: [
+          { workerName: 'w-old', status: 'completed', threadId: 't-old', sessionReclaimedAt: '2026-12-07T01:30:00.000Z', turns: [{ turnIndex: 1, response: 'Done' }], recentEvents: [] },
+        ],
+      });
+    }
+    return snapshot({
+      surface: 'aux_pane',
+      boundConversationId: cid,
+      unboundSession: false,
+      settings: { locale },
+      effectiveSettings: { locale },
+      globalSettings: { locale },
+      catalog: modelsCatalog,
+      conversationPlans: convPlans,
+      recentPlans: convPlans,
+      activePlan: {
+        id: 'turn-3-failed',
+        conversationId: cid,
+        swarmTitle: 'Failed Partial Turn',
+        goal: 'Inspect failed turn UX',
+        status: 'launched',
+        workers: [
+          { name: 'w-ok', role: 'reviewer', model: 'gpt-5.3-codex', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'Review' },
+          { name: 'w-policy', role: 'auditor', model: 'gpt-5.3-codex', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'Audit' },
+          { name: 'w-reclaimed', role: 'verifier', model: 'gpt-5.3-codex', reasoningEffort: 'medium', workspace: 'inherit', sandbox: 'read-only', task: 'Verify' },
+          { name: 'w-gone-dir', role: 'coder', model: 'gpt-5.3-codex', reasoningEffort: 'high', workspace: 'branch', sandbox: 'workspace-write', task: 'Code' },
+          { name: 'w-nothread', role: 'docs', model: 'gpt-5.3-codex', reasoningEffort: 'low', workspace: 'inherit', sandbox: 'read-only', task: 'Docs' },
+        ],
+      },
+      workerStates: [
+        { workerName: 'w-ok', status: 'completed', threadId: '00000000-1111-4222-8333-000000000201', turns: [{ turnIndex: 1, response: 'OK output' }], recentEvents: [] },
+        { workerName: 'w-policy', status: 'failed', threadId: '00000000-1111-4222-8333-000000000202', error: 'This content was flagged for possible cybersecurity risk.', turns: [{ turnIndex: 1, status: 'failed', error: 'This content was flagged for possible cybersecurity risk.' }], recentEvents: [] },
+        { workerName: 'w-reclaimed', status: 'completed', threadId: '00000000-1111-4222-8333-000000000203', sessionReclaimedAt: '2026-12-07T03:05:00.000Z', turns: [{ turnIndex: 1, response: 'Reclaimed' }], recentEvents: [] },
+        { workerName: 'w-gone-dir', status: 'failed', threadId: '00000000-1111-4222-8333-000000000204', workingDirResumable: false, resumable: false, resumableReason: 'workdir_removed', turns: [{ turnIndex: 1, status: 'failed', error: 'Dir removed' }], recentEvents: [] },
+        { workerName: 'w-nothread', status: 'failed', error: 'No thread started', turns: [], recentEvents: [] },
+      ],
+    });
+  };
+
+  let curPlanId = 'turn-3-failed';
+  const host = await openApp({
+    htmlPath: appHtmlPath,
+    locale: 'zh-CN',
+    theme: 'dark',
+    viewport: { width: 420, height: 860 },
+    browser,
+    toolResult: { structuredContent: { conversationId: cid, planId: 'turn-3-failed' } },
+    onTool: async (_name, args) => {
+      if (args?.planId) curPlanId = args.planId;
+      return makeUiSnapshot(curPlanId, 'zh-CN');
+    },
+  });
+  t.after(async () => {
+    await host.close();
+    assert.deepEqual(host.errors, []);
+  });
+
+  const { frame } = host;
+  await frame.locator('#conv-plan-bar').waitFor({ state: 'visible' });
+  assert.match(await frame.locator('#lbl-conv-plan-picker').textContent(), /历史 · 共 3 轮/);
+
+  // Failed turn must NEVER get a bright green .is-resumable badge; must show neutral partial count "1/5 可续聊"
+  const badgeCls = await frame.locator('#conv-turn-badge').getAttribute('class');
+  assert.equal(badgeCls.includes('is-resumable'), false, `failed turn must NOT show bright green is-resumable badge: ${badgeCls}`);
+  assert.equal(badgeCls.includes('is-partial'), true, `partial resumable turn must show neutral is-partial badge: ${badgeCls}`);
+  assert.equal((await frame.locator('#conv-turn-badge').textContent()).trim(), '1/5 可续聊');
+
+  // Dropdown options for failed/interrupted turns must NOT append "可续聊"
+  const optFailed = await frame.locator('#conv-plan-select option[value="turn-3-failed"]').textContent();
+  const optInterrupted = await frame.locator('#conv-plan-select option[value="turn-2-interrupted"]').textContent();
+  const optArchived = await frame.locator('#conv-plan-select option[value="turn-1-archived"]').textContent();
+  assert.doesNotMatch(optFailed, /可续聊/, `failed dropdown option must not append 可续聊: ${optFailed}`);
+  assert.doesNotMatch(optInterrupted, /可续聊/, `interrupted dropdown option must not append 可续聊: ${optInterrupted}`);
+  assert.match(optArchived, /已归档/);
+
+  // Verify #conv-plan-bar is visually de-noised (no loud purple --iris-soft background)
+  const barStyle = await frame.locator('#conv-plan-bar').evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { bg: cs.backgroundColor, border: cs.borderColor };
+  });
+  assert.equal(/128,\s*82,\s*255/.test(barStyle.bg), false, `conv-plan-bar must NOT use purple iris background, got: ${barStyle.bg}`);
+  assert.equal(/128,\s*82,\s*255/.test(barStyle.border), false, `conv-plan-bar must NOT use purple iris border, got: ${barStyle.border}`);
+
+  // Overview tab: follow-up shortcut on w-ok + restricted tag on w-policy
+  const ovFollowupBtn = frame.locator('#pane-overview button[data-followup-worker="w-ok"]');
+  await ovFollowupBtn.waitFor({ state: 'visible' });
+  assert.equal(await frame.locator('#pane-overview button[data-followup-worker="w-policy"]').count(), 0);
+  assert.match(await frame.locator('#pane-overview .thread-resume-tag.is-restricted').first().textContent(), /策略受限/);
+
+  // Members tab: per-worker follow-up shortcut vs non-resumable reason pills
+  await frame.locator('[data-subview="workers"]').click();
+  await frame.locator('#pane-members button[data-followup-worker="w-ok"]').waitFor({ state: 'visible' });
+  assert.equal(await frame.locator('#pane-members button[data-followup-worker="w-policy"]').count(), 0);
+  assert.equal(await frame.locator('#pane-members button[data-followup-worker="w-reclaimed"]').count(), 0);
+  assert.equal(await frame.locator('#pane-members button[data-followup-worker="w-gone-dir"]').count(), 0);
+  assert.equal(await frame.locator('#pane-members button[data-followup-worker="w-nothread"]').count(), 0);
+  assert.match(await frame.locator('#pane-members .member-status-tag.is-restricted').first().textContent(), /策略受限/);
+
+  // Expand each non-resumable member card to verify explicit reason pill
+  for (const [name, reason, expectedText] of [
+    ['w-policy', 'policy_blocked', /平台安全策略拦截/],
+    ['w-reclaimed', 'session_reclaimed', /会话已回收/],
+    ['w-gone-dir', 'workdir_removed', /工作树或目录已移除/],
+    ['w-nothread', 'no_thread', /无线程记录/],
+  ]) {
+    await frame.locator(`#pane-members [data-toggle-member="${name}"]`).click();
+    const pill = frame.locator(`#pane-members [data-non-resumable-reason="${reason}"]`);
+    await pill.waitFor({ state: 'visible' });
+    assert.match(await pill.textContent(), expectedText);
+  }
+
+  // Click Follow up on w-ok -> must NOT expand w-ok accordion, MUST jump to Feed @w-ok & focus #native-composer-input!
+  assert.equal(await frame.locator('#pane-members [data-toggle-member="w-ok"]').getAttribute('aria-expanded'), 'false');
+  await frame.locator('#pane-members button[data-followup-worker="w-ok"]').click();
+  await frame.locator('#pane-feed').waitFor({ state: 'visible' });
+  await frame.locator('#native-composer-input:focus').waitFor({ timeout: 3000 });
+  const activeFilter = await frame.locator('.bf-pill.is-worker-active').getAttribute('data-bf');
+  assert.equal(activeFilter, 'w-ok', 'clicking 追问 must switch feed filter directly to the clicked worker');
+  // Switching back to Members verifies clicking 追问 did not bubble and toggle the card accordion
+  await frame.locator('[data-subview="workers"]').click();
+  assert.equal(await frame.locator('#pane-members [data-toggle-member="w-ok"]').getAttribute('aria-expanded'), 'false');
+
+  // Verify policy-blocked worker shows safety policy hint in Feed composer
+  await frame.locator('[data-subview="feed"]').click();
+  await frame.locator('[data-bf="w-policy"]').click();
+  assert.match(await frame.locator('#composer-hint').textContent(), /平台安全策略拦截/);
+  // Verify workdir-removed worker disables Feed composer with explicit reason
+  await frame.locator('[data-bf="w-gone-dir"]').click();
+  assert.equal(await frame.locator('#native-composer-input').isDisabled(), true);
+  assert.match(await frame.locator('#composer-hint').textContent(), /工作树或目录已移除/);
+
+  // 4. 320px & 420px x dark & light overflow + WCAG AA contrast matrix across Overview & Members
+  const compositeOver = (rgba, bgRgb) => {
+    const a = rgba[3] ?? 1;
+    return [
+      Math.round(rgba[0] * a + bgRgb[0] * (1 - a)),
+      Math.round(rgba[1] * a + bgRgb[1] * (1 - a)),
+      Math.round(rgba[2] * a + bgRgb[2] * (1 - a)),
+    ];
+  };
+  for (const theme of ['dark', 'light']) {
+    const baseRgb = theme === 'dark' ? [12, 12, 15] : [246, 247, 251];
+    for (const width of [320, 420]) {
+      const mHost = await openApp({
+        htmlPath: appHtmlPath,
+        locale: 'en',
+        theme,
+        viewport: { width, height: 840 },
+        browser,
+        toolResult: { structuredContent: { conversationId: cid, planId: 'turn-3-failed' } },
+        onTool: async () => makeUiSnapshot('turn-3-failed', 'en'),
+      });
+      try {
+        const mf = mHost.frame;
+        await mf.locator('#conv-plan-bar').waitFor({ state: 'visible' });
+        assert.match(await mf.locator('#lbl-conv-plan-picker').textContent(), /History · 3 turns/);
+        assert.equal((await mf.locator('#conv-turn-badge').textContent()).trim(), '1/5 resumable');
+
+        // Overview overflow & contrast
+        const ovMetrics = await mf.evaluate(() => {
+          const readColors = (sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return null;
+            const cs = getComputedStyle(el);
+            return { fg: cs.color, bg: cs.backgroundColor };
+          };
+          return {
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            label: readColors('#lbl-conv-plan-picker'),
+            badge: readColors('#conv-turn-badge'),
+          };
+        });
+        assert.ok(ovMetrics.overflow <= 1, `Overview overflow=${ovMetrics.overflow} at ${width}px ${theme}`);
+        const labelRatio = contrastRatioRgb(parseColorRgba(ovMetrics.label.fg), baseRgb);
+        assert.ok(labelRatio >= 4.5, `history label AA contrast >= 4.5 in ${theme}, got ${labelRatio.toFixed(2)}`);
+        const badgeBg = compositeOver(parseColorRgba(ovMetrics.badge.bg), baseRgb);
+        const badgeRatio = contrastRatioRgb(parseColorRgba(ovMetrics.badge.fg), badgeBg);
+        assert.ok(badgeRatio >= 4.5, `history badge AA contrast >= 4.5 in ${theme}, got ${badgeRatio.toFixed(2)}`);
+
+        // Members overflow & follow-up button contrast
+        await mf.locator('[data-subview="workers"]').click();
+        await mf.locator('#pane-members button[data-followup-worker="w-ok"]').waitFor({ state: 'visible' });
+        const memMetrics = await mf.evaluate(() => {
+          const btn = document.querySelector('#pane-members button[data-followup-worker="w-ok"]');
+          const cs = btn ? getComputedStyle(btn) : null;
+          return {
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            btnFg: cs?.color || '',
+            btnBg: cs?.backgroundColor || '',
+          };
+        });
+        assert.ok(memMetrics.overflow <= 1, `Members overflow=${memMetrics.overflow} at ${width}px ${theme}`);
+        const btnBg = compositeOver(parseColorRgba(memMetrics.btnBg), baseRgb);
+        const btnRatio = contrastRatioRgb(parseColorRgba(memMetrics.btnFg), btnBg);
+        assert.ok(btnRatio >= 4.5, `follow-up button AA contrast >= 4.5 in ${theme}, got ${btnRatio.toFixed(2)}`);
+      } finally {
+        await mHost.close();
+      }
+    }
+  }
 });

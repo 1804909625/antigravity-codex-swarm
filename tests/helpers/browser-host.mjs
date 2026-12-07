@@ -96,7 +96,7 @@ export async function openApp({
 // Mounts the built app directly in a Sidecar aux_pane context with a mocked
 // window.sidecar preload bridge (zero MCP iframe host).
 export async function openSidecarApp({
-  htmlPath, htmlContent = null, conversationId, onTool, theme = 'dark',
+  htmlPath, htmlContent = null, conversationId, onTool, onRev = null, theme = 'dark',
   viewport = { width: 420, height: 840 }, browser: sharedBrowser = null,
 }) {
   const html = htmlContent ?? await readFile(htmlPath, 'utf8');
@@ -115,6 +115,12 @@ export async function openSidecarApp({
       calls.push({ name, arguments: args || {} });
       return { content: [], ...await onTool(name, args || {}) };
     });
+    await page.exposeFunction('__sidecarGetRev', async () => {
+      if (typeof onRev !== 'function') return { status: 404, body: null };
+      const out = await onRev();
+      if (out && typeof out === 'object' && 'status' in out) return out;
+      return { status: 200, body: out };
+    });
     await page.exposeFunction('__sidecarUiAction', async (action, payload) => {
       uiCalls.push({ action, payload });
       return { ok: true };
@@ -131,11 +137,29 @@ export async function openSidecarApp({
             if (url === '/api/tool' || String(url).endsWith('/api/tool')) {
               const body = typeof opts.body === 'string' ? JSON.parse(opts.body) : (opts.body || {});
               const res = await window.__sidecarCallTool(body.name, body.arguments || {});
+              if (res && typeof res === 'object' && typeof res.__httpStatus === 'number' && res.__httpStatus >= 400) {
+                return {
+                  ok: false,
+                  status: res.__httpStatus,
+                  async json() { return res; },
+                  async text() { return JSON.stringify(res); },
+                };
+              }
               return {
                 ok: true,
                 status: 200,
                 async json() { return res; },
                 async text() { return JSON.stringify(res); },
+              };
+            }
+            if (url === '/api/rev' || String(url).endsWith('/api/rev')) {
+              const revRes = await window.__sidecarGetRev();
+              const st = Number(revRes?.status) || 404;
+              return {
+                ok: st >= 200 && st < 300,
+                status: st,
+                async json() { return revRes?.body ?? null; },
+                async text() { return revRes?.body ? JSON.stringify(revRes.body) : ''; },
               };
             }
             return { ok: false, status: 404, async json() { return { isError: true }; }, async text() { return 'Not found'; } };
@@ -156,6 +180,11 @@ export async function openSidecarApp({
             this.theme = nextTheme;
             for (const fn of listeners.get('theme-change') || []) fn({ theme: nextTheme });
             window.dispatchEvent(new CustomEvent('theme-change', { detail: { theme: nextTheme } }));
+          },
+          __emitConversation(nextCid) {
+            this.conversationId = nextCid || '';
+            for (const fn of listeners.get('conversation-change') || []) fn({ conversationId: this.conversationId });
+            window.dispatchEvent(new CustomEvent('conversation-change', { detail: { conversationId: this.conversationId } }));
           },
         };
       })();
@@ -179,11 +208,12 @@ export async function openSidecarApp({
     const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
     await page.goto(`http://sidecar.test/${query}`);
     const emitThemeChange = nextTheme => page.evaluate(t => window.sidecar.__emitTheme(t), nextTheme);
+    const emitConversationChange = nextCid => page.evaluate(c => window.sidecar.__emitConversation(c), nextCid);
     const close = async () => {
       await context.close();
       if (ownBrowser) await browser.close();
     };
-    return { page, frame: page.mainFrame(), calls, uiCalls, errors, emitThemeChange, close };
+    return { page, frame: page.mainFrame(), calls, uiCalls, errors, emitThemeChange, emitConversationChange, close };
   } catch (error) {
     await context.close().catch(() => {});
     if (ownBrowser) await browser.close().catch(() => {});

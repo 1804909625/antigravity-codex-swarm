@@ -7,6 +7,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { resolveSharedPluginDataDir } from '../../src/data-dir.mjs';
 import { createCodexSwarmServer } from '../../src/server.mjs';
 import {
+  getWorkerWakeSignature,
   isProcessAlive,
   isWorkerLeaseAlive,
   normalizeConversationId,
@@ -38,6 +39,8 @@ export const UI_ALLOWED_TOOLS = new Set([
   'app_get_dashboard_state',
   'app_refresh_codex_status',
   'app_get_plan_status',
+  'app_retry_auto_wake',
+  'codex_swarm_run',
   'codex_set_settings',
   'codex_reclaim_resources',
   'codex_worker_send',
@@ -445,7 +448,28 @@ function extractProjectIdFromMetadata(raw) {
   return typeof pid === 'string' ? pid.trim() : '';
 }
 
-export function formatPlanAutoWakeMessage(plan, workerStates = [], locale = 'zh-CN') {
+function formatWorkerStatusLabel(status, isEn) {
+  const s = String(status || '').trim();
+  if (isEn) {
+    if (s === 'completed') return 'completed';
+    if (s === 'failed') return 'failed';
+    if (s === 'cancelled') return 'stopped';
+    if (s === 'interrupted') return 'interrupted';
+    return s || 'updated';
+  }
+  if (s === 'completed') return '已完成';
+  if (s === 'failed') return '失败';
+  if (s === 'cancelled') return '已停止';
+  if (s === 'interrupted') return '已中断';
+  return s || '已更新';
+}
+
+export function formatPlanAutoWakeMessage(
+  plan,
+  workerStates = [],
+  locale = 'zh-CN',
+  { changedWorkers = [], allSettled = true } = {},
+) {
   const isEn = String(locale || '').toLowerCase().startsWith('en');
   const workers = Array.isArray(plan?.workers) ? plan.workers : [];
   const byName = new Map(
@@ -455,6 +479,7 @@ export function formatPlanAutoWakeMessage(plan, workerStates = [], locale = 'zh-
   let failed = 0;
   let cancelled = 0;
   let interrupted = 0;
+  let active = 0;
   for (const w of workers) {
     const st = byName.get(w.name);
     const status = String(st?.status || '').trim();
@@ -462,27 +487,54 @@ export function formatPlanAutoWakeMessage(plan, workerStates = [], locale = 'zh-
     else if (status === 'failed') failed++;
     else if (status === 'cancelled') cancelled++;
     else if (status === 'interrupted') interrupted++;
+    else active++;
   }
   const total = workers.length || workerStates.length;
   const title = String(plan?.swarmTitle || plan?.id || 'Codex Swarm').trim();
+  const changedList = (Array.isArray(changedWorkers) ? changedWorkers : [])
+    .filter((c) => c && c.workerName)
+    .map((c) => `@${c.workerName} ${formatWorkerStatusLabel(c.status, isEn)}`);
+
+  if (!allSettled) {
+    if (isEn) {
+      const parts = [`${completed}/${total} completed`];
+      if (failed > 0) parts.push(`${failed} failed`);
+      if (cancelled > 0) parts.push(`${cancelled} stopped`);
+      if (interrupted > 0) parts.push(`${interrupted} interrupted`);
+      parts.push(`${active} still running`);
+      const changedText = changedList.length > 0 ? ` | changed: ${changedList.join(', ')}` : '';
+      return `Codex Swarm worker state changed (planId: ${plan.id} | ${title}${changedText} | ${parts.join(', ')}). Call codex_worker_status{planId: "${plan.id}"} now to inspect the update, handle any failure (or retry via codex_worker_send if appropriate), report brief progress to the user, and END YOUR TURN IMMEDIATELY (do NOT loop codex_swarm_wait) — Sidecar will automatically wake you on the next worker state change.`;
+    }
+    const parts = [`完成 ${completed}/${total}`];
+    if (failed > 0) parts.push(`失败 ${failed}`);
+    if (cancelled > 0) parts.push(`已停止 ${cancelled}`);
+    if (interrupted > 0) parts.push(`已中断 ${interrupted}`);
+    parts.push(`仍有 ${active} 个运行中`);
+    const changedText = changedList.length > 0 ? `｜本次变更：${changedList.join('、')}` : '';
+    return `Codex Swarm 子代理状态变更（planId: ${plan.id}｜${title}${changedText}｜进度：${parts.join('，')}）。请调用 codex_worker_status{planId: "${plan.id}"} 检查最新结果，处理异常（如需要可用 codex_worker_send 追问/重试）并向用户简短汇报进度，然后立即结束本轮（禁止循环调用 codex_swarm_wait），等待其余子代理状态变更自动唤醒。`;
+  }
+
   if (isEn) {
     const parts = [`${completed}/${total} completed`];
     if (failed > 0) parts.push(`${failed} failed`);
     if (cancelled > 0) parts.push(`${cancelled} stopped`);
     if (interrupted > 0) parts.push(`${interrupted} interrupted`);
-    return `Codex Swarm plan settled (planId: ${plan.id} | ${title} | ${parts.join(', ')}). Call codex_worker_status{planId: "${plan.id}"} now to read all worker outputs, verify/integrate any worktrees, and deliver the final summary.`;
+    const changedText = changedList.length > 0 ? ` | latest: ${changedList.join(', ')}` : '';
+    return `Codex Swarm plan settled (planId: ${plan.id} | ${title}${changedText} | ${parts.join(', ')}). Call codex_worker_status{planId: "${plan.id}"} now to read all worker outputs, verify/integrate any worktrees, and deliver the final summary.`;
   }
   const parts = [`完成 ${completed}/${total}`];
   if (failed > 0) parts.push(`失败 ${failed}`);
   if (cancelled > 0) parts.push(`已停止 ${cancelled}`);
   if (interrupted > 0) parts.push(`已中断 ${interrupted}`);
-  return `Codex Swarm 子代理已全部结束（planId: ${plan.id}｜${title}｜${parts.join('，')}）。请立即调用 codex_worker_status{planId: "${plan.id}"} 读取全部子代理结果，完成验证与 worktree 合并（如有）并向用户汇总交付。`;
+  const changedText = changedList.length > 0 ? `｜本次变更：${changedList.join('、')}` : '';
+  return `Codex Swarm 子代理已全部结束（planId: ${plan.id}｜${title}${changedText}｜汇总：${parts.join('，')}）。请立即调用 codex_worker_status{planId: "${plan.id}"} 读取全部子代理结果，完成验证与 worktree 合并（如有）并向用户汇总交付。`;
 }
 
 /**
  * Watches armed plans via DataDirWatcher + lightweight periodic fallback and
  * automatically wakes the owning Antigravity conversation via `SidecarApp.sendMessage()`
- * once every worker in the plan settles (zero main-agent polling turns).
+ * whenever any worker transitions to a terminal state (completed/failed/cancelled/interrupted)
+ * and disarms once every worker in the plan has settled (zero main-agent polling turns).
  */
 export class PlanAutoWakeManager {
   constructor({
@@ -520,9 +572,13 @@ export class PlanAutoWakeManager {
         : DEFAULT_AUTOWAKE_MAX_ARMED_AGE_MS;
     this.leaseMs = leaseMs;
 
+    this.ownerId = `sidecar_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
     this.closed = false;
     this.hasPotentialArmedPlan = true;
     this.inFlightPlans = new Set();
+    this.inFlightPromises = new Map();
+    this.pendingAckByPlan = new Map();
+    this.rescanAfterFlight = new Set();
     this.retryNotBefore = new Map();
     this.projectIdCache = new Map();
     this.scanDebounceTimer = null;
@@ -537,7 +593,12 @@ export class PlanAutoWakeManager {
         : () => {};
 
     this.scanIntervalTimer = setInterval(() => {
-      if (!this.closed && (this.hasPotentialArmedPlan || this.retryNotBefore.size > 0)) {
+      if (
+        !this.closed &&
+        (this.hasPotentialArmedPlan ||
+          this.retryNotBefore.size > 0 ||
+          this.pendingAckByPlan.size > 0)
+      ) {
         this.scanNow().catch(() => {});
       }
     }, this.scanIntervalMs);
@@ -661,15 +722,103 @@ export class PlanAutoWakeManager {
     }
   }
 
+  #isPlanStillArmedForGeneration(plan, expectedGen) {
+    const aw = plan?.autoWake;
+    return Boolean(
+      plan &&
+        plan.status === 'launched' &&
+        aw &&
+        aw.armed === true &&
+        aw.generation === expectedGen &&
+        (Number.isInteger(aw.triggeredGeneration) ? aw.triggeredGeneration : 0) <
+          expectedGen,
+    );
+  }
+
+  #collectPlanWakeDelta(plan, nowMs) {
+    const workers = Array.isArray(plan?.workers) ? plan.workers : [];
+    if (workers.length === 0) return null;
+
+    let rawStates = [];
+    try {
+      rawStates = this.store.listWorkerStates(plan.id);
+    } catch {
+      return null;
+    }
+    const stateMap = new Map(rawStates.map((s) => [s.workerName, s]));
+    const notifiedWorkers =
+      plan.autoWake?.notifiedWorkers && typeof plan.autoWake.notifiedWorkers === 'object'
+        ? plan.autoWake.notifiedWorkers
+        : {};
+    let allSettled = true;
+    const allStates = [];
+    const newlyChanged = [];
+    const notifiedWorkersPatch = {};
+
+    for (const w of workers) {
+      let st = stateMap.get(w.name) || null;
+      if (st && (st.status === 'running' || st.status === 'stopping')) {
+        st = this.#recoverDeadWorkerIfNeeded(plan.id, st, nowMs);
+      }
+      if (st) {
+        allStates.push(st);
+      }
+      const sig = getWorkerWakeSignature(st);
+      if (!sig) {
+        allSettled = false;
+        continue;
+      }
+      if (notifiedWorkers[w.name] !== sig) {
+        newlyChanged.push({
+          workerName: w.name,
+          status: st.status,
+          signature: sig,
+          state: st,
+        });
+        notifiedWorkersPatch[w.name] = sig;
+      }
+    }
+
+    const deltaKey = `${allSettled ? 'settled' : 'progress'}|${newlyChanged
+      .map((c) => `${c.workerName}=${c.signature}`)
+      .sort()
+      .join(';')}`;
+    return { allStates, newlyChanged, notifiedWorkersPatch, allSettled, deltaKey };
+  }
+
+  #flushPendingAcks(nowMs) {
+    for (const [planId, pending] of [...this.pendingAckByPlan.entries()]) {
+      try {
+        this.store.recordPlanAutoWakeAttempt(planId, pending.gen, {
+          ok: true,
+          maxAttempts: this.maxAttempts,
+          nowMs,
+          notifiedWorkersPatch: pending.notifiedWorkersPatch,
+          allSettled: pending.allSettled,
+          deltaKey: pending.deltaKey,
+        });
+        this.pendingAckByPlan.delete(planId);
+      } catch {
+        // Keep in pendingAckByPlan; NEVER re-send sendMessageFn for an already-delivered wake!
+      }
+    }
+  }
+
   async scanNow() {
     if (this.closed || typeof this.sendMessageFn !== 'function') return [];
+    const nowMs = this.nowFn();
+    if (this.pendingAckByPlan.size > 0) {
+      this.#flushPendingAcks(nowMs);
+    }
     let plans = [];
     try {
-      plans = this.store.listPlans(50);
+      plans =
+        typeof this.store.listArmedAutoWakePlans === 'function'
+          ? this.store.listArmedAutoWakePlans()
+          : this.store.listAllPlans();
     } catch {
       return [];
     }
-    const nowMs = this.nowFn();
     const tasks = [];
     let sawArmedPlan = false;
 
@@ -683,6 +832,11 @@ export class PlanAutoWakeManager {
         : 0;
       if (triggeredGen >= gen) continue;
       sawArmedPlan = true;
+
+      if (this.pendingAckByPlan.has(plan.id)) {
+        // Already delivered to host; wait for ledger ack retry to succeed without duplicate send!
+        continue;
+      }
 
       const cid = normalizeConversationId(plan.conversationId);
       if (!cid) {
@@ -704,43 +858,46 @@ export class PlanAutoWakeManager {
         continue;
       }
 
-      if (this.inFlightPlans.has(plan.id)) continue;
+      if (this.inFlightPlans.has(plan.id)) {
+        this.rescanAfterFlight.add(plan.id);
+        continue;
+      }
       const retryAt = this.retryNotBefore.get(plan.id) || 0;
       if (retryAt > nowMs) continue;
 
-      const workers = Array.isArray(plan.workers) ? plan.workers : [];
-      if (workers.length === 0) continue;
-
-      let rawStates = [];
-      try {
-        rawStates = this.store.listWorkerStates(plan.id);
-      } catch {
+      const delta = this.#collectPlanWakeDelta(plan, nowMs);
+      if (!delta) continue;
+      if (delta.newlyChanged.length === 0) {
+        if (delta.allSettled) {
+          // Every worker's exact current terminal signature was already notified;
+          // cleanly disarm without sending a duplicate wake.
+          try {
+            this.store.recordPlanAutoWakeAttempt(plan.id, gen, {
+              ok: true,
+              allSettled: true,
+              nowMs,
+            });
+          } catch {
+            // ignore
+          }
+        }
         continue;
       }
-      const stateMap = new Map(rawStates.map((s) => [s.workerName, s]));
-      let allSettled = true;
-      const settledStates = [];
-      for (const w of workers) {
-        let st = stateMap.get(w.name);
-        if (!st) {
-          allSettled = false;
-          break;
-        }
-        if (st.status === 'running' || st.status === 'stopping') {
-          st = this.#recoverDeadWorkerIfNeeded(plan.id, st, nowMs);
-        }
-        if (!st || !TERMINAL_WORKER_STATUSES.has(st.status)) {
-          allSettled = false;
-          break;
-        }
-        settledStates.push(st);
+      // V7: Skip retrying an exhausted intermediate progress delta while staying armed
+      // for any new worker state change or final settlement!
+      if (!delta.allSettled && aw.suppressedDeltaKey && aw.suppressedDeltaKey === delta.deltaKey) {
+        continue;
       }
-      if (!allSettled) continue;
 
-      tasks.push(this.#deliverWake(plan.id, gen, cid, settledStates));
+      tasks.push(this.#deliverWake(plan.id, gen, cid));
     }
 
-    if (!sawArmedPlan && this.inFlightPlans.size === 0 && this.retryNotBefore.size === 0) {
+    if (
+      !sawArmedPlan &&
+      this.inFlightPlans.size === 0 &&
+      this.retryNotBefore.size === 0 &&
+      this.pendingAckByPlan.size === 0
+    ) {
       this.hasPotentialArmedPlan = false;
     }
 
@@ -748,91 +905,194 @@ export class PlanAutoWakeManager {
     return Promise.allSettled(tasks);
   }
 
-  async #deliverWake(planId, expectedGen, cid, settledStates) {
-    if (this.closed || this.inFlightPlans.has(planId)) return;
+  #deliverWake(planId, expectedGen, cid) {
+    if (this.closed || this.inFlightPlans.has(planId)) return Promise.resolve();
     this.inFlightPlans.add(planId);
-    try {
-      // Re-read fresh plan right before sending in case codex_swarm_wait / codex_worker_status already disarmed it
-      const freshPlan = this.store.getPlan(planId);
-      const aw = freshPlan?.autoWake;
-      if (
-        !freshPlan ||
-        freshPlan.status !== 'launched' ||
-        !aw ||
-        aw.armed !== true ||
-        aw.generation !== expectedGen ||
-        (Number.isInteger(aw.triggeredGeneration) ? aw.triggeredGeneration : 0) >=
-          expectedGen
-      ) {
-        return;
-      }
-
-      let locale = 'zh-CN';
+    const run = (async () => {
+      let claimedLease = false;
+      let activeDelta = null;
       try {
-        locale = this.store.getEffectiveSettings(cid)?.settings?.locale || 'zh-CN';
-      } catch {
-        // default zh-CN
-      }
-
-      const message = formatPlanAutoWakeMessage(freshPlan, settledStates, locale);
-      const projectId = await this.#resolveProjectId(cid);
-      if (this.closed) return;
-
-      await this.sendMessageFn(
-        cid,
-        message,
-        projectId ? { projectId } : {},
-      );
-      this.retryNotBefore.delete(planId);
-      const prevTimer = this.retryTimers.get(planId);
-      if (prevTimer) {
-        clearTimeout(prevTimer);
-        this.retryTimers.delete(planId);
-      }
-      this.store.recordPlanAutoWakeAttempt(planId, expectedGen, {
-        ok: true,
-        maxAttempts: this.maxAttempts,
-        nowMs: this.nowFn(),
-      });
-    } catch (err) {
-      const errMsg = err?.message || String(err);
-      console.error(
-        `[codex-swarm-sidecar] auto-wake failed for ${planId}: ${errMsg}`,
-      );
-      try {
-        const updated = this.store.recordPlanAutoWakeAttempt(planId, expectedGen, {
-          ok: false,
-          error: errMsg,
-          maxAttempts: this.maxAttempts,
-          nowMs: this.nowFn(),
-        });
-        const attempts = updated?.autoWake?.attempts || 1;
-        if (updated?.autoWake?.armed === true && !this.closed) {
-          const delayMs =
-            this.retryDelaysMs[
-              Math.min(attempts - 1, this.retryDelaysMs.length - 1)
-            ] || 5_000;
-          this.retryNotBefore.set(planId, this.nowFn() + delayMs);
-          const oldTimer = this.retryTimers.get(planId);
-          if (oldTimer) clearTimeout(oldTimer);
-          const timer = setTimeout(() => {
-            this.retryTimers.delete(planId);
-            if (!this.closed) this.scanNow().catch(() => {});
-          }, delayMs);
-          if (typeof timer.unref === 'function') timer.unref();
-          this.retryTimers.set(planId, timer);
-        } else {
-          this.retryNotBefore.delete(planId);
+        // Re-read fresh plan before async projectId lookup
+        const freshPlan = this.store.getPlan(planId);
+        if (!this.#isPlanStillArmedForGeneration(freshPlan, expectedGen)) {
+          return;
         }
-      } catch {
-        // ignore persistence failure on retry bookkeeping
+        const initialDelta = this.#collectPlanWakeDelta(freshPlan, this.nowFn());
+        if (!initialDelta || initialDelta.newlyChanged.length === 0) {
+          return;
+        }
+
+        let locale = 'zh-CN';
+        try {
+          locale = this.store.getEffectiveSettings(cid)?.settings?.locale || 'zh-CN';
+        } catch {
+          // default zh-CN
+        }
+
+        const projectId = await this.#resolveProjectId(cid);
+        if (this.closed) return;
+
+        // Re-verify persisted armed/generation state and recompute live worker delta
+        // AFTER async metadata lookup right before sendMessageFn (prevents B8 races
+        // and coalesces any sibling worker that finished during the lookup).
+        const preSendPlan = this.store.getPlan(planId);
+        if (!this.#isPlanStillArmedForGeneration(preSendPlan, expectedGen)) {
+          return;
+        }
+        const delta = this.#collectPlanWakeDelta(preSendPlan, this.nowFn());
+        if (!delta || delta.newlyChanged.length === 0) {
+          if (delta?.allSettled) {
+            this.store.recordPlanAutoWakeAttempt(planId, expectedGen, {
+              ok: true,
+              allSettled: true,
+              nowMs: this.nowFn(),
+            });
+          }
+          return;
+        }
+        if (
+          !delta.allSettled &&
+          preSendPlan.autoWake?.suppressedDeltaKey &&
+          preSendPlan.autoWake.suppressedDeltaKey === delta.deltaKey
+        ) {
+          return;
+        }
+        activeDelta = delta;
+
+        // V13: Acquire persisted cross-process delivery lease right before sendMessageFn
+        // so two Sidecar instances sharing dataDir never double-send the same wake!
+        if (typeof this.store.claimPlanAutoWakeDelivery === 'function') {
+          const claim = this.store.claimPlanAutoWakeDelivery(planId, expectedGen, {
+            ownerId: this.ownerId,
+            deltaKey: delta.deltaKey,
+            allSettled: delta.allSettled,
+            leaseMs: 15_000,
+            nowMs: this.nowFn(),
+          });
+          if (!claim?.claimed) {
+            return;
+          }
+          claimedLease = true;
+        }
+
+        const message = formatPlanAutoWakeMessage(
+          preSendPlan,
+          delta.allStates,
+          locale,
+          {
+            changedWorkers: delta.newlyChanged,
+            allSettled: delta.allSettled,
+          },
+        );
+
+        await this.sendMessageFn(
+          cid,
+          message,
+          projectId ? { projectId } : {},
+        );
+        this.retryNotBefore.delete(planId);
+        const prevTimer = this.retryTimers.get(planId);
+        if (prevTimer) {
+          clearTimeout(prevTimer);
+          this.retryTimers.delete(planId);
+        }
+
+        // V13: Separate send success from post-send ledger persistence!
+        // If persisting the ack throws transient EIO, record in pendingAckByPlan and retry
+        // ONLY the disk ack — NEVER treat it as a send failure and NEVER duplicate-send!
+        try {
+          this.store.recordPlanAutoWakeAttempt(planId, expectedGen, {
+            ok: true,
+            maxAttempts: this.maxAttempts,
+            nowMs: this.nowFn(),
+            notifiedWorkersPatch: delta.notifiedWorkersPatch,
+            allSettled: delta.allSettled,
+            deltaKey: delta.deltaKey,
+          });
+          this.pendingAckByPlan.delete(planId);
+          claimedLease = false;
+        } catch (ackErr) {
+          console.error(
+            `[codex-swarm-sidecar] auto-wake sent for ${planId} but ack persistence failed (will retry ack only): ${ackErr?.message || ackErr}`,
+          );
+          this.pendingAckByPlan.set(planId, {
+            gen: expectedGen,
+            deltaKey: delta.deltaKey,
+            notifiedWorkersPatch: delta.notifiedWorkersPatch,
+            allSettled: delta.allSettled,
+          });
+          if (!this.closed) {
+            this.scheduleScan(500);
+          }
+          return;
+        }
+        const changedDesc = delta.newlyChanged
+          .map((c) => `${c.workerName}=${c.status}`)
+          .join(', ');
+        console.log(
+          `[codex-swarm-sidecar] auto-wake sent (${delta.allSettled ? 'settled' : 'progress'}) for ${planId}: ${changedDesc}`,
+        );
+      } catch (err) {
+        const errMsg = err?.message || String(err);
+        console.error(
+          `[codex-swarm-sidecar] auto-wake failed for ${planId}: ${errMsg}`,
+        );
+        try {
+          const updated = this.store.recordPlanAutoWakeAttempt(planId, expectedGen, {
+            ok: false,
+            error: errMsg,
+            maxAttempts: this.maxAttempts,
+            nowMs: this.nowFn(),
+            allSettled: Boolean(activeDelta?.allSettled),
+            deltaKey: activeDelta?.deltaKey || null,
+          });
+          claimedLease = false;
+          const attempts = updated?.autoWake?.attempts || 1;
+          const suppressed =
+            Boolean(activeDelta && !activeDelta.allSettled) &&
+            Boolean(updated?.autoWake?.suppressedDeltaKey) &&
+            updated.autoWake.suppressedDeltaKey === activeDelta.deltaKey;
+          if (updated?.autoWake?.armed === true && !suppressed && !this.closed) {
+            const delayMs =
+              this.retryDelaysMs[
+                Math.min(attempts - 1, this.retryDelaysMs.length - 1)
+              ] || 5_000;
+            this.retryNotBefore.set(planId, this.nowFn() + delayMs);
+            const oldTimer = this.retryTimers.get(planId);
+            if (oldTimer) clearTimeout(oldTimer);
+            const timer = setTimeout(() => {
+              this.retryTimers.delete(planId);
+              if (!this.closed) this.scanNow().catch(() => {});
+            }, delayMs);
+            if (typeof timer.unref === 'function') timer.unref();
+            this.retryTimers.set(planId, timer);
+          } else {
+            this.retryNotBefore.delete(planId);
+          }
+        } catch {
+          if (claimedLease && typeof this.store.releasePlanAutoWakeDelivery === 'function') {
+            try {
+              this.store.releasePlanAutoWakeDelivery(planId, expectedGen, this.ownerId);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } finally {
+        this.inFlightPlans.delete(planId);
+        if (this.inFlightPromises.get(planId) === run) {
+          this.inFlightPromises.delete(planId);
+        }
+        if (this.rescanAfterFlight.delete(planId) && !this.closed) {
+          this.scheduleScan(120);
+        }
       }
-    } finally {
-      this.inFlightPlans.delete(planId);
-    }
+    })();
+    this.inFlightPromises.set(planId, run);
+    return run;
   }
 
-  close() {
+  async close({ drainTimeoutMs = 2500 } = {}) {
     if (this.closed) return;
     this.closed = true;
     try {
@@ -853,7 +1113,26 @@ export class PlanAutoWakeManager {
     }
     this.retryTimers.clear();
     this.retryNotBefore.clear();
+    this.rescanAfterFlight.clear();
+
+    // V13 (E2E-6): Drain in-flight sendMessageFn + ledger persistence before Sidecar shutdown
+    // so clean close/restart never loses the ack and never duplicates a wake!
+    const inflight = [...this.inFlightPromises.values()];
+    if (inflight.length > 0) {
+      let drainTimer = null;
+      await Promise.race([
+        Promise.allSettled(inflight),
+        new Promise((resolve) => {
+          drainTimer = setTimeout(resolve, Math.max(100, Number(drainTimeoutMs) || 2500));
+        }),
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
+    }
+    if (this.pendingAckByPlan.size > 0) {
+      this.#flushPendingAcks(this.nowFn());
+    }
     this.inFlightPlans.clear();
+    this.inFlightPromises.clear();
   }
 }
 
@@ -935,7 +1214,7 @@ export async function createCodexSwarmSidecarBridge({
       pid: process.pid,
       autoWakeEnabled: autoWakeActive,
       stopped,
-      version: '2.7.3',
+      version: '2.7.4',
       nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
     });
   };
@@ -966,7 +1245,7 @@ export async function createCodexSwarmSidecarBridge({
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const mcpClient = new Client(
-    { name: 'codex-swarm-sidecar-bridge', version: '2.7.3' },
+    { name: 'codex-swarm-sidecar-bridge', version: '2.7.4' },
     { capabilities: {} },
   );
 
@@ -1105,7 +1384,7 @@ export async function createCodexSwarmSidecarBridge({
       writeHeartbeat(true);
     }
     try {
-      autoWake?.close();
+      await autoWake?.close();
     } catch {
       // ignore
     }

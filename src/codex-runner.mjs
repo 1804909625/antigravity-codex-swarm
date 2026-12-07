@@ -1841,6 +1841,9 @@ export class CodexSwarmRunner {
     this.launchingWorkers = new Set();
     /** @type {Map<string, object>} */
     this.failedPersistStates = new Map();
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    this.failedPersistFlushTimer = null;
+    this.failedPersistFlushAttempts = 0;
   }
 
   #withWorkerLock(planId, workerName, fn, lockOptions = {}) {
@@ -1912,6 +1915,118 @@ export class CodexSwarmRunner {
       if (oldestKey === undefined) break;
       this.failedPersistStates.delete(oldestKey);
     }
+    this.failedPersistFlushAttempts = 0;
+    this.#scheduleFailedPersistFlush();
+  }
+
+  flushFailedPersistState(planId, workerName) {
+    const key = this.runKey(planId, workerName);
+    const pending = this.failedPersistStates.get(key);
+    if (!pending) return false;
+    if (this.activeRuns.has(key) || this.launchingWorkers.has(key)) return false;
+    try {
+      const persisted = this.#updateWorkerStateLocked(
+        planId,
+        workerName,
+        (latest) => {
+          if (
+            latest &&
+            latest.status !== 'running' &&
+            latest.status !== 'stopping' &&
+            latest.status !== 'pending'
+          ) {
+            // Disk already transitioned to a terminal state; don't overwrite it.
+            return null;
+          }
+          if (
+            latest &&
+            latest.ownerInstanceId &&
+            latest.ownerInstanceId !== this.ownerInstanceId &&
+            isWorkerLeaseAlive(latest, { leaseMs: this.leaseMs })
+          ) {
+            return null;
+          }
+          const {
+            persistError: _pe,
+            persistErrorCode: _pec,
+            ...cleanPending
+          } = pending;
+          return {
+            ...cleanPending,
+            ownerInstanceId: null,
+            ownerPid: null,
+            heartbeatAt: null,
+            runId: null,
+            activeTurnId: null,
+            stopRequestedAt: null,
+            stopRequestedBy: null,
+            stopRequestedRunId: null,
+          };
+        },
+        { timeoutMs: 500, allowClearStop: true },
+      );
+      if (persisted) {
+        this.failedPersistStates.delete(key);
+        return true;
+      }
+    } catch {
+      // Transient I/O still failing; leave in queue for next retry
+    }
+    return false;
+  }
+
+  flushAllFailedPersistStates() {
+    let flushed = 0;
+    for (const [key, state] of [...this.failedPersistStates.entries()]) {
+      if (!state?.planId || !state?.workerName) {
+        this.failedPersistStates.delete(key);
+        continue;
+      }
+      if (this.flushFailedPersistState(state.planId, state.workerName)) {
+        flushed++;
+      }
+    }
+    return flushed;
+  }
+
+  #scheduleFailedPersistFlush() {
+    if (this.failedPersistFlushTimer || this.failedPersistStates.size === 0) return;
+    if (this.failedPersistFlushAttempts >= 30) return;
+    const delayMs = Math.min(5000, 300 * Math.pow(1.5, this.failedPersistFlushAttempts));
+    this.failedPersistFlushTimer = setTimeout(() => {
+      this.failedPersistFlushTimer = null;
+      this.failedPersistFlushAttempts++;
+      this.flushAllFailedPersistStates();
+      if (this.failedPersistStates.size > 0 && this.failedPersistFlushAttempts < 30) {
+        this.#scheduleFailedPersistFlush();
+      }
+    }, Math.round(delayMs));
+    if (typeof this.failedPersistFlushTimer.unref === 'function') {
+      this.failedPersistFlushTimer.unref();
+    }
+  }
+
+  getEffectiveWorkerStates(planId) {
+    this.flushAllFailedPersistStates();
+    const diskStates = this.store.listWorkerStates(planId);
+    const byName = new Map();
+    for (const st of diskStates) {
+      if (st?.workerName) byName.set(st.workerName, st);
+    }
+    const prefix = `${planId}::`;
+    for (const [key, fallback] of this.failedPersistStates.entries()) {
+      if (!key.startsWith(prefix) || !fallback?.workerName) continue;
+      const disk = byName.get(fallback.workerName);
+      if (
+        !disk ||
+        disk.status === 'running' ||
+        disk.status === 'stopping' ||
+        disk.status === 'pending'
+      ) {
+        byName.set(fallback.workerName, fallback);
+      }
+    }
+    return [...byName.values()];
   }
 
   #finalizePrelaunchCancelled(
@@ -2088,8 +2203,12 @@ export class CodexSwarmRunner {
    * Atomically validate plan is approved (inside plan lock), transition it to
    * `launched`, and immediately launch all workers concurrently in the background.
    * Returns in <1s without waiting for model turns.
+   *
+   * Optional `retryFailedWorkers`:
+   * - `true`: retry failed workers that have no resumable threadId (startup failures)
+   * - `string[]`: retry only the specifically named failed workers
    */
-  startPlan(planId) {
+  startPlan(planId, { retryFailedWorkers = false } = {}) {
     const cleanPlanId = String(planId || '').trim();
     if (!cleanPlanId) {
       const err = new Error(`Plan "${planId}" not found.`);
@@ -2120,7 +2239,27 @@ export class CodexSwarmRunner {
       return plan;
     });
 
+    const explicitRetrySet = Array.isArray(retryFailedWorkers)
+      ? new Set(
+          retryFailedWorkers
+            .map((name) => String(name || '').trim())
+            .filter(Boolean),
+        )
+      : null;
+    if (explicitRetrySet && explicitRetrySet.size > 0) {
+      const rosterNames = new Set((launchedPlan.workers || []).map((w) => w.name));
+      const unknown = [...explicitRetrySet].filter((n) => !rosterNames.has(n));
+      if (unknown.length > 0) {
+        const err = new Error(
+          `Worker(s) not found in plan "${launchedPlan.id}": ${unknown.join(', ')}`,
+        );
+        err.code = 'WORKER_NOT_FOUND';
+        throw err;
+      }
+    }
+
     const workerSummaries = [];
+    const retriedWorkers = [];
 
     for (const w of launchedPlan.workers || []) {
       const key = this.runKey(launchedPlan.id, w.name);
@@ -2131,6 +2270,18 @@ export class CodexSwarmRunner {
         }
         continue;
       }
+
+      // V5: Flush any previously failed terminal write before checking lease
+      this.flushFailedPersistState(launchedPlan.id, w.name);
+
+      const priorState = this.store.getWorkerState(launchedPlan.id, w.name);
+      const shouldRetryFailed = Boolean(
+        priorState &&
+          priorState.status === 'failed' &&
+          (explicitRetrySet
+            ? explicitRetrySet.has(w.name)
+            : retryFailedWorkers === true && !priorState.threadId),
+      );
 
       this.launchingWorkers.add(key);
       try {
@@ -2146,7 +2297,7 @@ export class CodexSwarmRunner {
           runId,
           activeTurnId: runId,
           mode: 'start',
-          allowRetryFailed: false,
+          allowRetryFailed: shouldRetryFailed,
           nowMs: claimStartedAtMs,
           buildInitialState: (existing) => ({
             model: w.model,
@@ -2159,11 +2310,14 @@ export class CodexSwarmRunner {
             worktreePath: null,
             branch: null,
             repoRoot: null,
+            threadId: shouldRetryFailed ? null : existing?.threadId || null,
             runId,
             activeTurnId: runId,
             turnStartedAt: claimStartedIso,
             lastDurationMs: null,
-            currentActivity: 'Preparing workspace...',
+            currentActivity: shouldRetryFailed
+              ? 'Retrying startup...'
+              : 'Preparing workspace...',
             lastMessage: '',
             lastMessageItemId: null,
             timelineRev:
@@ -2176,6 +2330,9 @@ export class CodexSwarmRunner {
             workerSummaries.push(formatWorkerSummary(claim.state));
           }
           continue;
+        }
+        if (shouldRetryFailed) {
+          retriedWorkers.push(w.name);
         }
 
         const effectiveRunId = claim.runId || claim.state?.runId || runId;
@@ -2371,6 +2528,7 @@ export class CodexSwarmRunner {
     return {
       plan: launchedPlan,
       workers: workerSummaries,
+      ...(retriedWorkers.length > 0 ? { retriedWorkers } : {}),
     };
   }
 
@@ -2399,6 +2557,8 @@ export class CodexSwarmRunner {
       err.code = 'WORKER_BUSY';
       throw err;
     }
+    // V5: Ensure any earlier transient terminal persist error is flushed before claiming resume lease
+    this.flushFailedPersistState(planId, workerName);
 
     this.launchingWorkers.add(key);
     try {
@@ -3211,54 +3371,57 @@ export class CodexSwarmRunner {
           };
         };
 
-        let finalState;
-        try {
-          finalState = this.#updateWorkerStateLocked(
-            plan.id,
-            worker.name,
-            (latest) => buildFinalPatch(latest || existing),
-            { timeoutMs: 2000, allowClearStop: true },
-          );
-          this.failedPersistStates.delete(key);
-        } catch (persistErr) {
-          // B1: Never crash on ENOSPC/EIO/lock failure during terminal persistence!
-          if (persistErr && persistErr.code === 'FILE_LOCK_TIMEOUT') {
-            try {
-              const latest = this.store.getWorkerState(plan.id, worker.name) || existing;
-              finalState = this.store.upsertWorkerState(
-                plan.id,
-                worker.name,
-                buildFinalPatch(latest),
-              );
-              this.failedPersistStates.delete(key);
-            } catch (fallbackErr) {
-              recordPersistError('terminal_persist_fallback', fallbackErr);
-              const errMsg = fallbackErr?.message || String(fallbackErr);
-              finalState = {
-                ...existing,
-                planId: plan.id,
-                workerName: worker.name,
-                ...buildFinalPatch(existing),
-                persistError: errMsg,
-                persistErrorCode: fallbackErr?.code || 'PERSIST_FAILED',
-                updatedAt: completedAt,
-              };
-              this.#rememberFailedPersistState(key, finalState);
-            }
-          } else {
-            recordPersistError('terminal_persist', persistErr);
-            const errMsg = persistErr?.message || String(persistErr);
-            finalState = {
-              ...existing,
-              planId: plan.id,
-              workerName: worker.name,
-              ...buildFinalPatch(existing),
-              persistError: errMsg,
-              persistErrorCode: persistErr?.code || 'PERSIST_FAILED',
-              updatedAt: completedAt,
-            };
-            this.#rememberFailedPersistState(key, finalState);
+        let finalState = null;
+        let lastPersistErr = null;
+        const persistRetryDelaysMs = [0, 40, 120];
+        for (let attempt = 0; attempt < persistRetryDelaysMs.length; attempt++) {
+          if (persistRetryDelaysMs[attempt] > 0) {
+            await new Promise((r) => setTimeout(r, persistRetryDelaysMs[attempt]));
           }
+          try {
+            finalState = this.#updateWorkerStateLocked(
+              plan.id,
+              worker.name,
+              (latest) => buildFinalPatch(latest || existing),
+              { timeoutMs: 2000, allowClearStop: true },
+            );
+            this.failedPersistStates.delete(key);
+            lastPersistErr = null;
+            break;
+          } catch (persistErr) {
+            lastPersistErr = persistErr;
+            if (persistErr && persistErr.code === 'FILE_LOCK_TIMEOUT') {
+              try {
+                const latest = this.store.getWorkerState(plan.id, worker.name) || existing;
+                finalState = this.store.upsertWorkerState(
+                  plan.id,
+                  worker.name,
+                  buildFinalPatch(latest),
+                );
+                this.failedPersistStates.delete(key);
+                lastPersistErr = null;
+                break;
+              } catch (fallbackErr) {
+                lastPersistErr = fallbackErr;
+              }
+            }
+          }
+        }
+        if (!finalState) {
+          // B1 + V5: Never crash on ENOSPC/EIO/lock failure; keep in-memory fallback and
+          // schedule background flush so disk recovers as soon as transient I/O clears.
+          recordPersistError('terminal_persist', lastPersistErr);
+          const errMsg = lastPersistErr?.message || String(lastPersistErr || 'Persist failed');
+          finalState = {
+            ...existing,
+            planId: plan.id,
+            workerName: worker.name,
+            ...buildFinalPatch(existing),
+            persistError: errMsg,
+            persistErrorCode: lastPersistErr?.code || 'PERSIST_FAILED',
+            updatedAt: completedAt,
+          };
+          this.#rememberFailedPersistState(key, finalState);
         }
 
         if (this.activeRuns.get(key) === runEntry) {
@@ -3429,7 +3592,10 @@ export class CodexSwarmRunner {
    * currently-running worker in planId finishes/fails/cancels, when no workers are running,
    * or on timeoutSec (max 45s).
    */
-  async waitForPlan(planId, { timeoutSec = DEFAULT_WAIT_TIMEOUT_SEC } = {}) {
+  async waitForPlan(
+    planId,
+    { timeoutSec = DEFAULT_WAIT_TIMEOUT_SEC, signal = null } = {},
+  ) {
     const plan = this.store.getPlan(planId);
     if (!plan) {
       const err = new Error(`Plan "${planId}" not found.`);
@@ -3441,6 +3607,7 @@ export class CodexSwarmRunner {
       MAX_WAIT_TIMEOUT_SEC,
       Math.max(1, Number(timeoutSec) || DEFAULT_WAIT_TIMEOUT_SEC),
     );
+    this.flushAllFailedPersistStates();
 
     const getRemoteLiveStates = (states, localActiveSet) =>
       states.filter(
@@ -3537,9 +3704,21 @@ export class CodexSwarmRunner {
         triggeredStatus,
         activeWorkers,
         workers: ordered,
+        snapshotStates: states,
         ...(readError ? { persistError: readError } : {}),
       };
     };
+
+    if (signal?.aborted) {
+      return {
+        ...buildSnapshot({
+          timedOut: false,
+          triggeredBy: null,
+          triggeredStatus: null,
+        }),
+        aborted: true,
+      };
+    }
 
     const initialLocal = this.getActiveWorkerNames(planId);
     const initialLocalSet = new Set(initialLocal);
@@ -3557,7 +3736,18 @@ export class CodexSwarmRunner {
       mergeFailedPersistOverlays(initialDiskStates, plan),
       initialLocalSet,
     );
-    const trackedRemote = new Set(initialRemote.map((st) => st.workerName));
+    // V15: Track runId / activeTurnId / turnsCount per remote worker so a fast settle+resume
+    // within the 250ms poll interval is never missed!
+    const trackedRemote = new Map(
+      initialRemote.map((st) => [
+        st.workerName,
+        {
+          runId: st.runId || null,
+          activeTurnId: st.activeTurnId || null,
+          turnsCount: Array.isArray(st.turns) ? st.turns.length : 0,
+        },
+      ]),
+    );
 
     if (initialLocal.length === 0 && trackedRemote.size === 0) {
       return buildSnapshot({
@@ -3572,14 +3762,31 @@ export class CodexSwarmRunner {
       let timer = null;
       let pollTimer = null;
 
+      const onAbort = () => {
+        finish({
+          timedOut: false,
+          triggeredBy: null,
+          triggeredStatus: null,
+          aborted: true,
+        });
+      };
+
       const finish = (payload) => {
         if (finished) return;
         finished = true;
         if (timer) clearTimeout(timer);
         if (pollTimer) clearInterval(pollTimer);
         this.events.off('worker:settled', onSettled);
+        if (signal && typeof signal.removeEventListener === 'function') {
+          try {
+            signal.removeEventListener('abort', onAbort);
+          } catch {
+            // ignore
+          }
+        }
         try {
-          resolve(buildSnapshot(payload));
+          const snap = buildSnapshot(payload);
+          resolve(payload?.aborted ? { ...snap, aborted: true } : snap);
         } catch (err) {
           resolve({
             planId: plan.id,
@@ -3587,10 +3794,12 @@ export class CodexSwarmRunner {
             swarmTitle: plan.swarmTitle,
             settled: false,
             timedOut: Boolean(payload?.timedOut),
+            ...(payload?.aborted ? { aborted: true } : {}),
             triggeredBy: payload?.triggeredBy || null,
             triggeredStatus: payload?.triggeredStatus || null,
             activeWorkers: this.getActiveWorkerNames(planId),
             workers: [],
+            snapshotStates: [],
             persistError: err?.message || String(err),
           });
         }
@@ -3605,6 +3814,9 @@ export class CodexSwarmRunner {
         });
       };
 
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       this.events.on('worker:settled', onSettled);
       timer = setTimeout(() => {
         finish({
@@ -3620,7 +3832,7 @@ export class CodexSwarmRunner {
           try {
             const states = this.store.listWorkerStates(planId);
             const byName = new Map(states.map((st) => [st.workerName, st]));
-            for (const workerName of [...trackedRemote]) {
+            for (const [workerName, trackedMeta] of [...trackedRemote.entries()]) {
               const st = byName.get(workerName);
               if (!st) {
                 trackedRemote.delete(workerName);
@@ -3637,6 +3849,24 @@ export class CodexSwarmRunner {
                   timedOut: false,
                   triggeredBy: workerName,
                   triggeredStatus: st.status,
+                });
+                return;
+              }
+              const curTurns = Array.isArray(st.turns) ? st.turns : [];
+              const rolledOver =
+                (trackedMeta.runId && st.runId && st.runId !== trackedMeta.runId) ||
+                (trackedMeta.activeTurnId &&
+                  st.activeTurnId &&
+                  st.activeTurnId !== trackedMeta.activeTurnId) ||
+                curTurns.length > trackedMeta.turnsCount;
+              if (rolledOver) {
+                trackedRemote.delete(workerName);
+                const finishedTurn =
+                  curTurns[trackedMeta.turnsCount] || curTurns[curTurns.length - 1] || null;
+                finish({
+                  timedOut: false,
+                  triggeredBy: workerName,
+                  triggeredStatus: finishedTurn?.status || 'completed',
                 });
                 return;
               }
@@ -3848,17 +4078,25 @@ export class CodexSwarmRunner {
             ownedRemotely = false;
           }
         } else if (
-          st &&
-          (st.status === 'running' || st.status === 'pending' || st.status === 'stopping')
+          !st ||
+          st.status === 'running' ||
+          st.status === 'pending' ||
+          st.status === 'stopping'
         ) {
+          // V4: Also persist cancelled when worker state file did not exist yet so a later
+          // startPlan() replay cannot resurrect a worker that was already stopped!
           st = this.#updateWorkerStateLocked(
             plan.id,
             w.name,
             (fresh) => {
-              if (!fresh || isTerminalStatus(fresh.status)) {
+              if (fresh && isTerminalStatus(fresh.status)) {
+                return null;
+              }
+              if (fresh && isOwnedRemotely(fresh)) {
                 return null;
               }
               if (
+                fresh &&
                 fresh.status !== 'running' &&
                 fresh.status !== 'pending' &&
                 fresh.status !== 'stopping'
@@ -3866,6 +4104,16 @@ export class CodexSwarmRunner {
                 return null;
               }
               return {
+                ...(!fresh
+                  ? {
+                      model: w.model,
+                      modelDisplayName: w.modelDisplayName || w.model,
+                      reasoningEffort: w.reasoningEffort,
+                      serviceTier: w.serviceTier || 'default',
+                      sandbox: w.sandbox || 'workspace-write',
+                      workspace: w.workspace || 'share',
+                    }
+                  : {}),
                 status: 'cancelled',
                 ownerInstanceId: null,
                 ownerPid: null,
@@ -3876,14 +4124,18 @@ export class CodexSwarmRunner {
                 stopRequestedBy: null,
                 stopRequestedRunId: null,
                 currentActivity: 'Stopped by user',
-                finishedAt: fresh.finishedAt || new Date().toISOString(),
+                finishedAt: fresh?.finishedAt || new Date().toISOString(),
                 error: null,
                 timelineRev:
-                  (Number.isInteger(fresh.timelineRev) ? fresh.timelineRev : 0) + 1,
+                  (Number.isInteger(fresh?.timelineRev) ? fresh.timelineRev : 0) + 1,
               };
             },
             { timeoutMs: 2000, allowClearStop: true },
           );
+          if (st && isOwnedRemotely(st)) {
+            timedOut = true;
+            ownedRemotely = true;
+          }
         }
 
         let cleanupResult = null;
@@ -3895,61 +4147,103 @@ export class CodexSwarmRunner {
           st?.status !== 'stopping';
 
         if (cleanupWorktree && confirmedExited && st?.worktreePath) {
-          const wt = inspectWorktreeState(st.worktreePath, {
-            repoRoot: st.repoRoot,
-            branch: st.branch,
-            worktreesRoot: this.store.worktreesDir,
-          });
-          if (!wt.exists) {
-            cleanupResult = cleanupWorkerWorktree({
-              repoRoot: st.repoRoot,
-              worktreePath: st.worktreePath,
-              branch: st.branch,
-              worktreesRoot: this.store.worktreesDir,
-              force: Boolean(forceDirtyWorktrees),
-            });
-            if (cleanupResult.worktreeRemoved) {
-              st = this.#updateWorkerStateLocked(
-                plan.id,
-                w.name,
-                () => ({
-                  worktreePath: null,
-                  worktreeCleaned: true,
-                  worktreeReclaimedAt: new Date().toISOString(),
-                }),
-                { timeoutMs: 2000 },
-              );
-            }
-          } else if (wt.dirty && !forceDirtyWorktrees) {
-            skippedDirtyWorktree = true;
-            skippedDirtyWorktrees++;
-            cleanupResult = {
-              worktreeRemoved: false,
-              branchDeleted: false,
-              skippedDirty: true,
-              dirtyReason: wt.reason || 'dirty',
-              state: wt.state || 'dirty',
-              errors: [],
-            };
-          } else {
-            cleanupResult = cleanupWorkerWorktree({
-              repoRoot: st.repoRoot,
-              worktreePath: st.worktreePath,
-              branch: st.branch,
-              worktreesRoot: this.store.worktreesDir,
-              force: Boolean(forceDirtyWorktrees),
-            });
-            if (cleanupResult.worktreeRemoved) {
-              st = this.#updateWorkerStateLocked(
-                plan.id,
-                w.name,
-                () => ({
-                  worktreePath: null,
-                  worktreeCleaned: true,
-                  worktreeReclaimedAt: new Date().toISOString(),
-                }),
-                { timeoutMs: 2000 },
-              );
+          // V3: Hold worker lease lock across inspect + Git worktree delete + state clear
+          // so a concurrent codex_worker_send resume can NEVER have its active worktree deleted!
+          try {
+            this.#withWorkerLock(
+              plan.id,
+              w.name,
+              () => {
+                const fresh = this.store.getWorkerState(plan.id, w.name);
+                if (!fresh || !fresh.worktreePath || fresh.worktreeReclaimedAt) {
+                  if (fresh) st = fresh;
+                  return;
+                }
+                const liveResumed =
+                  !isTerminalStatus(fresh.status) ||
+                  this.activeRuns.has(key) ||
+                  this.launchingWorkers.has(key) ||
+                  isWorkerLeaseAlive(fresh, { leaseMs: this.leaseMs });
+                if (liveResumed) {
+                  st = fresh;
+                  cleanupResult = {
+                    worktreeRemoved: false,
+                    branchDeleted: false,
+                    skippedRunning: true,
+                    errors: [],
+                  };
+                  return;
+                }
+                const wt = inspectWorktreeState(fresh.worktreePath, {
+                  repoRoot: fresh.repoRoot,
+                  branch: fresh.branch,
+                  worktreesRoot: this.store.worktreesDir,
+                });
+                if (!wt.exists) {
+                  cleanupResult = cleanupWorkerWorktree({
+                    repoRoot: fresh.repoRoot,
+                    worktreePath: fresh.worktreePath,
+                    branch: fresh.branch,
+                    worktreesRoot: this.store.worktreesDir,
+                    force: Boolean(forceDirtyWorktrees),
+                  });
+                  if (cleanupResult.worktreeRemoved) {
+                    st = this.#updateWorkerStateLocked(
+                      plan.id,
+                      w.name,
+                      () => ({
+                        worktreePath: null,
+                        worktreeCleaned: true,
+                        worktreeReclaimedAt: new Date().toISOString(),
+                      }),
+                      { timeoutMs: 2000 },
+                    );
+                  }
+                } else if (wt.dirty && !forceDirtyWorktrees) {
+                  skippedDirtyWorktree = true;
+                  skippedDirtyWorktrees++;
+                  cleanupResult = {
+                    worktreeRemoved: false,
+                    branchDeleted: false,
+                    skippedDirty: true,
+                    dirtyReason: wt.reason || 'dirty',
+                    state: wt.state || 'dirty',
+                    errors: [],
+                  };
+                } else {
+                  cleanupResult = cleanupWorkerWorktree({
+                    repoRoot: fresh.repoRoot,
+                    worktreePath: fresh.worktreePath,
+                    branch: fresh.branch,
+                    worktreesRoot: this.store.worktreesDir,
+                    force: Boolean(forceDirtyWorktrees),
+                  });
+                  if (cleanupResult.worktreeRemoved) {
+                    st = this.#updateWorkerStateLocked(
+                      plan.id,
+                      w.name,
+                      () => ({
+                        worktreePath: null,
+                        worktreeCleaned: true,
+                        worktreeReclaimedAt: new Date().toISOString(),
+                      }),
+                      { timeoutMs: 2000 },
+                    );
+                  }
+                }
+              },
+              { timeoutMs: 2000 },
+            );
+          } catch (lockErr) {
+            if (lockErr && lockErr.code === 'FILE_LOCK_TIMEOUT') {
+              cleanupResult = {
+                worktreeRemoved: false,
+                branchDeleted: false,
+                skippedRunning: true,
+                errors: [],
+              };
+            } else {
+              throw lockErr;
             }
           }
         }
@@ -3977,6 +4271,11 @@ export class CodexSwarmRunner {
    * Abort all active workers on MCP server exit so no orphan codex.exe remains.
    */
   async shutdownAll() {
+    if (this.failedPersistFlushTimer) {
+      clearTimeout(this.failedPersistFlushTimer);
+      this.failedPersistFlushTimer = null;
+    }
+    this.flushAllFailedPersistStates();
     const entries = [...this.activeRuns.values()];
     for (const entry of entries) {
       try {
