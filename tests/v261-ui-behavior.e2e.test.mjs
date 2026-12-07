@@ -387,23 +387,27 @@ test('v2.7 UI: aux_pane Stop All requires two-step inline confirmation before ca
   });
 
   const { page, calls } = host;
-  await page.locator('#btn-stop-all-arm').waitFor({ state: 'visible' });
+  const stopAllArm = page.locator('#btn-stop-all-arm');
+  assert.equal(await stopAllArm.count(), 1, '#btn-stop-all-arm must exist in Detail Header');
+  await stopAllArm.waitFor({ state: 'visible' });
 
   // First click arms inline confirmation, NEVER calls codex_worker_stop!
-  await page.locator('#btn-stop-all-arm').click();
+  await stopAllArm.click();
   await page.locator('#btn-stop-all-yes').waitFor({ state: 'visible' });
   assert.equal(calls.filter(c => c.name === 'codex_worker_stop').length, 0,
     'single click on Stop All must NOT immediately call codex_worker_stop');
 
   // Cancel disarms without calling stop
   await page.locator('#btn-stop-all-no').click();
-  await page.locator('#btn-stop-all-arm').waitFor({ state: 'visible' });
+  await stopAllArm.waitFor({ state: 'visible' });
   assert.equal(calls.filter(c => c.name === 'codex_worker_stop').length, 0);
 
   // Re-arm and confirm -> calls codex_worker_stop once
-  await page.locator('#btn-stop-all-arm').click();
+  await stopAllArm.click();
   await page.locator('#btn-stop-all-yes').click();
   await page.locator('#btn-stop-all-yes').waitFor({ state: 'detached' });
+  assert.equal(calls.filter(c => c.name === 'codex_worker_stop').length, 1,
+    'confirming Stop All must send exactly 1 codex_worker_stop call');
   assert.deepEqual(
     calls.filter(c => c.name === 'codex_worker_stop').map(c => c.arguments),
     [{ planId: 'plan-aux-stop' }],
@@ -598,21 +602,26 @@ test('v2.6.1 UI P2/P3: unified status badges, multi-turn Turn 1 green / Turn 2 f
   t.after(async () => { await stopHost.close(); assert.deepEqual(stopHost.errors, []); });
 
   await stopHost.frame.getByText('Stopping buttons check', { exact: true }).waitFor();
-  const headerStop = stopHost.frame.locator('#btn-stop-all');
-  if (await headerStop.isVisible()) {
-    assert.equal(await headerStop.isDisabled(), true, 'Detail Header stop button must be disabled while stopping');
-  }
+  const headerStop = stopHost.frame.locator('#btn-stop-all-arm');
+  assert.equal(await headerStop.count(), 1, 'Detail Header #btn-stop-all-arm must exist while stopping');
+  await headerStop.waitFor({ state: 'visible' });
+  assert.equal(await headerStop.isDisabled(), true, 'Detail Header #btn-stop-all-arm must be disabled while stopping');
+
   await stopHost.frame.locator('[data-subview="workers"]').click();
   const workerStopBtns = stopHost.frame.locator('#pane-members button[data-stop-worker]');
-  for (let i = 0; i < await workerStopBtns.count(); i++) {
+  const workerStopCount = await workerStopBtns.count();
+  assert.ok(workerStopCount > 0, 'Worker card stop button must exist while stopping');
+  for (let i = 0; i < workerStopCount; i++) {
+    await workerStopBtns.nth(i).waitFor({ state: 'visible' });
     assert.equal(await workerStopBtns.nth(i).isDisabled(), true, 'Worker card stop button must be disabled while stopping');
   }
+
   await stopHost.frame.locator('[data-subview="feed"]').click();
   await stopHost.frame.locator('[data-bf="w"]').click();
   const feedStopBtn = stopHost.frame.locator('#btn-single-stop-arm');
-  if (await feedStopBtn.count() > 0 && await feedStopBtn.isVisible()) {
-    assert.equal(await feedStopBtn.isDisabled(), true, 'Feed stop button must be disabled while stopping');
-  }
+  assert.equal(await feedStopBtn.count(), 1, 'Feed #btn-single-stop-arm must exist while stopping');
+  await feedStopBtn.waitFor({ state: 'visible' });
+  assert.equal(await feedStopBtn.isDisabled(), true, 'Feed #btn-single-stop-arm must be disabled while stopping');
 
   // 6. Settings Reset Overrides ONLY inside Session Overrides tab with two-step confirmation showing exact count
   let resetCalls = 0;

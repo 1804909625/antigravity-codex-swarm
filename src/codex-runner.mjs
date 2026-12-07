@@ -37,31 +37,124 @@ const DEFAULT_STOP_TIMEOUT_MS = 4_000;
 const DEFAULT_STOP_POLL_INTERVAL_MS = 400;
 const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
+const MAX_FAILED_PERSIST_CACHE = 64;
+
 const moduleRequire = createRequire(import.meta.url);
+
+function generateRunId() {
+  if (typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `run_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function isHighSurrogate(code) {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code) {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function snapCutEnd(str, idx) {
+  const end = Math.max(0, Math.min(str.length, idx));
+  if (
+    end > 0 &&
+    end < str.length &&
+    isHighSurrogate(str.charCodeAt(end - 1)) &&
+    isLowSurrogate(str.charCodeAt(end))
+  ) {
+    return end - 1;
+  }
+  return end;
+}
+
+function snapCutStart(str, idx) {
+  const start = Math.max(0, Math.min(str.length, idx));
+  if (
+    start > 0 &&
+    start < str.length &&
+    isHighSurrogate(str.charCodeAt(start - 1)) &&
+    isLowSurrogate(str.charCodeAt(start))
+  ) {
+    return start + 1;
+  }
+  return start;
+}
+
+function sliceHeadCodePointSafe(str, maxUnits) {
+  const s = String(str ?? '');
+  if (maxUnits <= 0 || !s) return '';
+  if (s.length <= maxUnits) return s;
+  return s.slice(0, snapCutEnd(s, maxUnits));
+}
+
+function sliceTailCodePointSafe(str, maxUnits) {
+  const s = String(str ?? '');
+  if (maxUnits <= 0 || !s) return '';
+  if (s.length <= maxUnits) return s;
+  return s.slice(snapCutStart(s, s.length - maxUnits));
+}
+
+function sliceUtf8Head(str, maxUtf8Bytes) {
+  const s = String(str ?? '');
+  if (maxUtf8Bytes <= 0 || !s) return '';
+  if (Buffer.byteLength(s, 'utf8') <= maxUtf8Bytes) return s;
+  let lo = 0;
+  let hi = Math.min(s.length, maxUtf8Bytes);
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const snapped = snapCutEnd(s, mid);
+    if (snapped <= lo) {
+      const afterPair = Math.min(s.length, lo + 2);
+      if (
+        afterPair > lo &&
+        Buffer.byteLength(s.slice(0, afterPair), 'utf8') <= maxUtf8Bytes
+      ) {
+        lo = afterPair;
+      } else {
+        break;
+      }
+    } else if (Buffer.byteLength(s.slice(0, snapped), 'utf8') <= maxUtf8Bytes) {
+      lo = snapped;
+    } else {
+      hi = Math.max(lo, snapped - 1);
+    }
+  }
+  return s.slice(0, snapCutEnd(s, lo));
+}
 
 function truncateTurnText(text, maxChars = MAX_TURN_TEXT_CHARS) {
   const str = String(text ?? '');
   if (str.length <= maxChars) return str;
-  return `${str.slice(0, maxChars)}\n...[truncated ${str.length - maxChars} chars]`;
+  const headEnd = snapCutEnd(str, maxChars);
+  return `${str.slice(0, headEnd)}\n...[truncated ${str.length - headEnd} chars]`;
 }
 
-function truncateMiddleOutput(rawOutput, maxChars = MAX_COMMAND_OUTPUT_CHARS) {
+export function truncateMiddleOutput(rawOutput, maxChars = MAX_COMMAND_OUTPUT_CHARS) {
   const str = String(rawOutput ?? '');
   const outputBytes = Buffer.byteLength(str, 'utf8');
   if (str.length <= maxChars) {
     return { output: str, outputBytes, outputTruncated: false };
   }
-  const headLen = Math.min(
+  const rawHeadLen = Math.min(
     MAX_COMMAND_OUTPUT_HEAD_CHARS,
     Math.floor(maxChars * 0.25),
   );
-  const tailLen = Math.min(
+  const rawTailLen = Math.min(
     MAX_COMMAND_OUTPUT_TAIL_CHARS,
-    Math.max(0, maxChars - headLen - 64),
+    Math.max(0, maxChars - rawHeadLen - 64),
   );
-  const head = str.slice(0, headLen);
-  const tail = tailLen > 0 ? str.slice(str.length - tailLen) : '';
-  const dropped = str.slice(headLen, Math.max(headLen, str.length - tailLen));
+  const headEnd = snapCutEnd(str, rawHeadLen);
+  const rawTailStart =
+    rawTailLen > 0 ? Math.max(headEnd, str.length - rawTailLen) : str.length;
+  const tailStart =
+    rawTailStart < str.length
+      ? Math.max(headEnd, snapCutStart(str, rawTailStart))
+      : str.length;
+  const head = str.slice(0, headEnd);
+  const tail = tailStart < str.length ? str.slice(tailStart) : '';
+  const dropped = str.slice(headEnd, tailStart);
   const droppedBytes = Buffer.byteLength(dropped, 'utf8');
   return {
     output: `${head}\n... [truncated ${droppedBytes} bytes] ...\n${tail}`,
@@ -83,7 +176,7 @@ function extractOutputTail(rawOutput, maxChars = MAX_COMMAND_OUTPUT_TAIL_LINE_CH
     if (line) {
       return line.length <= maxChars
         ? line
-        : `${line.slice(0, Math.max(0, maxChars - 1))}…`;
+        : `${sliceHeadCodePointSafe(line, Math.max(0, maxChars - 1))}…`;
     }
     end = start;
   }
@@ -103,9 +196,10 @@ function eventPayloadBytes(ev) {
 }
 
 /**
- * Enforce a ~180 KB byte budget across persisted `output` / `fullText` payloads
- * in an event list, trimming the oldest large `output` payloads first while
- * keeping all event metadata intact so JSON stays fast and bounded.
+ * Enforce a 180 KiB UTF-8 byte budget across persisted `output` / `fullText`
+ * payloads in an event list, trimming the oldest large `output` payloads first,
+ * then oldest `fullText` payloads, then a final oldest-payload UTF-8 pass so
+ * multibyte/CJK histories stay strictly <= maxBytes while keeping all event metadata intact.
  */
 export function trimEventsToByteBudget(
   events,
@@ -120,11 +214,12 @@ export function trimEventsToByteBudget(
 
   const copy = events.map((ev) => (ev && typeof ev === 'object' ? { ...ev } : ev));
 
-  // Pass 1: trim oldest large `output` payloads first while keeping metadata intact
+  // Pass 1: trim oldest large `output` payloads first (measured strictly in UTF-8 bytes)
   for (let i = 0; i < copy.length && totalBytes > maxBytes; i++) {
     const ev = copy[i];
-    if (!ev || typeof ev.output !== 'string' || ev.output.length <= 256) continue;
+    if (!ev || typeof ev.output !== 'string') continue;
     const before = Buffer.byteLength(ev.output, 'utf8');
+    if (before <= 256) continue;
     const origBytes = Number.isFinite(Number(ev.outputBytes))
       ? Number(ev.outputBytes)
       : before;
@@ -137,16 +232,73 @@ export function trimEventsToByteBudget(
     }
   }
 
-  // Pass 2: if still above budget, trim oldest large `fullText` payloads
+  // Pass 2: if still above budget, trim oldest large `fullText` payloads (UTF-8 bytes)
+  const fullTextSuffix = '\n...[trimmed to stay within turn history budget]';
   for (let i = 0; i < copy.length && totalBytes > maxBytes; i++) {
     const ev = copy[i];
-    if (!ev || typeof ev.fullText !== 'string' || ev.fullText.length <= 512) continue;
+    if (!ev || typeof ev.fullText !== 'string') continue;
     const before = Buffer.byteLength(ev.fullText, 'utf8');
-    const trimmed = `${ev.fullText.slice(0, 400)}\n...[trimmed to stay within turn history budget]`;
+    if (before <= 512) continue;
+    const trimmed = `${sliceUtf8Head(ev.fullText, 400)}${fullTextSuffix}`;
     const after = Buffer.byteLength(trimmed, 'utf8');
     if (after < before) {
       ev.fullText = trimmed;
+      ev.textTruncated = true;
       totalBytes -= before - after;
+    }
+  }
+
+  // Pass 3: final oldest-payload UTF-8 pass to strictly enforce <= maxBytes even for short CJK payloads
+  const compactMarker = '...[trimmed]';
+  const compactMarkerBytes = Buffer.byteLength(compactMarker, 'utf8');
+  for (let i = 0; i < copy.length && totalBytes > maxBytes; i++) {
+    const ev = copy[i];
+    if (!ev || typeof ev !== 'object') continue;
+
+    if (
+      typeof ev.output === 'string' &&
+      ev.output.length > 0 &&
+      totalBytes > maxBytes
+    ) {
+      const before = Buffer.byteLength(ev.output, 'utf8');
+      const replacement =
+        before > compactMarkerBytes && maxBytes >= compactMarkerBytes
+          ? compactMarker
+          : '';
+      const after = Buffer.byteLength(replacement, 'utf8');
+      if (after < before) {
+        ev.output = replacement;
+        ev.outputTruncated = true;
+        totalBytes -= before - after;
+      }
+    }
+
+    if (
+      typeof ev.fullText === 'string' &&
+      ev.fullText.length > 0 &&
+      totalBytes > maxBytes
+    ) {
+      const before = Buffer.byteLength(ev.fullText, 'utf8');
+      const excess = totalBytes - maxBytes;
+      const targetBytes = Math.max(0, before - excess);
+      let replacement;
+      if (targetBytes > compactMarkerBytes + 8) {
+        const head = sliceUtf8Head(
+          ev.fullText,
+          targetBytes - compactMarkerBytes - 1,
+        );
+        replacement = head ? `${head}\n${compactMarker}` : compactMarker;
+      } else if (targetBytes >= compactMarkerBytes && before > compactMarkerBytes) {
+        replacement = compactMarker;
+      } else {
+        replacement = '';
+      }
+      const after = Buffer.byteLength(replacement, 'utf8');
+      if (after < before) {
+        ev.fullText = replacement;
+        ev.textTruncated = true;
+        totalBytes -= before - after;
+      }
     }
   }
 
@@ -194,7 +346,7 @@ export function resolveNativeCodexBinary(env = process.env) {
 function compactText(text, maxLen = 120) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (clean.length <= maxLen) return clean;
-  return `${clean.slice(0, Math.max(0, maxLen - 1))}…`;
+  return `${sliceHeadCodePointSafe(clean, Math.max(0, maxLen - 1))}…`;
 }
 
 function emptyUsage() {
@@ -1252,6 +1404,8 @@ export function summarizeSdkEvent(ev) {
     if (itemType === 'agent_message') {
       const textStr = String(item.text || '');
       const hasText = textStr.trim().length > 0;
+      const textTruncated =
+        isCompleted && hasText && textStr.length > MAX_AGENT_MESSAGE_EVENT_CHARS;
       const boundedFullText =
         isCompleted && hasText
           ? truncateTurnText(textStr, MAX_AGENT_MESSAGE_EVENT_CHARS)
@@ -1271,6 +1425,7 @@ export function summarizeSdkEvent(ev) {
           ? {
               fullText: boundedFullText,
               messageChars: textStr.length,
+              textTruncated,
               completed: true,
             }
           : {}),
@@ -1333,11 +1488,11 @@ export function summarizeSdkEvent(ev) {
       const eventCmd =
         fullCommand.length <= eventBudget
           ? fullCommand
-          : `${fullCommand.slice(0, eventBudget - tailLen - 1)}…${fullCommand.slice(-tailLen)}`;
+          : `${sliceHeadCodePointSafe(fullCommand, eventBudget - tailLen - 1)}…${sliceTailCodePointSafe(fullCommand, tailLen)}`;
       const boundedCommand =
         unwrapped.length <= MAX_COMMAND_CHARS
           ? unwrapped
-          : `${unwrapped.slice(0, MAX_COMMAND_CHARS)}…`;
+          : `${sliceHeadCodePointSafe(unwrapped, MAX_COMMAND_CHARS)}…`;
       const hasOutputField =
         item.aggregated_output !== undefined || item.output !== undefined;
       const rawOutput = String(item.aggregated_output ?? item.output ?? '');
@@ -1372,26 +1527,38 @@ export function summarizeSdkEvent(ev) {
     }
     if (itemType === 'file_change') {
       const rawChanges = Array.isArray(item.changes) ? item.changes : [];
-      const changes = rawChanges
-        .filter((c) => c && c.path)
+      const validChanges = rawChanges.filter((c) => c && c.path);
+      const totalChanges = validChanges.length;
+      const changesTruncated = totalChanges > MAX_FILE_CHANGES_PER_EVENT;
+      const changes = validChanges
         .slice(0, MAX_FILE_CHANGES_PER_EVENT)
         .map((c) => ({
           path: String(c.path),
           kind: String(c.kind || 'update'),
         }));
-      const files = changes.map((c) => c.path);
+      const allFiles = validChanges.map((c) => String(c.path));
+      const displayFiles = changes.map((c) => c.path);
       const status = String(
         item.status || (isCompleted ? 'completed' : 'in_progress'),
       );
+      const filesText = displayFiles.length
+        ? changesTruncated
+          ? `${displayFiles.join(', ')} (+${totalChanges - displayFiles.length} more; ${totalChanges} total)`
+          : displayFiles.join(', ')
+        : 'updated';
       return {
         type,
         itemType,
         ...(itemId ? { itemId } : {}),
-        files,
+        files: allFiles,
         changes,
+        totalChanges,
+        changesTruncated,
         status,
-        activity: files.length ? `Edited: ${files.slice(0, 3).join(', ')}` : 'Editing files...',
-        text: isCompleted ? `File change (${status}): ${files.join(', ') || 'updated'}` : null,
+        activity: allFiles.length
+          ? `Edited: ${allFiles.slice(0, 3).join(', ')}${totalChanges > 3 ? ` (+${totalChanges - 3})` : ''}`
+          : 'Editing files...',
+        text: isCompleted ? `File change (${status}): ${filesText}` : null,
         completed: isCompleted,
         milestone: isCompleted,
         throttled: isUpdated,
@@ -1502,7 +1669,14 @@ function buildEventFieldsFromSummary(summary) {
   if (summary.status !== undefined) fields.status = summary.status;
   if (summary.fullText !== undefined) fields.fullText = summary.fullText;
   if (summary.messageChars !== undefined) fields.messageChars = summary.messageChars;
+  if (summary.textTruncated !== undefined) {
+    fields.textTruncated = Boolean(summary.textTruncated);
+  }
   if (summary.changes !== undefined) fields.changes = summary.changes;
+  if (summary.totalChanges !== undefined) fields.totalChanges = summary.totalChanges;
+  if (summary.changesTruncated !== undefined) {
+    fields.changesTruncated = Boolean(summary.changesTruncated);
+  }
   if (summary.items !== undefined) fields.items = summary.items;
   if (summary.server !== undefined) fields.server = summary.server;
   if (summary.tool !== undefined) fields.tool = summary.tool;
@@ -1522,9 +1696,12 @@ function updateEventEntryInPlace(
   target,
   incoming,
   nowIso,
-  { completed = false, hasOutputField = true } = {},
+  { completed = false, hasOutputField = true, rev = undefined } = {},
 ) {
   target.updatedAt = nowIso;
+  if (rev !== undefined) {
+    target.rev = rev;
+  }
   if (completed) {
     target.completedAt = nowIso;
   }
@@ -1548,12 +1725,41 @@ function updateEventEntryInPlace(
   if (incoming.status !== undefined) target.status = incoming.status;
   if (incoming.fullText !== undefined) target.fullText = incoming.fullText;
   if (incoming.messageChars !== undefined) target.messageChars = incoming.messageChars;
+  if (incoming.textTruncated !== undefined) {
+    target.textTruncated = Boolean(incoming.textTruncated);
+  }
   if (incoming.changes !== undefined) target.changes = incoming.changes;
+  if (incoming.totalChanges !== undefined) target.totalChanges = incoming.totalChanges;
+  if (incoming.changesTruncated !== undefined) {
+    target.changesTruncated = Boolean(incoming.changesTruncated);
+  }
   if (incoming.items !== undefined) target.items = incoming.items;
   if (incoming.server !== undefined) target.server = incoming.server;
   if (incoming.tool !== undefined) target.tool = incoming.tool;
   if (incoming.error !== undefined) target.error = incoming.error;
   if (incoming.query !== undefined) target.query = incoming.query;
+}
+
+function isStopRequestedForRun(state, runId, claimStartedAtMs) {
+  if (!state || typeof state !== 'object') return false;
+  if (state.status === 'cancelled') return true;
+  if (state.stopRequestedAt) {
+    if (state.stopRequestedRunId && runId) {
+      return state.stopRequestedRunId === runId;
+    }
+    if (state.status === 'stopping') return true;
+    const reqMs = Date.parse(state.stopRequestedAt);
+    if (Number.isFinite(reqMs) && reqMs >= claimStartedAtMs) {
+      return true;
+    }
+  }
+  if (
+    state.status === 'stopping' &&
+    (!state.runId || !runId || state.runId === runId)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function formatWorkerSummary(st) {
@@ -1573,6 +1779,8 @@ export function formatWorkerSummary(st) {
     branch: st.branch || null,
     currentActivity: st.currentActivity || '',
     lastMessage: st.lastMessage || '',
+    lastMessageItemId: st.lastMessageItemId || null,
+    timelineRev: Number.isInteger(st.timelineRev) ? st.timelineRev : 0,
     changedFiles: Array.isArray(st.changedFiles) ? st.changedFiles : [],
     usage: st.usage || null,
     totalUsage: st.totalUsage || null,
@@ -1584,6 +1792,7 @@ export function formatWorkerSummary(st) {
     reclaimError: st.reclaimError || null,
     reclaimAttempts: st.reclaimAttempts || 0,
     error: st.error || null,
+    ...(st.persistError ? { persistError: st.persistError } : {}),
     updatedAt: st.updatedAt || null,
   };
 }
@@ -1626,10 +1835,197 @@ export class CodexSwarmRunner {
         : DEFAULT_STOP_POLL_INTERVAL_MS;
     this.events = new EventEmitter();
     this.events.setMaxListeners(100);
-    /** @type {Map<string, { planId: string, workerName: string, controller: AbortController, promise: Promise<any> | null, startedAt: number }>} */
+    /** @type {Map<string, { planId: string, workerName: string, controller: AbortController, promise: Promise<any> | null, startedAt: number, runId: string }>} */
     this.activeRuns = new Map();
     /** @type {Set<string>} */
     this.launchingWorkers = new Set();
+    /** @type {Map<string, object>} */
+    this.failedPersistStates = new Map();
+  }
+
+  #withWorkerLock(planId, workerName, fn, lockOptions = {}) {
+    if (typeof this.store.withWorkerLock === 'function') {
+      return this.store.withWorkerLock(planId, workerName, fn, lockOptions);
+    }
+    return this.store.withWorkerLeaseLock(planId, workerName, fn, lockOptions);
+  }
+
+  #updateWorkerStateLocked(
+    planId,
+    workerName,
+    updaterFn,
+    { timeoutMs = 2000, allowClearStop = false } = {},
+  ) {
+    const lockOptions = { timeoutMs };
+    if (typeof this.store.updateWorkerState === 'function') {
+      return this.store.updateWorkerState(planId, workerName, updaterFn, {
+        lockOptions,
+        allowClearStop,
+      });
+    }
+    return this.#withWorkerLock(
+      planId,
+      workerName,
+      () => {
+        const current = this.store.getWorkerState(planId, workerName);
+        const rawPatch =
+          typeof updaterFn === 'function' ? updaterFn(current) : updaterFn;
+        if (rawPatch === null || rawPatch === false) {
+          return current;
+        }
+        const patch =
+          rawPatch && typeof rawPatch === 'object' ? { ...rawPatch } : {};
+        if (
+          current &&
+          current.stopRequestedAt &&
+          !allowClearStop &&
+          patch.status !== 'completed' &&
+          patch.status !== 'failed' &&
+          patch.status !== 'cancelled' &&
+          patch.status !== 'interrupted'
+        ) {
+          if (!patch.stopRequestedAt) patch.stopRequestedAt = current.stopRequestedAt;
+          if (!patch.stopRequestedBy && current.stopRequestedBy) {
+            patch.stopRequestedBy = current.stopRequestedBy;
+          }
+          if (!patch.stopRequestedRunId && current.stopRequestedRunId) {
+            patch.stopRequestedRunId = current.stopRequestedRunId;
+          }
+          if (current.status === 'stopping' && patch.status === 'running') {
+            patch.status = 'stopping';
+          }
+        }
+        return this.store.upsertWorkerState(planId, workerName, patch);
+      },
+      lockOptions,
+    );
+  }
+
+  #rememberFailedPersistState(key, state) {
+    if (!key || !state) return;
+    if (this.failedPersistStates.has(key)) {
+      this.failedPersistStates.delete(key);
+    }
+    this.failedPersistStates.set(key, state);
+    while (this.failedPersistStates.size > MAX_FAILED_PERSIST_CACHE) {
+      const oldestKey = this.failedPersistStates.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.failedPersistStates.delete(oldestKey);
+    }
+  }
+
+  #finalizePrelaunchCancelled(
+    planId,
+    workerName,
+    { baseState = null, workspaceInfo = null, worker = null } = {},
+  ) {
+    const key = this.runKey(planId, workerName);
+    const nowIso = new Date().toISOString();
+    const stopBy =
+      String(baseState?.stopRequestedBy || 'remote instance').trim() ||
+      'remote instance';
+    const cancelText = `Stop requested before Codex launch (${stopBy})`;
+    let finalState = null;
+
+    try {
+      finalState = this.#updateWorkerStateLocked(
+        planId,
+        workerName,
+        (current) => {
+          const cur = current || baseState || {};
+          const nextRev =
+            (Number.isInteger(cur.timelineRev) ? cur.timelineRev : 0) + 1;
+          const recent = Array.isArray(cur.recentEvents)
+            ? cur.recentEvents.slice(-(MAX_RECENT_EVENTS - 2))
+            : [];
+          if (workspaceInfo?.note) {
+            recent.push({
+              ts: nowIso,
+              updatedAt: nowIso,
+              rev: nextRev,
+              type: 'workspace',
+              text: workspaceInfo.note,
+            });
+          }
+          const cancelRev = workspaceInfo?.note ? nextRev + 1 : nextRev;
+          recent.push({
+            ts: nowIso,
+            updatedAt: nowIso,
+            rev: cancelRev,
+            type: 'cancelled',
+            text: cancelText,
+          });
+          return {
+            status: 'cancelled',
+            ...(worker
+              ? {
+                  model: worker.model,
+                  modelDisplayName: worker.modelDisplayName || worker.model,
+                  reasoningEffort: worker.reasoningEffort,
+                  serviceTier: worker.serviceTier || 'default',
+                  sandbox: worker.sandbox || 'workspace-write',
+                  workspace: worker.workspace || 'share',
+                }
+              : {}),
+            ...(workspaceInfo
+              ? {
+                  workingDirectory: workspaceInfo.workingDirectory,
+                  worktreePath: workspaceInfo.worktreePath,
+                  branch: workspaceInfo.branch,
+                  repoRoot: workspaceInfo.repoRoot,
+                }
+              : {}),
+            ownerInstanceId: null,
+            ownerPid: null,
+            heartbeatAt: null,
+            runId: null,
+            activeTurnId: null,
+            stopRequestedAt: null,
+            stopRequestedBy: null,
+            stopRequestedRunId: null,
+            currentActivity: 'Stop requested by remote instance',
+            lastDurationMs: 0,
+            finishedAt: nowIso,
+            error: null,
+            recentEvents: recent,
+            timelineRev: cancelRev,
+          };
+        },
+        { timeoutMs: 2000, allowClearStop: true },
+      );
+      this.failedPersistStates.delete(key);
+    } catch (persistErr) {
+      const errMsg = persistErr?.message || String(persistErr);
+      console.error(
+        `[codex-swarm] failed to persist pre-launch cancel for ${planId}/${workerName}: ${errMsg}`,
+      );
+      finalState = {
+        ...(baseState || {}),
+        planId,
+        workerName,
+        status: 'cancelled',
+        ownerInstanceId: null,
+        ownerPid: null,
+        heartbeatAt: null,
+        runId: null,
+        stopRequestedAt: null,
+        stopRequestedBy: null,
+        stopRequestedRunId: null,
+        currentActivity: 'Stop requested by remote instance',
+        finishedAt: nowIso,
+        error: null,
+        persistError: errMsg,
+      };
+      this.#rememberFailedPersistState(key, finalState);
+    }
+
+    this.events.emit('worker:settled', {
+      planId,
+      workerName,
+      status: 'cancelled',
+      state: finalState,
+    });
+    return finalState;
   }
 
   runKey(planId, workerName) {
@@ -1689,29 +2085,41 @@ export class CodexSwarmRunner {
   }
 
   /**
-   * Validate plan is approved and immediately launch all workers concurrently
-   * in the background. Returns in <1s without waiting for model turns.
+   * Atomically validate plan is approved (inside plan lock), transition it to
+   * `launched`, and immediately launch all workers concurrently in the background.
+   * Returns in <1s without waiting for model turns.
    */
   startPlan(planId) {
-    const plan = this.store.assertPlanApproved(planId);
-    const wasAlreadyLaunched = plan.status === 'launched';
-    let planModified = false;
+    const cleanPlanId = String(planId || '').trim();
+    if (!cleanPlanId) {
+      const err = new Error(`Plan "${planId}" not found.`);
+      err.code = 'PLAN_NOT_FOUND';
+      throw err;
+    }
 
-    for (const w of plan.workers || []) {
-      const concreteEffort = this.ensureConcreteEffort(w);
-      if (w.reasoningEffort !== concreteEffort) {
-        w.reasoningEffort = concreteEffort;
-        planModified = true;
+    // B2: Atomic cancel-vs-launch guard — verify status === 'approved' (or already
+    // 'launched' idempotently) and write status = 'launched' + launchedAt inside ONE plan lock.
+    const launchedPlan = this.store.withPlanLock(cleanPlanId, () => {
+      const plan = this.store.assertPlanApproved(cleanPlanId);
+      const wasAlreadyLaunched = plan.status === 'launched';
+      let planModified = false;
+
+      for (const w of plan.workers || []) {
+        const concreteEffort = this.ensureConcreteEffort(w);
+        if (w.reasoningEffort !== concreteEffort) {
+          w.reasoningEffort = concreteEffort;
+          planModified = true;
+        }
       }
-    }
-    if (planModified) {
-      this.store.savePlan(plan);
-    }
 
-    const launchedPlan =
-      wasAlreadyLaunched && plan.launchedAt
-        ? plan
-        : this.store.markPlanLaunched(plan.id);
+      if (!wasAlreadyLaunched || !plan.launchedAt || planModified) {
+        plan.status = 'launched';
+        plan.launchedAt = plan.launchedAt || new Date().toISOString();
+        return this.store.savePlan(plan);
+      }
+      return plan;
+    });
+
     const workerSummaries = [];
 
     for (const w of launchedPlan.workers || []) {
@@ -1726,13 +2134,21 @@ export class CodexSwarmRunner {
 
       this.launchingWorkers.add(key);
       try {
+        this.failedPersistStates.delete(key);
+        const runId = generateRunId();
+        const claimStartedAtMs = Date.now();
+        const claimStartedIso = new Date(claimStartedAtMs).toISOString();
+
         const claim = this.store.claimWorkerLease(launchedPlan.id, w.name, {
           ownerInstanceId: this.ownerInstanceId,
           ownerPid: process.pid,
           leaseMs: this.leaseMs,
+          runId,
+          activeTurnId: runId,
           mode: 'start',
           allowRetryFailed: false,
-          buildInitialState: () => ({
+          nowMs: claimStartedAtMs,
+          buildInitialState: (existing) => ({
             model: w.model,
             modelDisplayName: w.modelDisplayName || w.model,
             reasoningEffort: w.reasoningEffort,
@@ -1743,8 +2159,15 @@ export class CodexSwarmRunner {
             worktreePath: null,
             branch: null,
             repoRoot: null,
+            runId,
+            activeTurnId: runId,
+            turnStartedAt: claimStartedIso,
+            lastDurationMs: null,
             currentActivity: 'Preparing workspace...',
             lastMessage: '',
+            lastMessageItemId: null,
+            timelineRev:
+              (Number.isInteger(existing?.timelineRev) ? existing.timelineRev : 0) + 1,
             recentEvents: [],
           }),
         });
@@ -1752,6 +2175,22 @@ export class CodexSwarmRunner {
           if (claim.state) {
             workerSummaries.push(formatWorkerSummary(claim.state));
           }
+          continue;
+        }
+
+        const effectiveRunId = claim.runId || claim.state?.runId || runId;
+
+        // B3: If stop was already requested during/before lease claim, abort immediately without launching Codex!
+        if (
+          claim.stopRequested ||
+          isStopRequestedForRun(claim.state, effectiveRunId, claimStartedAtMs)
+        ) {
+          const cancelledState = this.#finalizePrelaunchCancelled(
+            launchedPlan.id,
+            w.name,
+            { baseState: claim.state, worker: w },
+          );
+          workerSummaries.push(formatWorkerSummary(cancelledState));
           continue;
         }
 
@@ -1766,37 +2205,70 @@ export class CodexSwarmRunner {
 
           const prompt = buildInitialWorkerPrompt(launchedPlan, w, workspaceInfo);
           const nowIso = new Date().toISOString();
-          const initialEvents = [
-            {
-              ts: nowIso,
-              type: 'workspace',
-              text: workspaceInfo.note,
-            },
-          ];
+          let stoppedDuringPrep = false;
 
-          initialState = this.store.upsertWorkerState(launchedPlan.id, w.name, {
-            status: 'running',
-            model: w.model,
-            modelDisplayName: w.modelDisplayName || w.model,
-            reasoningEffort: w.reasoningEffort,
-            serviceTier: w.serviceTier || 'default',
-            sandbox: w.sandbox || 'workspace-write',
-            workspace: w.workspace || 'share',
-            workingDirectory: workspaceInfo.workingDirectory,
-            worktreePath: workspaceInfo.worktreePath,
-            branch: workspaceInfo.branch,
-            repoRoot: workspaceInfo.repoRoot,
-            ownerInstanceId: this.ownerInstanceId,
-            ownerPid: process.pid,
-            heartbeatAt: nowIso,
-            stopRequestedAt: null,
-            stopRequestedBy: null,
-            currentActivity: 'Starting Codex thread...',
-            lastMessage: '',
-            finishedAt: null,
-            error: null,
-            recentEvents: initialEvents,
-          });
+          initialState = this.#updateWorkerStateLocked(
+            launchedPlan.id,
+            w.name,
+            (current) => {
+              if (isStopRequestedForRun(current, effectiveRunId, claimStartedAtMs)) {
+                stoppedDuringPrep = true;
+                return null;
+              }
+              const nextRev =
+                (Number.isInteger(current?.timelineRev) ? current.timelineRev : 0) + 1;
+              const initialEvents = [
+                {
+                  ts: nowIso,
+                  updatedAt: nowIso,
+                  rev: nextRev,
+                  type: 'workspace',
+                  text: workspaceInfo.note,
+                },
+              ];
+              return {
+                status: 'running',
+                model: w.model,
+                modelDisplayName: w.modelDisplayName || w.model,
+                reasoningEffort: w.reasoningEffort,
+                serviceTier: w.serviceTier || 'default',
+                sandbox: w.sandbox || 'workspace-write',
+                workspace: w.workspace || 'share',
+                workingDirectory: workspaceInfo.workingDirectory,
+                worktreePath: workspaceInfo.worktreePath,
+                branch: workspaceInfo.branch,
+                repoRoot: workspaceInfo.repoRoot,
+                ownerInstanceId: this.ownerInstanceId,
+                ownerPid: process.pid,
+                runId: effectiveRunId,
+                activeTurnId: effectiveRunId,
+                heartbeatAt: nowIso,
+                turnStartedAt: claimStartedIso,
+                lastDurationMs: null,
+                currentActivity: 'Starting Codex thread...',
+                lastMessage: '',
+                lastMessageItemId: null,
+                finishedAt: null,
+                error: null,
+                recentEvents: initialEvents,
+                timelineRev: nextRev,
+              };
+            },
+            { timeoutMs: 2000 },
+          );
+
+          if (
+            stoppedDuringPrep ||
+            isStopRequestedForRun(initialState, effectiveRunId, claimStartedAtMs)
+          ) {
+            const cancelledState = this.#finalizePrelaunchCancelled(
+              launchedPlan.id,
+              w.name,
+              { baseState: initialState, workspaceInfo, worker: w },
+            );
+            workerSummaries.push(formatWorkerSummary(cancelledState));
+            continue;
+          }
 
           this.#launchTurn({
             plan: launchedPlan,
@@ -1804,11 +2276,15 @@ export class CodexSwarmRunner {
             prompt,
             resumeThreadId: null,
             workingDirectory: workspaceInfo.workingDirectory,
+            runId: effectiveRunId,
+            claimStartedAtMs,
           });
         } catch (err) {
           const failNow = new Date().toISOString();
           const errMsg = err?.message || String(err);
-          const failedState = this.store.upsertWorkerState(launchedPlan.id, w.name, {
+          const fallbackFailed = {
+            planId: launchedPlan.id,
+            workerName: w.name,
             status: 'failed',
             model: w.model,
             modelDisplayName: w.modelDisplayName || w.model,
@@ -1823,23 +2299,69 @@ export class CodexSwarmRunner {
             ownerInstanceId: null,
             ownerPid: null,
             heartbeatAt: null,
+            runId: null,
+            activeTurnId: null,
+            stopRequestedAt: null,
+            stopRequestedBy: null,
+            stopRequestedRunId: null,
             currentActivity: `Failed: ${compactText(errMsg, 90)}`,
+            lastDurationMs: Math.max(0, Date.now() - claimStartedAtMs),
             finishedAt: failNow,
             error: errMsg,
             recentEvents: [
               {
                 ts: failNow,
+                updatedAt: failNow,
+                rev: 1,
                 type: 'error',
                 text: errMsg,
               },
             ],
-          });
+            timelineRev: 1,
+          };
+          let failedState = fallbackFailed;
+          try {
+            failedState = this.#updateWorkerStateLocked(
+              launchedPlan.id,
+              w.name,
+              (current) => {
+                const nextRev =
+                  (Number.isInteger(current?.timelineRev) ? current.timelineRev : 0) + 1;
+                return {
+                  ...fallbackFailed,
+                  recentEvents: [
+                    {
+                      ts: failNow,
+                      updatedAt: failNow,
+                      rev: nextRev,
+                      type: 'error',
+                      text: errMsg,
+                    },
+                  ],
+                  timelineRev: nextRev,
+                };
+              },
+              { timeoutMs: 2000, allowClearStop: true },
+            );
+          } catch (persistErr) {
+            const pErr = persistErr?.message || String(persistErr);
+            console.error(
+              `[codex-swarm] failed to persist start failure for ${launchedPlan.id}/${w.name}: ${pErr}`,
+            );
+            failedState = { ...fallbackFailed, persistError: pErr };
+            this.#rememberFailedPersistState(key, failedState);
+          }
           workerSummaries.push(formatWorkerSummary(failedState));
           continue;
         }
 
-        const currentState =
-          this.store.getWorkerState(launchedPlan.id, w.name) || initialState;
+        let currentState = initialState;
+        try {
+          currentState =
+            this.store.getWorkerState(launchedPlan.id, w.name) || initialState;
+        } catch {
+          // keep in-memory initialState on transient read failure
+        }
         workerSummaries.push(formatWorkerSummary(currentState));
       } finally {
         this.launchingWorkers.delete(key);
@@ -1880,14 +2402,21 @@ export class CodexSwarmRunner {
 
     this.launchingWorkers.add(key);
     try {
+      this.failedPersistStates.delete(key);
       let resolvedWorkingDirectory = '';
       let concreteEffort = worker.reasoningEffort;
+      const runId = generateRunId();
+      const claimStartedAtMs = Date.now();
+      const claimStartedIso = new Date(claimStartedAtMs).toISOString();
 
       const claim = this.store.claimWorkerLease(planId, workerName, {
         ownerInstanceId: this.ownerInstanceId,
         ownerPid: process.pid,
         leaseMs: this.leaseMs,
+        runId,
+        activeTurnId: runId,
         mode: 'resume',
+        nowMs: claimStartedAtMs,
         buildInitialState: (existing, leasePatch) => {
           const effectiveWorkspace = existing.workspace || worker.workspace || 'share';
           const requiresIsolatedWorktree = Boolean(
@@ -1953,21 +2482,29 @@ export class CodexSwarmRunner {
             reasoningEffort: existing.reasoningEffort || worker.reasoningEffort,
           });
 
-          const nowIso = leasePatch.heartbeatAt || new Date().toISOString();
+          const nowIso = leasePatch.heartbeatAt || claimStartedIso;
+          const nextRev =
+            (Number.isInteger(existing?.timelineRev) ? existing.timelineRev : 0) + 1;
           const recentEvents = Array.isArray(existing.recentEvents)
             ? existing.recentEvents.slice(-(MAX_RECENT_EVENTS - 1))
             : [];
           recentEvents.push({
             ts: nowIso,
+            updatedAt: nowIso,
+            rev: nextRev,
             type: 'followup',
             text: `Follow-up sent: ${compactText(message, 100)}`,
           });
 
           return {
-            stopRequestedAt: null,
-            stopRequestedBy: null,
+            runId,
+            activeTurnId: runId,
+            turnStartedAt: claimStartedIso,
+            lastDurationMs: null,
             currentActivity: 'Resuming thread...',
             lastMessage: '',
+            lastMessageItemId: null,
+            timelineRev: nextRev,
             recentEvents,
           };
         },
@@ -1997,6 +2534,19 @@ export class CodexSwarmRunner {
         throw err;
       }
 
+      const effectiveRunId = claim.runId || claim.state?.runId || runId;
+      if (
+        claim.stopRequested ||
+        isStopRequestedForRun(claim.state, effectiveRunId, claimStartedAtMs)
+      ) {
+        const cancelledState = this.#finalizePrelaunchCancelled(
+          planId,
+          workerName,
+          { baseState: claim.state, worker },
+        );
+        return formatWorkerSummary(cancelledState);
+      }
+
       const resumeThreadId = claim.state?.threadId || claim.previousState?.threadId;
       try {
         this.#launchTurn({
@@ -2005,34 +2555,68 @@ export class CodexSwarmRunner {
           prompt: String(message || ''),
           resumeThreadId,
           workingDirectory: resolvedWorkingDirectory,
+          runId: effectiveRunId,
+          claimStartedAtMs,
         });
       } catch (err) {
         const failNow = new Date().toISOString();
         const errMsg = err?.message || String(err);
-        this.store.upsertWorkerState(planId, workerName, {
-          status: 'failed',
-          ownerInstanceId: null,
-          ownerPid: null,
-          heartbeatAt: null,
-          currentActivity: `Failed: ${compactText(errMsg, 90)}`,
-          finishedAt: failNow,
-          error: errMsg,
-        });
+        try {
+          this.#updateWorkerStateLocked(
+            planId,
+            workerName,
+            (current) => ({
+              status: 'failed',
+              ownerInstanceId: null,
+              ownerPid: null,
+              heartbeatAt: null,
+              runId: null,
+              activeTurnId: null,
+              stopRequestedAt: null,
+              stopRequestedBy: null,
+              stopRequestedRunId: null,
+              currentActivity: `Failed: ${compactText(errMsg, 90)}`,
+              lastDurationMs: Math.max(0, Date.now() - claimStartedAtMs),
+              finishedAt: failNow,
+              error: errMsg,
+              timelineRev:
+                (Number.isInteger(current?.timelineRev) ? current.timelineRev : 0) + 1,
+            }),
+            { timeoutMs: 2000, allowClearStop: true },
+          );
+        } catch (persistErr) {
+          console.error(
+            `[codex-swarm] failed to persist resume failure for ${planId}/${workerName}: ${persistErr?.message || persistErr}`,
+          );
+        }
         throw err;
       }
 
-      return formatWorkerSummary(
-        this.store.getWorkerState(planId, workerName) || claim.state,
-      );
+      let currentState = claim.state;
+      try {
+        currentState = this.store.getWorkerState(planId, workerName) || claim.state;
+      } catch {
+        // fallback to claim.state
+      }
+      return formatWorkerSummary(currentState);
     } finally {
       this.launchingWorkers.delete(key);
     }
   }
 
-  #launchTurn({ plan, worker, prompt, resumeThreadId, workingDirectory }) {
+  #launchTurn({
+    plan,
+    worker,
+    prompt,
+    resumeThreadId,
+    workingDirectory,
+    runId = null,
+    claimStartedAtMs = Date.now(),
+  }) {
     const key = this.runKey(plan.id, worker.name);
     const controller = new AbortController();
     const startedAt = Date.now();
+    const effectiveRunId = runId || generateRunId();
 
     // Register runEntry BEFORE starting the async IIFE so even synchronous throws
     // inside buildCodexClient()/startThread() cleanly delete from activeRuns in finally.
@@ -2042,6 +2626,7 @@ export class CodexSwarmRunner {
       controller,
       promise: null,
       startedAt,
+      runId: effectiveRunId,
     };
     this.activeRuns.set(key, runEntry);
 
@@ -2050,28 +2635,49 @@ export class CodexSwarmRunner {
       let stopPollTimer = null;
       let deferredFlushTimer = null;
       let turnFinalized = false;
+      let settledEmitted = false;
+      let flushDirty = false;
+      let lastPersistError = null;
+      let lastPersistWarnAt = 0;
+
       const clearDeferredFlush = () => {
         if (deferredFlushTimer) {
           clearTimeout(deferredFlushTimer);
           deferredFlushTimer = null;
         }
       };
-      const turnStartedAtMs = startedAt;
+
+      const recordPersistError = (phase, err) => {
+        flushDirty = true;
+        const msg = err?.message || String(err);
+        lastPersistError = msg;
+        const now = Date.now();
+        if (now - lastPersistWarnAt >= 5000) {
+          lastPersistWarnAt = now;
+          console.error(
+            `[codex-swarm] worker state persistence failed (${phase}) for ${plan.id}/${worker.name}: ${msg}`,
+          );
+        }
+      };
+
       let remoteStopRequestedBy = null;
+      const triggerRemoteStop = (diskState) => {
+        if (controller.signal.aborted) return true;
+        remoteStopRequestedBy =
+          String(diskState?.stopRequestedBy || 'remote instance').trim() ||
+          'remote instance';
+        controller.abort(
+          new Error(`Stop requested by remote instance (${remoteStopRequestedBy})`),
+        );
+        return true;
+      };
+
       const checkRemoteStopRequest = () => {
         if (controller.signal.aborted) return true;
         try {
           const diskState = this.store.getWorkerState(plan.id, worker.name);
-          if (!diskState || !diskState.stopRequestedAt) return false;
-          const reqMs = Date.parse(diskState.stopRequestedAt);
-          if (Number.isFinite(reqMs) && reqMs >= turnStartedAtMs) {
-            remoteStopRequestedBy =
-              String(diskState.stopRequestedBy || 'remote instance').trim() ||
-              'remote instance';
-            controller.abort(
-              new Error(`Stop requested by remote instance (${remoteStopRequestedBy})`),
-            );
-            return true;
+          if (isStopRequestedForRun(diskState, effectiveRunId, claimStartedAtMs)) {
+            return triggerRemoteStop(diskState);
           }
         } catch {
           // ignore transient read error while polling stop flag
@@ -2080,38 +2686,30 @@ export class CodexSwarmRunner {
       };
 
       try {
-        heartbeatTimer = setInterval(() => {
-          if (this.activeRuns.get(key) !== runEntry) return;
-          if (checkRemoteStopRequest()) return;
-          try {
-            this.store.upsertWorkerState(plan.id, worker.name, {
-              ownerInstanceId: this.ownerInstanceId,
-              ownerPid: process.pid,
-              heartbeatAt: new Date().toISOString(),
-            });
-          } catch {
-            // ignore transient heartbeat flush error
-          }
-        }, this.heartbeatIntervalMs);
-        if (typeof heartbeatTimer.unref === 'function') {
-          heartbeatTimer.unref();
+        let existing = {};
+        try {
+          existing = this.store.getWorkerState(plan.id, worker.name) || {};
+        } catch (readErr) {
+          recordPersistError('initial_read', readErr);
+          existing = {};
         }
 
-        stopPollTimer = setInterval(() => {
-          if (this.activeRuns.get(key) !== runEntry) return;
-          checkRemoteStopRequest();
-        }, this.stopPollIntervalMs);
-        if (typeof stopPollTimer.unref === 'function') {
-          stopPollTimer.unref();
-        }
-
-        const existing = this.store.getWorkerState(plan.id, worker.name) || {};
         let threadId = resumeThreadId || existing.threadId || null;
         let turnResponse = '';
+        let lastMessageItemId = null;
         let turnUsage = null;
         let totalUsage = existing.totalUsage || emptyUsage();
         let turnError = null;
         let currentActivity = resumeThreadId ? 'Resuming thread...' : 'Starting Codex thread...';
+        let timelineRev =
+          Number.isInteger(existing.timelineRev) && existing.timelineRev >= 0
+            ? existing.timelineRev
+            : 0;
+        const nextTimelineRev = () => {
+          timelineRev += 1;
+          return timelineRev;
+        };
+
         const changedFilesSet = new Set(
           Array.isArray(existing.changedFiles) ? existing.changedFiles : [],
         );
@@ -2122,6 +2720,46 @@ export class CodexSwarmRunner {
         const turnItemEntries = new Map();
         const turnErrorEntries = new Map();
         let lastFlushAt = 0;
+
+        const evictOrphanedMapEntries = (removedTurn, removedRecent) => {
+          if (removedTurn.length === 0 && removedRecent.length === 0) return;
+          const turnSet = removedTurn.length ? new Set(removedTurn) : null;
+          const recentSet = removedRecent.length ? new Set(removedRecent) : null;
+          for (const [id, pair] of turnItemEntries.entries()) {
+            if (turnSet && pair.turnEntry && turnSet.has(pair.turnEntry)) {
+              pair.turnEntry = null;
+            }
+            if (recentSet && pair.recentEntry && recentSet.has(pair.recentEntry)) {
+              pair.recentEntry = null;
+            }
+            if (!pair.turnEntry && !pair.recentEntry) {
+              turnItemEntries.delete(id);
+            }
+          }
+          if (recentSet) {
+            for (const [errNorm, ref] of turnErrorEntries.entries()) {
+              if (recentSet.has(ref)) {
+                turnErrorEntries.delete(errNorm);
+              }
+            }
+          }
+        };
+
+        const pushTurnAndTrim = (entry) => {
+          turnEvents.push(entry);
+          if (turnEvents.length > MAX_TURN_EVENTS) {
+            return turnEvents.splice(0, turnEvents.length - MAX_TURN_EVENTS);
+          }
+          return [];
+        };
+
+        const pushRecentAndTrim = (entry) => {
+          recentEvents.push(entry);
+          if (recentEvents.length > MAX_RECENT_EVENTS) {
+            return recentEvents.splice(0, recentEvents.length - MAX_RECENT_EVENTS);
+          }
+          return [];
+        };
 
         const pushEvent = (typeOrSummary, textArg, itemIdArg) => {
           const isSummaryObj =
@@ -2158,24 +2796,29 @@ export class CodexSwarmRunner {
           }
 
           const nowIso = new Date().toISOString();
+          const rev = nextTimelineRev();
+
           if (fields.itemId) {
             const existingPair = turnItemEntries.get(fields.itemId);
             if (existingPair) {
+              let removedTurn = [];
+              let removedRecent = [];
+
               if (existingPair.turnEntry && turnEvents.includes(existingPair.turnEntry)) {
                 updateEventEntryInPlace(existingPair.turnEntry, fields, nowIso, {
                   completed,
                   hasOutputField,
+                  rev,
                 });
               } else {
                 const newTurnEntry = {
                   ts: nowIso,
+                  updatedAt: nowIso,
+                  rev,
                   ...(completed ? { completedAt: nowIso } : {}),
                   ...fields,
                 };
-                turnEvents.push(newTurnEntry);
-                if (turnEvents.length > MAX_TURN_EVENTS) {
-                  turnEvents.splice(0, turnEvents.length - MAX_TURN_EVENTS);
-                }
+                removedTurn = pushTurnAndTrim(newTurnEntry);
                 existingPair.turnEntry = newTurnEntry;
               }
 
@@ -2186,85 +2829,173 @@ export class CodexSwarmRunner {
                 updateEventEntryInPlace(existingPair.recentEntry, fields, nowIso, {
                   completed,
                   hasOutputField,
+                  rev,
                 });
               } else {
                 const newRecentEntry = {
                   ts: nowIso,
+                  updatedAt: nowIso,
+                  rev,
                   ...(completed ? { completedAt: nowIso } : {}),
                   ...fields,
                 };
-                recentEvents.push(newRecentEntry);
-                if (recentEvents.length > MAX_RECENT_EVENTS) {
-                  recentEvents.splice(0, recentEvents.length - MAX_RECENT_EVENTS);
-                }
+                removedRecent = pushRecentAndTrim(newRecentEntry);
                 existingPair.recentEntry = newRecentEntry;
               }
+
+              evictOrphanedMapEntries(removedTurn, removedRecent);
               return;
             }
           }
 
           const baseEntry = {
             ts: nowIso,
+            updatedAt: nowIso,
+            rev,
             ...(completed ? { completedAt: nowIso } : {}),
             ...fields,
           };
           const turnEntry = { ...baseEntry };
           const recentEntry = { ...baseEntry };
-          turnEvents.push(turnEntry);
-          if (turnEvents.length > MAX_TURN_EVENTS) {
-            turnEvents.splice(0, turnEvents.length - MAX_TURN_EVENTS);
-          }
-          recentEvents.push(recentEntry);
-          if (recentEvents.length > MAX_RECENT_EVENTS) {
-            recentEvents.splice(0, recentEvents.length - MAX_RECENT_EVENTS);
-          }
+          const removedTurn = pushTurnAndTrim(turnEntry);
+          const removedRecent = pushRecentAndTrim(recentEntry);
           if (fields.itemId) {
             turnItemEntries.set(fields.itemId, { turnEntry, recentEntry });
           }
           if (errorNorm) {
             turnErrorEntries.set(errorNorm, recentEntry);
           }
+          evictOrphanedMapEntries(removedTurn, removedRecent);
+        };
+
+        const scheduleDeferredFlush = (delayMs) => {
+          if (deferredFlushTimer || turnFinalized || controller.signal.aborted) {
+            return;
+          }
+          deferredFlushTimer = setTimeout(() => {
+            deferredFlushTimer = null;
+            try {
+              flushProgress(true);
+            } catch (err) {
+              recordPersistError('deferred_flush_timer', err);
+            }
+          }, Math.max(25, delayMs));
+          if (typeof deferredFlushTimer.unref === 'function') {
+            deferredFlushTimer.unref();
+          }
         };
 
         const flushProgress = (force = false) => {
-          if (turnFinalized || controller.signal.aborted || checkRemoteStopRequest()) {
-            clearDeferredFlush();
-            return;
-          }
-          const now = Date.now();
-          const elapsed = now - lastFlushAt;
-          if (!force && elapsed < DISK_FLUSH_THROTTLE_MS) {
-            if (!deferredFlushTimer) {
-              deferredFlushTimer = setTimeout(() => {
-                deferredFlushTimer = null;
-                flushProgress(true);
-              }, Math.max(25, DISK_FLUSH_THROTTLE_MS - elapsed));
-              if (typeof deferredFlushTimer.unref === 'function') {
-                deferredFlushTimer.unref();
-              }
+          try {
+            if (turnFinalized || controller.signal.aborted || checkRemoteStopRequest()) {
+              clearDeferredFlush();
+              return;
             }
-            return;
+            const now = Date.now();
+            const elapsed = now - lastFlushAt;
+            if (!force && elapsed < DISK_FLUSH_THROTTLE_MS) {
+              scheduleDeferredFlush(DISK_FLUSH_THROTTLE_MS - elapsed);
+              return;
+            }
+            clearDeferredFlush();
+            lastFlushAt = now;
+            const boundedRecent = trimEventsToByteBudget(
+              recentEvents.slice(-MAX_RECENT_EVENTS),
+              MAX_TURN_EVENTS_PAYLOAD_BYTES,
+            );
+            let sawRemoteStop = false;
+            this.#updateWorkerStateLocked(
+              plan.id,
+              worker.name,
+              (current) => {
+                if (isStopRequestedForRun(current, effectiveRunId, claimStartedAtMs)) {
+                  sawRemoteStop = true;
+                  triggerRemoteStop(current);
+                  return null;
+                }
+                const nextRev = Math.max(
+                  timelineRev,
+                  Number.isInteger(current?.timelineRev) ? current.timelineRev : 0,
+                );
+                timelineRev = nextRev;
+                return {
+                  status: 'running',
+                  ownerInstanceId: this.ownerInstanceId,
+                  ownerPid: process.pid,
+                  runId: effectiveRunId,
+                  activeTurnId: effectiveRunId,
+                  heartbeatAt: new Date(now).toISOString(),
+                  threadId,
+                  currentActivity,
+                  lastMessage: turnResponse,
+                  lastMessageItemId,
+                  lastDurationMs: null,
+                  changedFiles: [...changedFilesSet],
+                  usage: turnUsage,
+                  totalUsage,
+                  recentEvents: boundedRecent,
+                  timelineRev: nextRev,
+                };
+              },
+              { timeoutMs: 500 },
+            );
+            if (!sawRemoteStop) {
+              flushDirty = false;
+              lastPersistError = null;
+            }
+          } catch (err) {
+            recordPersistError('flush_progress', err);
+            if (!turnFinalized && !controller.signal.aborted) {
+              scheduleDeferredFlush(Math.max(DISK_FLUSH_THROTTLE_MS, 1000));
+            }
           }
-          clearDeferredFlush();
-          lastFlushAt = now;
-          const boundedRecent = trimEventsToByteBudget(
-            recentEvents.slice(-MAX_RECENT_EVENTS),
-            MAX_TURN_EVENTS_PAYLOAD_BYTES,
-          );
-          this.store.upsertWorkerState(plan.id, worker.name, {
-            status: 'running',
-            ownerInstanceId: this.ownerInstanceId,
-            ownerPid: process.pid,
-            heartbeatAt: new Date(now).toISOString(),
-            threadId,
-            currentActivity,
-            lastMessage: turnResponse,
-            changedFiles: [...changedFilesSet],
-            usage: turnUsage,
-            totalUsage,
-            recentEvents: boundedRecent,
-          });
         };
+
+        heartbeatTimer = setInterval(() => {
+          try {
+            if (this.activeRuns.get(key) !== runEntry || turnFinalized) return;
+            if (checkRemoteStopRequest()) return;
+            if (flushDirty) {
+              flushProgress(true);
+              return;
+            }
+            this.#updateWorkerStateLocked(
+              plan.id,
+              worker.name,
+              (current) => {
+                if (isStopRequestedForRun(current, effectiveRunId, claimStartedAtMs)) {
+                  triggerRemoteStop(current);
+                  return null;
+                }
+                return {
+                  ownerInstanceId: this.ownerInstanceId,
+                  ownerPid: process.pid,
+                  runId: effectiveRunId,
+                  activeTurnId: effectiveRunId,
+                  heartbeatAt: new Date().toISOString(),
+                };
+              },
+              { timeoutMs: 500 },
+            );
+          } catch (err) {
+            recordPersistError('heartbeat', err);
+          }
+        }, this.heartbeatIntervalMs);
+        if (typeof heartbeatTimer.unref === 'function') {
+          heartbeatTimer.unref();
+        }
+
+        stopPollTimer = setInterval(() => {
+          try {
+            if (this.activeRuns.get(key) !== runEntry || turnFinalized) return;
+            checkRemoteStopRequest();
+          } catch {
+            // never throw from interval callback
+          }
+        }, this.stopPollIntervalMs);
+        if (typeof stopPollTimer.unref === 'function') {
+          stopPollTimer.unref();
+        }
 
         try {
           checkRemoteStopRequest();
@@ -2325,6 +3056,8 @@ export class CodexSwarmRunner {
               if (summary.activity) currentActivity = summary.activity;
               if (summary.agentMessage !== undefined && summary.agentMessage) {
                 turnResponse = summary.agentMessage;
+                lastMessageItemId = summary.itemId || null;
+                nextTimelineRev();
               }
               if (Array.isArray(summary.files)) {
                 for (const f of summary.files) changedFilesSet.add(f);
@@ -2419,23 +3152,25 @@ export class CodexSwarmRunner {
         turnFinalized = true;
         clearDeferredFlush();
         const completedAt = new Date().toISOString();
-        const persistFinalState = () => {
-          const latest = this.store.getWorkerState(plan.id, worker.name) || {};
-          const turns = Array.isArray(latest.turns) ? [...latest.turns] : [];
-          const archivedTurnEvents = trimEventsToByteBudget(
-            turnEvents.slice(-MAX_TURN_EVENTS),
-            MAX_TURN_EVENTS_PAYLOAD_BYTES,
-          );
-          const boundedRecentEvents = trimEventsToByteBudget(
-            recentEvents.slice(-MAX_RECENT_EVENTS),
-            MAX_TURN_EVENTS_PAYLOAD_BYTES,
-          );
+        const archivedTurnEvents = trimEventsToByteBudget(
+          turnEvents.slice(-MAX_TURN_EVENTS),
+          MAX_TURN_EVENTS_PAYLOAD_BYTES,
+        );
+        const boundedRecentEvents = trimEventsToByteBudget(
+          recentEvents.slice(-MAX_RECENT_EVENTS),
+          MAX_TURN_EVENTS_PAYLOAD_BYTES,
+        );
+        const finalRev = nextTimelineRev();
+
+        const buildFinalPatch = (latest) => {
+          const turns = Array.isArray(latest?.turns) ? [...latest.turns] : [];
           turns.push({
             turnIndex: turns.length + 1,
             ts: new Date(startedAt).toISOString(),
             resumed: Boolean(resumeThreadId),
             prompt: truncateTurnText(prompt, MAX_TURN_TEXT_CHARS),
             response: truncateTurnText(turnResponse, MAX_TURN_TEXT_CHARS),
+            finalItemId: lastMessageItemId,
             promptPreview: compactText(prompt, 120),
             durationMs,
             ok: finalStatus === 'completed',
@@ -2446,17 +3181,24 @@ export class CodexSwarmRunner {
             completedAt,
             events: archivedTurnEvents,
           });
-
-          return this.store.upsertWorkerState(plan.id, worker.name, {
+          const mergedRev = Math.max(
+            finalRev,
+            (Number.isInteger(latest?.timelineRev) ? latest.timelineRev : 0) + 1,
+          );
+          return {
             status: finalStatus,
             ownerInstanceId: null,
             ownerPid: null,
             heartbeatAt: null,
+            runId: null,
+            activeTurnId: null,
             stopRequestedAt: null,
             stopRequestedBy: null,
+            stopRequestedRunId: null,
             threadId,
             currentActivity: finalActivity,
             lastMessage: turnResponse,
+            lastMessageItemId,
             changedFiles: [...changedFilesSet],
             usage: turnUsage,
             totalUsage,
@@ -2464,36 +3206,116 @@ export class CodexSwarmRunner {
             lastDurationMs: durationMs,
             finishedAt: completedAt,
             recentEvents: boundedRecentEvents,
+            timelineRev: mergedRev,
             error: aborted ? null : turnError,
-          });
+          };
         };
 
         let finalState;
         try {
-          finalState = this.store.withWorkerLeaseLock(
+          finalState = this.#updateWorkerStateLocked(
             plan.id,
             worker.name,
-            persistFinalState,
-            { timeoutMs: 2000 },
+            (latest) => buildFinalPatch(latest || existing),
+            { timeoutMs: 2000, allowClearStop: true },
           );
-        } catch (lockErr) {
-          if (lockErr && lockErr.code === 'FILE_LOCK_TIMEOUT') {
-            finalState = persistFinalState();
+          this.failedPersistStates.delete(key);
+        } catch (persistErr) {
+          // B1: Never crash on ENOSPC/EIO/lock failure during terminal persistence!
+          if (persistErr && persistErr.code === 'FILE_LOCK_TIMEOUT') {
+            try {
+              const latest = this.store.getWorkerState(plan.id, worker.name) || existing;
+              finalState = this.store.upsertWorkerState(
+                plan.id,
+                worker.name,
+                buildFinalPatch(latest),
+              );
+              this.failedPersistStates.delete(key);
+            } catch (fallbackErr) {
+              recordPersistError('terminal_persist_fallback', fallbackErr);
+              const errMsg = fallbackErr?.message || String(fallbackErr);
+              finalState = {
+                ...existing,
+                planId: plan.id,
+                workerName: worker.name,
+                ...buildFinalPatch(existing),
+                persistError: errMsg,
+                persistErrorCode: fallbackErr?.code || 'PERSIST_FAILED',
+                updatedAt: completedAt,
+              };
+              this.#rememberFailedPersistState(key, finalState);
+            }
           } else {
-            throw lockErr;
+            recordPersistError('terminal_persist', persistErr);
+            const errMsg = persistErr?.message || String(persistErr);
+            finalState = {
+              ...existing,
+              planId: plan.id,
+              workerName: worker.name,
+              ...buildFinalPatch(existing),
+              persistError: errMsg,
+              persistErrorCode: persistErr?.code || 'PERSIST_FAILED',
+              updatedAt: completedAt,
+            };
+            this.#rememberFailedPersistState(key, finalState);
           }
         }
 
         if (this.activeRuns.get(key) === runEntry) {
           this.activeRuns.delete(key);
         }
+        settledEmitted = true;
         this.events.emit('worker:settled', {
           planId: plan.id,
           workerName: worker.name,
           status: finalStatus,
           state: finalState,
+          ...(finalState?.persistError
+            ? { persistError: finalState.persistError }
+            : {}),
         });
         return finalState;
+      } catch (unexpectedErr) {
+        // B1: Belt-and-suspenders catch so detached async task NEVER produces unhandledRejection
+        const errMsg = unexpectedErr?.message || String(unexpectedErr);
+        recordPersistError('unexpected_turn_error', unexpectedErr);
+        const fallbackNow = new Date().toISOString();
+        const fallbackState = {
+          planId: plan.id,
+          workerName: worker.name,
+          status: 'failed',
+          model: worker.model,
+          modelDisplayName: worker.modelDisplayName || worker.model,
+          reasoningEffort: worker.reasoningEffort,
+          ownerInstanceId: null,
+          ownerPid: null,
+          heartbeatAt: null,
+          runId: null,
+          currentActivity: `Failed: ${compactText(errMsg, 90)}`,
+          error: errMsg,
+          persistError: lastPersistError || errMsg,
+          finishedAt: fallbackNow,
+          updatedAt: fallbackNow,
+        };
+        this.#rememberFailedPersistState(key, fallbackState);
+        if (this.activeRuns.get(key) === runEntry) {
+          this.activeRuns.delete(key);
+        }
+        if (!settledEmitted) {
+          settledEmitted = true;
+          try {
+            this.events.emit('worker:settled', {
+              planId: plan.id,
+              workerName: worker.name,
+              status: 'failed',
+              state: fallbackState,
+              persistError: fallbackState.persistError,
+            });
+          } catch {
+            // ignore listener errors
+          }
+        }
+        return fallbackState;
       } finally {
         turnFinalized = true;
         clearDeferredFlush();
@@ -2511,11 +3333,22 @@ export class CodexSwarmRunner {
       }
     })();
 
+    // B1: Attach rejection guard on detached background promise
+    promise.catch((err) => {
+      console.error(
+        `[codex-swarm] detached worker turn promise rejected for ${plan.id}/${worker.name}: ${err?.message || err}`,
+      );
+    });
     runEntry.promise = promise;
   }
 
   #recoverExpiredDeadRemoteWorkers(planId, localActiveSet = new Set()) {
-    const states = this.store.listWorkerStates(planId);
+    let states = [];
+    try {
+      states = this.store.listWorkerStates(planId);
+    } catch {
+      return [];
+    }
     const recovered = [];
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -2527,46 +3360,54 @@ export class CodexSwarmRunner {
       if (!quickSt.ownerPid || isProcessAlive(quickSt.ownerPid)) continue;
 
       try {
-        const didRecover = this.store.withWorkerLeaseLock(
+        let didRecover = false;
+        this.#updateWorkerStateLocked(
           planId,
           quickSt.workerName,
-          () => {
-            const st = this.store.getWorkerState(planId, quickSt.workerName);
+          (st) => {
             if (!st || (st.status !== 'running' && st.status !== 'stopping')) {
-              return false;
+              return null;
             }
             if (isWorkerLeaseAlive(st, { leaseMs: this.leaseMs, nowMs: Date.now() })) {
-              return false;
+              return null;
             }
             if (!st.ownerPid || isProcessAlive(st.ownerPid)) {
-              return false;
+              return null;
             }
+            didRecover = true;
+            const nextRev =
+              (Number.isInteger(st.timelineRev) ? st.timelineRev : 0) + 1;
             const recentEvents = Array.isArray(st.recentEvents)
               ? st.recentEvents.slice(-(MAX_RECENT_EVENTS - 1))
               : [];
             recentEvents.push({
               ts: nowIso,
+              updatedAt: nowIso,
+              rev: nextRev,
               type: 'interrupted',
               text: `Worker lease expired and owner process (pid ${st.ownerPid}) is no longer running`,
             });
-            this.store.upsertWorkerState(planId, quickSt.workerName, {
+            return {
               status: 'interrupted',
               ownerInstanceId: null,
               ownerPid: null,
               heartbeatAt: null,
+              runId: null,
+              activeTurnId: null,
               stopRequestedAt: null,
               stopRequestedBy: null,
+              stopRequestedRunId: null,
               currentActivity: 'Interrupted (owner process exited)',
               error:
                 st.error ||
                 `Worker interrupted after remote owner process (pid ${st.ownerPid}) exited unexpectedly (resume via codex_worker_send if threadId exists).`,
               recentEvents,
+              timelineRev: nextRev,
               finishedAt: st.finishedAt || nowIso,
               interruptedAt: nowIso,
-            });
-            return true;
+            };
           },
-          { timeoutMs: 500 },
+          { timeoutMs: 500, allowClearStop: true },
         );
         if (didRecover) {
           recovered.push(quickSt.workerName);
@@ -2575,15 +3416,18 @@ export class CodexSwarmRunner {
         if (err && err.code === 'FILE_LOCK_TIMEOUT') {
           continue;
         }
-        throw err;
+        console.error(
+          `[codex-swarm] failed to recover expired remote worker ${planId}/${quickSt.workerName}: ${err?.message || err}`,
+        );
       }
     }
     return recovered;
   }
 
   /**
-   * Event-driven wait (ZERO polling/sleep): returns immediately when ANY currently-running
-   * worker in planId finishes/fails/cancels, when no workers are running, or on timeoutSec (max 45s).
+   * Event-driven wait (with 250ms remote-owner short poll): returns immediately when ANY
+   * currently-running worker in planId finishes/fails/cancels, when no workers are running,
+   * or on timeoutSec (max 45s).
    */
   async waitForPlan(planId, { timeoutSec = DEFAULT_WAIT_TIMEOUT_SEC } = {}) {
     const plan = this.store.getPlan(planId);
@@ -2608,11 +3452,45 @@ export class CodexSwarmRunner {
             Boolean(st.ownerPid && isProcessAlive(st.ownerPid))),
       );
 
+    const mergeFailedPersistOverlays = (diskStates, targetPlan) => {
+      const byName = new Map();
+      for (const st of diskStates) {
+        if (st?.workerName) byName.set(st.workerName, st);
+      }
+      for (const w of targetPlan.workers || []) {
+        const key = this.runKey(targetPlan.id, w.name);
+        const fallback = this.failedPersistStates.get(key);
+        if (!fallback) continue;
+        const disk = byName.get(w.name);
+        if (
+          !disk ||
+          disk.status === 'running' ||
+          disk.status === 'stopping' ||
+          disk.status === 'pending'
+        ) {
+          byName.set(w.name, fallback);
+        }
+      }
+      return [...byName.values()];
+    };
+
     const buildSnapshot = ({ timedOut, triggeredBy, triggeredStatus }) => {
-      const currentPlan = this.store.getPlan(planId) || plan;
+      let currentPlan = plan;
+      let diskStates = [];
+      let readError = null;
+      try {
+        currentPlan = this.store.getPlan(planId) || plan;
+      } catch (err) {
+        readError = err?.message || String(err);
+      }
+      try {
+        diskStates = this.store.listWorkerStates(planId);
+      } catch (err) {
+        readError = readError || err?.message || String(err);
+      }
+      const states = mergeFailedPersistOverlays(diskStates, currentPlan);
       const localActive = this.getActiveWorkerNames(planId);
       const localActiveSet = new Set(localActive);
-      const states = this.store.listWorkerStates(planId);
       const remoteLive = getRemoteLiveStates(states, localActiveSet);
       const activeWorkers = [
         ...localActive,
@@ -2659,6 +3537,7 @@ export class CodexSwarmRunner {
         triggeredStatus,
         activeWorkers,
         workers: ordered,
+        ...(readError ? { persistError: readError } : {}),
       };
     };
 
@@ -2668,8 +3547,14 @@ export class CodexSwarmRunner {
       planId,
       initialLocalSet,
     );
+    let initialDiskStates = [];
+    try {
+      initialDiskStates = this.store.listWorkerStates(planId);
+    } catch {
+      initialDiskStates = [];
+    }
     const initialRemote = getRemoteLiveStates(
-      this.store.listWorkerStates(planId),
+      mergeFailedPersistOverlays(initialDiskStates, plan),
       initialLocalSet,
     );
     const trackedRemote = new Set(initialRemote.map((st) => st.workerName));
@@ -2693,7 +3578,22 @@ export class CodexSwarmRunner {
         if (timer) clearTimeout(timer);
         if (pollTimer) clearInterval(pollTimer);
         this.events.off('worker:settled', onSettled);
-        resolve(buildSnapshot(payload));
+        try {
+          resolve(buildSnapshot(payload));
+        } catch (err) {
+          resolve({
+            planId: plan.id,
+            planStatus: plan.status,
+            swarmTitle: plan.swarmTitle,
+            settled: false,
+            timedOut: Boolean(payload?.timedOut),
+            triggeredBy: payload?.triggeredBy || null,
+            triggeredStatus: payload?.triggeredStatus || null,
+            activeWorkers: this.getActiveWorkerNames(planId),
+            workers: [],
+            persistError: err?.message || String(err),
+          });
+        }
       };
 
       const onSettled = (ev) => {
@@ -2717,35 +3617,12 @@ export class CodexSwarmRunner {
       if (trackedRemote.size > 0) {
         const pollRemote = () => {
           if (finished) return;
-          const states = this.store.listWorkerStates(planId);
-          const byName = new Map(states.map((st) => [st.workerName, st]));
-          for (const workerName of [...trackedRemote]) {
-            const st = byName.get(workerName);
-            if (!st) {
-              trackedRemote.delete(workerName);
-              finish({
-                timedOut: false,
-                triggeredBy: workerName,
-                triggeredStatus: 'cancelled',
-              });
-              return;
-            }
-            if (st.status !== 'running' && st.status !== 'stopping') {
-              trackedRemote.delete(workerName);
-              finish({
-                timedOut: false,
-                triggeredBy: workerName,
-                triggeredStatus: st.status,
-              });
-              return;
-            }
-            if (!isWorkerLeaseAlive(st, { leaseMs: this.leaseMs })) {
-              const recovered = this.#recoverExpiredDeadRemoteWorkers(
-                planId,
-                new Set(this.getActiveWorkerNames(planId)),
-              );
-              const after = this.store.getWorkerState(planId, workerName);
-              if (!after) {
+          try {
+            const states = this.store.listWorkerStates(planId);
+            const byName = new Map(states.map((st) => [st.workerName, st]));
+            for (const workerName of [...trackedRemote]) {
+              const st = byName.get(workerName);
+              if (!st) {
                 trackedRemote.delete(workerName);
                 finish({
                   timedOut: false,
@@ -2754,24 +3631,35 @@ export class CodexSwarmRunner {
                 });
                 return;
               }
-              if (
-                recovered.includes(workerName) ||
-                (after.status !== 'running' && after.status !== 'stopping')
-              ) {
+              if (st.status !== 'running' && st.status !== 'stopping') {
                 trackedRemote.delete(workerName);
                 finish({
                   timedOut: false,
                   triggeredBy: workerName,
-                  triggeredStatus: after.status,
+                  triggeredStatus: st.status,
                 });
                 return;
               }
-              if (!after.ownerPid) {
-                trackedRemote.delete(workerName);
+              if (!isWorkerLeaseAlive(st, { leaseMs: this.leaseMs })) {
+                const recovered = this.#recoverExpiredDeadRemoteWorkers(
+                  planId,
+                  new Set(this.getActiveWorkerNames(planId)),
+                );
+                const after = this.store.getWorkerState(planId, workerName);
+                if (!after) {
+                  trackedRemote.delete(workerName);
+                  finish({
+                    timedOut: false,
+                    triggeredBy: workerName,
+                    triggeredStatus: 'cancelled',
+                  });
+                  return;
+                }
                 if (
-                  this.getActiveWorkerNames(planId).length === 0 &&
-                  trackedRemote.size === 0
+                  recovered.includes(workerName) ||
+                  (after.status !== 'running' && after.status !== 'stopping')
                 ) {
+                  trackedRemote.delete(workerName);
                   finish({
                     timedOut: false,
                     triggeredBy: workerName,
@@ -2779,8 +3667,26 @@ export class CodexSwarmRunner {
                   });
                   return;
                 }
+                if (!after.ownerPid) {
+                  trackedRemote.delete(workerName);
+                  if (
+                    this.getActiveWorkerNames(planId).length === 0 &&
+                    trackedRemote.size === 0
+                  ) {
+                    finish({
+                      timedOut: false,
+                      triggeredBy: workerName,
+                      triggeredStatus: after.status,
+                    });
+                    return;
+                  }
+                }
               }
             }
+          } catch (err) {
+            console.error(
+              `[codex-swarm] transient error during remote wait poll for ${planId}: ${err?.message || err}`,
+            );
           }
         };
         pollTimer = setInterval(pollRemote, 250);
@@ -2877,21 +3783,26 @@ export class CodexSwarmRunner {
         if (ownedRemotely) {
           wasRunning = true;
           const reqNowIso = new Date().toISOString();
-          st = this.store.withWorkerLeaseLock(plan.id, w.name, () => {
-            const fresh = this.store.getWorkerState(plan.id, w.name);
-            if (!fresh || isTerminalStatus(fresh.status)) {
-              return fresh;
-            }
-            if (!isOwnedRemotely(fresh)) {
-              return fresh;
-            }
-            return this.store.upsertWorkerState(plan.id, w.name, {
-              status: 'stopping',
-              stopRequestedAt: reqNowIso,
-              stopRequestedBy: this.ownerInstanceId,
-              currentActivity: 'Stop requested (waiting for remote instance)...',
-            });
-          });
+          st = this.#updateWorkerStateLocked(
+            plan.id,
+            w.name,
+            (fresh) => {
+              if (!fresh || isTerminalStatus(fresh.status)) {
+                return null;
+              }
+              if (!isOwnedRemotely(fresh)) {
+                return null;
+              }
+              return {
+                status: 'stopping',
+                stopRequestedAt: reqNowIso,
+                stopRequestedBy: this.ownerInstanceId,
+                stopRequestedRunId: fresh.runId || fresh.activeTurnId || null,
+                currentActivity: 'Stop requested (waiting for remote instance)...',
+              };
+            },
+            { timeoutMs: 2000 },
+          );
 
           if (st && !isTerminalStatus(st.status)) {
             const deadline = Date.now() + waitMs;
@@ -2916,29 +3827,63 @@ export class CodexSwarmRunner {
 
         if (timedOut || ownedRemotely) {
           timedOut = true;
-          if (st && st.status !== 'stopping') {
-            st = this.store.upsertWorkerState(plan.id, w.name, {
-              status: 'stopping',
-              currentActivity: ownedRemotely
-                ? 'Stop requested (waiting for remote instance)...'
-                : 'Stopping (waiting for process exit)...',
-            });
+          st = this.#updateWorkerStateLocked(
+            plan.id,
+            w.name,
+            (fresh) => {
+              if (!fresh || isTerminalStatus(fresh.status) || fresh.status === 'stopping') {
+                return null;
+              }
+              return {
+                status: 'stopping',
+                currentActivity: ownedRemotely
+                  ? 'Stop requested (waiting for remote instance)...'
+                  : 'Stopping (waiting for process exit)...',
+              };
+            },
+            { timeoutMs: 2000 },
+          );
+          if (st && isTerminalStatus(st.status)) {
+            timedOut = false;
+            ownedRemotely = false;
           }
         } else if (
           st &&
           (st.status === 'running' || st.status === 'pending' || st.status === 'stopping')
         ) {
-          st = this.store.upsertWorkerState(plan.id, w.name, {
-            status: 'cancelled',
-            ownerInstanceId: null,
-            ownerPid: null,
-            heartbeatAt: null,
-            stopRequestedAt: null,
-            stopRequestedBy: null,
-            currentActivity: 'Stopped by user',
-            finishedAt: st.finishedAt || new Date().toISOString(),
-            error: null,
-          });
+          st = this.#updateWorkerStateLocked(
+            plan.id,
+            w.name,
+            (fresh) => {
+              if (!fresh || isTerminalStatus(fresh.status)) {
+                return null;
+              }
+              if (
+                fresh.status !== 'running' &&
+                fresh.status !== 'pending' &&
+                fresh.status !== 'stopping'
+              ) {
+                return null;
+              }
+              return {
+                status: 'cancelled',
+                ownerInstanceId: null,
+                ownerPid: null,
+                heartbeatAt: null,
+                runId: null,
+                activeTurnId: null,
+                stopRequestedAt: null,
+                stopRequestedBy: null,
+                stopRequestedRunId: null,
+                currentActivity: 'Stopped by user',
+                finishedAt: fresh.finishedAt || new Date().toISOString(),
+                error: null,
+                timelineRev:
+                  (Number.isInteger(fresh.timelineRev) ? fresh.timelineRev : 0) + 1,
+              };
+            },
+            { timeoutMs: 2000, allowClearStop: true },
+          );
         }
 
         let cleanupResult = null;
@@ -2964,11 +3909,16 @@ export class CodexSwarmRunner {
               force: Boolean(forceDirtyWorktrees),
             });
             if (cleanupResult.worktreeRemoved) {
-              st = this.store.upsertWorkerState(plan.id, w.name, {
-                worktreePath: null,
-                worktreeCleaned: true,
-                worktreeReclaimedAt: new Date().toISOString(),
-              });
+              st = this.#updateWorkerStateLocked(
+                plan.id,
+                w.name,
+                () => ({
+                  worktreePath: null,
+                  worktreeCleaned: true,
+                  worktreeReclaimedAt: new Date().toISOString(),
+                }),
+                { timeoutMs: 2000 },
+              );
             }
           } else if (wt.dirty && !forceDirtyWorktrees) {
             skippedDirtyWorktree = true;
@@ -2990,11 +3940,16 @@ export class CodexSwarmRunner {
               force: Boolean(forceDirtyWorktrees),
             });
             if (cleanupResult.worktreeRemoved) {
-              st = this.store.upsertWorkerState(plan.id, w.name, {
-                worktreePath: null,
-                worktreeCleaned: true,
-                worktreeReclaimedAt: new Date().toISOString(),
-              });
+              st = this.#updateWorkerStateLocked(
+                plan.id,
+                w.name,
+                () => ({
+                  worktreePath: null,
+                  worktreeCleaned: true,
+                  worktreeReclaimedAt: new Date().toISOString(),
+                }),
+                { timeoutMs: 2000 },
+              );
             }
           }
         }

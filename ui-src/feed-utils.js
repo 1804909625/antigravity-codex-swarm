@@ -97,12 +97,76 @@ export function stripShellWrapper(rawCmd) {
   return cmd.trim();
 }
 
+export const AGGREGATE_FEED_FILTER = '__all__';
+
+/**
+ * Resolve an aggregate or single-worker Feed filter against a plan's workers list.
+ * Supports `AGGREGATE_FEED_FILTER` (`'__all__'`), explicit `'worker:<name>'` (so a literal worker
+ * named `'all'` never collides with the aggregate view), and legacy plain worker names / `'all'`.
+ */
+export function resolveFeedTargetWorkers(workers = [], filter = AGGREGATE_FEED_FILTER) {
+  const list = Array.isArray(workers) ? workers : [];
+  if (!filter || filter === AGGREGATE_FEED_FILTER) {
+    return { isAggregate: true, activeWorker: null, targetWorkers: list };
+  }
+  if (typeof filter === 'string' && filter.startsWith('worker:')) {
+    const targetName = filter.slice('worker:'.length);
+    const found = list.find((w) => w && w.name === targetName) || null;
+    if (found) {
+      return { isAggregate: false, activeWorker: found, targetWorkers: [found] };
+    }
+    return { isAggregate: true, activeWorker: null, targetWorkers: list };
+  }
+  if (filter === 'all') {
+    return { isAggregate: true, activeWorker: null, targetWorkers: list };
+  }
+  const found = list.find((w) => w && w.name === filter) || null;
+  if (found) {
+    return { isAggregate: false, activeWorker: found, targetWorkers: [found] };
+  }
+  return { isAggregate: true, activeWorker: null, targetWorkers: list };
+}
+
+/**
+ * Safely stringify error payloads (strings, Error objects, plain JSON objects) without ever
+ * producing `[object Object]`.
+ */
+function stringifyErrorValue(val, fallback = '') {
+  if (val === null || val === undefined) return fallback;
+  if (typeof val === 'string') return val.trim() || fallback;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (typeof val === 'object') {
+    if (typeof val.message === 'string' && val.message.trim()) {
+      return val.message.trim();
+    }
+    if (typeof val.error === 'string' && val.error.trim()) {
+      return val.error.trim();
+    }
+    if (
+      val.error &&
+      typeof val.error === 'object' &&
+      typeof val.error.message === 'string' &&
+      val.error.message.trim()
+    ) {
+      return val.error.message.trim();
+    }
+    try {
+      const json = JSON.stringify(val);
+      if (json && json !== '{}') return json;
+    } catch {
+      // Ignore circular structure errors
+    }
+  }
+  const s = String(val).trim();
+  return !s || s === '[object Object]' ? fallback : s;
+}
+
 /**
  * Normalize an error string by stripping leading Error:/Turn failed:/Execution error: prefixes
  * and collapsing/trimming whitespace for reliable cross-source deduplication.
  */
 export function normalizeErrorMessage(raw) {
-  let s = String(raw || '').trim();
+  let s = stringifyErrorValue(raw, '');
   if (!s) return '';
   while (/^(?:Error|Turn failed|Execution error)\s*:\s*/i.test(s)) {
     s = s.replace(/^(?:Error|Turn failed|Execution error)\s*:\s*/i, '').trim();
@@ -139,18 +203,24 @@ export function errorBodiesMatch(a, b) {
 }
 
 function normalizeCommandKey(cmd) {
-  return String(cmd || '').replace(/\s+/g, ' ').trim();
+  // Preserve internal whitespace and the full command middle so distinct no-itemId parallel commands
+  // never collide when their whitespace or middle segment differs.
+  return String(cmd || '')
+    .replace(/\r\n?/g, '\n')
+    .trim();
 }
 
-function findMatchingPendingCmdIndex(pendingList, key) {
+function findMatchingPendingCmdIndex(pendingList, key, opts = {}) {
   if (!key || !Array.isArray(pendingList) || pendingList.length === 0) return -1;
-  // Pass 1: exact match on SDK itemId key or full normalized command string (prevents prefix collisions)
+  // Pass 1: exact match on SDK itemId key or full unwrapped command string (prevents collisions)
   for (let i = pendingList.length - 1; i >= 0; i--) {
     if (pendingList[i].key === key) return i;
   }
   // Never fuzzy-match an explicit SDK itemId against a different itemId or text key
   if (key.startsWith('item:')) return -1;
-  // Pass 2: ellipsis-truncated prefix fallback ONLY when at least one side was truncated
+  // Do not fuzzy-merge distinct running starts without itemId
+  if (opts.allowPrefixFallback === false) return -1;
+  // Pass 2: ellipsis-truncated prefix fallback ONLY when at least one side was end-truncated
   const keyTrunc = /(?:…|\.{3})$/.test(key);
   const keyBase = key.replace(/(?:…|\.{3})$/, '').trim();
   for (let i = pendingList.length - 1; i >= 0; i--) {
@@ -184,7 +254,7 @@ export function stripMarkdownInline(rawText, maxLen = 160) {
   let s = String(rawText || '');
   if (!s) return '';
   s = s
-    .replace(/```[\s\S]*?```/g, ' [code] ')
+    .replace(/(`{3,}|~{3,})[\s\S]*?\1/g, ' [code] ')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
@@ -251,6 +321,158 @@ function applyInlineEmphasis(str) {
   return out;
 }
 
+function parseOptionalLinkTitle(str, pos) {
+  // Input `str` is already HTML-escaped (`"` -> `&quot;`, `<` -> `&lt;`, `>` -> `&gt;`, `&` -> `&amp;`).
+  if (str.startsWith('&quot;', pos)) {
+    let i = pos + 6;
+    let title = '';
+    while (i < str.length) {
+      if (str[i] === '\\' && str.startsWith('&quot;', i + 1)) {
+        title += '&quot;';
+        i += 7;
+        continue;
+      }
+      if (str.startsWith('&quot;', i)) {
+        return { title, nextPos: i + 6 };
+      }
+      if (str[i] === '\n') return null;
+      title += str[i];
+      i++;
+    }
+    return null;
+  }
+  if (str[pos] === "'") {
+    let i = pos + 1;
+    let title = '';
+    while (i < str.length) {
+      if (str[i] === '\\' && str[i + 1] === "'") {
+        title += "'";
+        i += 2;
+        continue;
+      }
+      if (str[i] === "'") {
+        return { title, nextPos: i + 1 };
+      }
+      if (str[i] === '\n') return null;
+      title += str[i];
+      i++;
+    }
+    return null;
+  }
+  if (str[pos] === '(') {
+    let i = pos + 1;
+    let title = '';
+    while (i < str.length) {
+      if (str[i] === '\\' && (str[i + 1] === '(' || str[i + 1] === ')')) {
+        title += str[i + 1];
+        i += 2;
+        continue;
+      }
+      if (str[i] === '(' || str[i] === '\n') return null;
+      if (str[i] === ')') {
+        return { title, nextPos: i + 1 };
+      }
+      title += str[i];
+      i++;
+    }
+    return null;
+  }
+  return null;
+}
+
+function replaceSafeMarkdownLinks(str, pushSlot) {
+  let res = '';
+  let i = 0;
+  while (i < str.length) {
+    if (str[i] !== '[') {
+      res += str[i++];
+      continue;
+    }
+    let closeBracket = -1;
+    for (let j = i + 1; j < str.length; j++) {
+      if (str[j] === '[' || str[j] === '\n') break;
+      if (str[j] === ']') {
+        closeBracket = j;
+        break;
+      }
+    }
+    if (closeBracket <= i + 1 || str[closeBracket + 1] !== '(') {
+      res += str[i++];
+      continue;
+    }
+    const label = str.slice(i + 1, closeBracket);
+    let p = closeBracket + 2;
+    while (p < str.length && (str[p] === ' ' || str[p] === '\t')) p++;
+
+    const urlStart = p;
+    let parenDepth = 0;
+    while (p < str.length) {
+      const ch = str[p];
+      if (ch === ' ' || ch === '\t' || ch === '\n') break;
+      if (ch === '(') {
+        parenDepth++;
+        p++;
+        continue;
+      }
+      if (ch === ')') {
+        if (parenDepth === 0) break;
+        parenDepth--;
+        p++;
+        continue;
+      }
+      p++;
+    }
+    const rawHref = str.slice(urlStart, p);
+    if (parenDepth !== 0 || !rawHref) {
+      res += str[i++];
+      continue;
+    }
+
+    const wsStart = p;
+    while (p < str.length && (str[p] === ' ' || str[p] === '\t')) p++;
+    const hadWsAfterUrl = p > wsStart;
+
+    let title = null;
+    let closeParen = -1;
+    if (str[p] === ')') {
+      closeParen = p;
+    } else if (hadWsAfterUrl) {
+      const parsedTitle = parseOptionalLinkTitle(str, p);
+      if (parsedTitle) {
+        p = parsedTitle.nextPos;
+        while (p < str.length && (str[p] === ' ' || str[p] === '\t')) p++;
+        if (str[p] === ')') {
+          title = parsedTitle.title;
+          closeParen = p;
+        }
+      }
+    }
+
+    if (closeParen < 0) {
+      res += str[i++];
+      continue;
+    }
+
+    const fullMatch = str.slice(i, closeParen + 1);
+    if (!isSafeLinkHref(rawHref)) {
+      res += fullMatch;
+      i = closeParen + 1;
+      continue;
+    }
+
+    const renderedLabel = applyInlineEmphasis(label);
+    const titleAttr =
+      title !== null
+        ? ` title="${title.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}"`
+        : '';
+    res += pushSlot(
+      `<a class="md-link" href="${rawHref}"${titleAttr} target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`,
+    );
+    i = closeParen + 1;
+  }
+  return res;
+}
+
 function renderInlineMd(escapedLine) {
   let out = String(escapedLine || '').replace(/\u0000/g, '');
   const slots = [];
@@ -263,19 +485,8 @@ function renderInlineMd(escapedLine) {
   // 1. Protect inline code spans first so link/emphasis regexes never touch code content
   out = out.replace(/`([^`]+)`/g, (_, code) => pushSlot(`<code>${code}</code>`));
 
-  // 2. Whitelisted safe Markdown links [label](url) — unsafe schemes stay plain escaped text
-  out = out.replace(
-    /\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g,
-    (match, label, rawHref) => {
-      if (!isSafeLinkHref(rawHref)) {
-        return match;
-      }
-      const renderedLabel = applyInlineEmphasis(label);
-      return pushSlot(
-        `<a class="md-link" href="${rawHref}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`,
-      );
-    },
-  );
+  // 2. Whitelisted safe Markdown links [label](url) / [label](url "title") — unsafe schemes stay plain escaped text
+  out = replaceSafeMarkdownLinks(out, pushSlot);
 
   // 3. Inline bold, italic, and strikethrough
   out = applyInlineEmphasis(out);
@@ -297,23 +508,37 @@ function splitTableRow(line) {
   let s = String(line || '').trim();
   if (!s) return [];
   if (s.startsWith('|')) s = s.slice(1);
-  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  if (s.endsWith('|')) {
+    let bsCount = 0;
+    for (let k = s.length - 2; k >= 0 && s[k] === '\\'; k--) bsCount++;
+    if (bsCount % 2 === 0) {
+      s = s.slice(0, -1);
+    }
+  }
   const cells = [];
   let cur = '';
-  let inCode = false;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
-    if (ch === '\\' && s[i + 1] === '|') {
-      cur += '|';
-      i++;
+    if (ch === '\\') {
+      let j = i;
+      while (j < s.length && s[j] === '\\') j++;
+      const runLen = j - i;
+      if (j < s.length && s[j] === '|') {
+        // Odd number of backslashes before `|` escapes the pipe; even number leaves `|` as cell boundary.
+        if (runLen % 2 === 1) {
+          cur += '\\'.repeat(runLen - 1) + '|';
+          i = j;
+        } else {
+          cur += '\\'.repeat(runLen);
+          i = j - 1;
+        }
+        continue;
+      }
+      cur += '\\'.repeat(runLen);
+      i = j - 1;
       continue;
     }
-    if (ch === '`') {
-      inCode = !inCode;
-      cur += ch;
-      continue;
-    }
-    if (ch === '|' && !inCode) {
+    if (ch === '|') {
       cells.push(cur.trim());
       cur = '';
     } else {
@@ -322,6 +547,33 @@ function splitTableRow(line) {
   }
   cells.push(cur.trim());
   return cells;
+}
+
+function isBlockStartInterruptingTable(trimmed) {
+  if (!trimmed) return true;
+  if (/^(?:`{3,}|~{3,})/.test(trimmed)) return true;
+  if (/^#{1,6}(?:\s+|$)/.test(trimmed)) return true;
+  if (/^>/.test(trimmed)) return true;
+  if (isHorizontalRule(trimmed)) return true;
+  if (/^[-*+]\s+/.test(trimmed)) return true;
+  if (/^\d+[.)]\s+/.test(trimmed)) return true;
+  return false;
+}
+
+function matchOpeningFence(trimmed) {
+  const tickM = trimmed.match(/^(`{3,})([^`]*)$/);
+  if (tickM) return { char: '`', len: tickM[1].length };
+  const tildeM = trimmed.match(/^(~{3,})(.*)$/);
+  if (tildeM) return { char: '~', len: tildeM[1].length };
+  return null;
+}
+
+function isClosingFence(trimmed, fenceChar, fenceLen) {
+  if (!trimmed || trimmed.length < fenceLen) return false;
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] !== fenceChar) return false;
+  }
+  return true;
 }
 
 function parseTableSeparator(line, expectedCols) {
@@ -343,7 +595,7 @@ function parseTableSeparator(line, expectedCols) {
   return aligns;
 }
 
-export function renderCleanMarkdown(rawText) {
+export function renderCleanMarkdown(rawText, depth = 0) {
   const text = String(rawText || '')
     .replace(/\u0000/g, '')
     .replace(/\r\n?/g, '\n')
@@ -353,6 +605,8 @@ export function renderCleanMarkdown(rawText) {
   const lines = text.split('\n');
   const blocks = [];
   let inCode = false;
+  let fenceChar = '`';
+  let fenceLen = 3;
   let codeLines = [];
   let listType = null; // 'ul' | 'ol'
   let listItems = [];
@@ -383,8 +637,13 @@ export function renderCleanMarkdown(rawText) {
     const slice = quoteLines.slice(start, end);
     quoteLines = [];
     if (!slice.length) return;
-    const html = slice.map((l) => renderInlineMd(escapeHtml(l.trim()))).join('<br />');
-    blocks.push(`<blockquote class="md-quote">${html}</blockquote>`);
+    const innerHtml =
+      depth < 6
+        ? renderCleanMarkdown(slice.join('\n'), depth + 1)
+        : slice.map((l) => renderInlineMd(escapeHtml(l.trim()))).join('<br />');
+    if (innerHtml) {
+      blocks.push(`<blockquote class="md-quote">${innerHtml}</blockquote>`);
+    }
   };
 
   const flushNonCode = () => {
@@ -397,20 +656,24 @@ export function renderCleanMarkdown(rawText) {
     const line = lines[i];
     const trimmed = line.trim();
 
-    if (trimmed.startsWith('```')) {
-      if (inCode) {
+    if (inCode) {
+      if (isClosingFence(trimmed, fenceChar, fenceLen)) {
         blocks.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
         codeLines = [];
         inCode = false;
       } else {
-        flushNonCode();
-        inCode = true;
+        codeLines.push(line);
       }
       continue;
     }
 
-    if (inCode) {
-      codeLines.push(line);
+    const openFence = matchOpeningFence(trimmed);
+    if (openFence) {
+      flushNonCode();
+      inCode = true;
+      fenceChar = openFence.char;
+      fenceLen = openFence.len;
+      codeLines = [];
       continue;
     }
 
@@ -420,7 +683,7 @@ export function renderCleanMarkdown(rawText) {
     }
 
     // GFM Table: pipe-delimited header + alignment separator row + body rows
-    if (trimmed.includes('|') && i + 1 < lines.length) {
+    if (!trimmed.startsWith('>') && trimmed.includes('|') && i + 1 < lines.length) {
       const headerCells = splitTableRow(trimmed);
       const aligns =
         headerCells.length >= 1 ? parseTableSeparator(lines[i + 1], headerCells.length) : null;
@@ -430,13 +693,7 @@ export function renderCleanMarkdown(rawText) {
         let j = i + 2;
         while (j < lines.length) {
           const bTrim = lines[j].trim();
-          if (
-            !bTrim ||
-            !bTrim.includes('|') ||
-            bTrim.startsWith('```') ||
-            /^#{1,4}\s+/.test(bTrim) ||
-            /^>\s?/.test(bTrim)
-          ) {
+          if (isBlockStartInterruptingTable(bTrim)) {
             break;
           }
           bodyRows.push(splitTableRow(bTrim));
@@ -486,7 +743,7 @@ export function renderCleanMarkdown(rawText) {
       continue;
     }
 
-    const headingM = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    const headingM = trimmed.match(/^(#{1,6})\s+(.+)$/);
     if (headingM) {
       flushPara();
       flushList();
@@ -569,52 +826,95 @@ function formatCommandPreview(cmd, maxLen = 240) {
   return `${single.slice(0, maxLen - tailLen - 1)}…${single.slice(-tailLen)}`;
 }
 
-function normalizeCommentaryForCompare(text) {
+function normalizeCommentaryStrict(text) {
+  return String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .trim();
+}
+
+function normalizeCommentaryWhitespace(text) {
   return String(text || '')
     .replace(/\r\n?/g, '\n')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-function commentaryMatchesFinalResponse(commentaryText, finalResponseText) {
-  const normFinal = normalizeCommentaryForCompare(finalResponseText);
-  const normComm = normalizeCommentaryForCompare(commentaryText);
-  if (!normFinal || !normComm) return false;
-  if (normComm === normFinal) return true;
+function commentaryMatchesFinalResponse(candidateOrText, finalResponseText, finalItemId = null) {
+  const step =
+    candidateOrText && typeof candidateOrText === 'object'
+      ? candidateOrText
+      : { fullText: String(candidateOrText || '') };
+  const stepItemId = step.itemId ? String(step.itemId).trim() : '';
+  const targetItemId = finalItemId ? String(finalItemId).trim() : '';
 
-  const plainFinal = normalizeCommentaryForCompare(stripMarkdownInline(finalResponseText, 0));
-  const plainComm = normalizeCommentaryForCompare(stripMarkdownInline(commentaryText, 0));
-  if (plainComm && plainFinal && plainComm === plainFinal) return true;
+  // Primary: when both sides carry SDK item IDs, exact identity is authoritative.
+  if (stepItemId && targetItemId) {
+    return stepItemId === targetItemId;
+  }
 
-  // Legacy truncated `Response (N chars): <prefix>…` or `...`
-  if (/(?:…|\.{3})$/.test(normComm)) {
-    const prefix = normComm.replace(/(?:…|\.{3})$/, '').trim();
-    if (prefix.length >= 8 && (normFinal.startsWith(prefix) || plainFinal.startsWith(prefix))) {
+  const rawComm = step.fullText || step.label || '';
+  const strictFinal = normalizeCommentaryStrict(finalResponseText);
+  const strictComm = normalizeCommentaryStrict(rawComm);
+  if (!strictFinal || !strictComm) return false;
+
+  // Strict raw text match — preserves full link URLs, fenced code contents, and endings.
+  if (strictComm === strictFinal) return true;
+
+  // Explicit truncation metadata ONLY (never guess truncation from length or author-typed `...`).
+  const hasBackendTruncMarker = /\s*\.\.\.\s*\[truncated\b[^\]]*\]\s*$/i.test(strictComm);
+  if (step.textTruncated === true || hasBackendTruncMarker) {
+    let head = strictComm.replace(/\s*\.\.\.\s*\[truncated\b[^\]]*\]\s*$/i, '').trim();
+    if (step.textTruncated === true && !hasBackendTruncMarker) {
+      head = head.replace(/(?:…|\.{3})$/, '').trim();
+    }
+    if (head.length >= 16 && strictFinal.length > head.length && strictFinal.startsWith(head)) {
       return true;
     }
   }
 
-  // Backend truncated long agent_message (`... [truncated ...]`) vs full 40k turn.response
-  const truncMarkerIdx = normComm.search(/\s*\.\.\.\s*\[truncated\b/i);
-  if (truncMarkerIdx > 0) {
-    const headPrefix = normComm.slice(0, truncMarkerIdx).trim();
-    if (headPrefix.length >= 16 && normFinal.startsWith(headPrefix)) {
-      return true;
+  // Legacy `Response (N chars): <summary>` records (when no `fullText`/`agentMessage` was persisted)
+  if (step.legacyResponseSummary === true) {
+    const wsFinal = normalizeCommentaryWhitespace(finalResponseText);
+    const wsComm = normalizeCommentaryWhitespace(rawComm);
+    if (!wsComm || !wsFinal) return false;
+    if (wsComm === wsFinal) return true;
+    if (/(?:…|\.{3})$/.test(wsComm)) {
+      const prefix = wsComm.replace(/(?:…|\.{3})$/, '').trim();
+      const declaredChars =
+        typeof step.declaredChars === 'number' && Number.isFinite(step.declaredChars)
+          ? step.declaredChars
+          : null;
+      const provesTruncated = declaredChars === null || declaredChars > wsComm.length;
+      if (
+        provesTruncated &&
+        prefix.length >= 16 &&
+        wsFinal.length > prefix.length &&
+        wsFinal.startsWith(prefix)
+      ) {
+        return true;
+      }
     }
   }
 
-  // Fallback for hard-capped long commentary matching head of longer turn.response
-  if (normComm.length >= 1000 && normFinal.length > normComm.length) {
-    const head = normComm.slice(0, normComm.length - 16).trim();
-    if (head.length >= 500 && normFinal.startsWith(head)) {
-      return true;
-    }
-  }
   return false;
 }
 
-function deduplicateTrailingCommentary(steps, responseText) {
-  if (!responseText || !Array.isArray(steps) || steps.length === 0) return steps;
+const SUBSTANTIVE_ACTION_STEP_KINDS = new Set(['cmd', 'file', 'mcp', 'plan', 'read']);
+
+function deduplicateTrailingCommentary(steps, responseText, finalItemId = null, opts = {}) {
+  if (!responseText || !Array.isArray(steps) || steps.length === 0) {
+    return { steps, suppressedFinalResponse: false };
+  }
+
+  // When a turn ended in failure/error, ALWAYS keep completed agent_message commentary visible.
+  // If responseText duplicates one of those preserved commentary steps, avoid double-rendering it.
+  if (opts.isFailedTurn) {
+    const duplicatedInSteps = steps.some(
+      (s) => s.kind === 'commentary' && commentaryMatchesFinalResponse(s, responseText, finalItemId),
+    );
+    return { steps, suppressedFinalResponse: duplicatedInSteps };
+  }
+
   let lastCommIdx = -1;
   for (let i = steps.length - 1; i >= 0; i--) {
     if (steps[i].kind === 'commentary') {
@@ -622,12 +922,29 @@ function deduplicateTrailingCommentary(steps, responseText) {
       break;
     }
   }
-  if (lastCommIdx < 0) return steps;
-  const candidate = steps[lastCommIdx];
-  if (commentaryMatchesFinalResponse(candidate.fullText || candidate.label || '', responseText)) {
-    return steps.filter((_, idx) => idx !== lastCommIdx);
+  if (lastCommIdx < 0) {
+    return { steps, suppressedFinalResponse: false };
   }
-  return steps;
+  const candidate = steps[lastCommIdx];
+  const exactItemIdMatch = Boolean(
+    candidate.itemId &&
+      finalItemId &&
+      String(candidate.itemId).trim() === String(finalItemId).trim(),
+  );
+  const hasLaterActionStep = steps
+    .slice(lastCommIdx + 1)
+    .some((s) => SUBSTANTIVE_ACTION_STEP_KINDS.has(s.kind));
+
+  if (
+    (exactItemIdMatch || !hasLaterActionStep) &&
+    commentaryMatchesFinalResponse(candidate, responseText, finalItemId)
+  ) {
+    return {
+      steps: steps.filter((_, idx) => idx !== lastCommIdx),
+      suppressedFinalResponse: false,
+    };
+  }
+  return { steps, suppressedFinalResponse: false };
 }
 
 function parseCommandEventInfo(ev, raw) {
@@ -692,16 +1009,21 @@ function parseCommandEventInfo(ev, raw) {
     }
   }
 
-  const output =
+  const rawOutput =
     typeof ev?.output === 'string'
       ? ev.output
       : typeof ev?.aggregated_output === 'string'
         ? ev.aggregated_output
         : '';
   const outputTail =
-    typeof ev?.outputTail === 'string' && ev.outputTail
+    typeof ev?.outputTail === 'string' && ev.outputTail.trim()
       ? ev.outputTail
-      : extractOutputTail(output);
+      : extractOutputTail(rawOutput);
+  const output = rawOutput.trim()
+    ? rawOutput
+    : isCompleted && outputTail
+      ? outputTail
+      : rawOutput;
   const rawBytes = Number(ev?.outputBytes);
   const outputBytes =
     Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : output ? utf8ByteLength(output) : 0;
@@ -748,6 +1070,8 @@ export function parseEventsToSteps(events = [], isRunningTurn = false, options =
   const steps = [];
   const thoughts = [];
   const pendingCmds = []; // { key, cmd, ts, stepIndex }
+  const pendingSearchByQuery = new Map(); // normalized query -> stepIndex
+  const stepSearchQueryByIdx = new Map(); // stepIndex -> normalized query
   const stepIndexByItemKey = new Map(); // `${kind}:${itemId}` -> index in steps
   let stepCounter = 0;
 
@@ -768,13 +1092,21 @@ export function parseEventsToSteps(events = [], isRunningTurn = false, options =
       itemType ||
         evType === 'agent_message' ||
         evType === 'command_execution' ||
+        evType === 'file_change' ||
+        evType === 'mcp_tool_call' ||
+        evType === 'todo_list' ||
+        evType === 'plan' ||
+        evType === 'web_search' ||
         evType === 'error' ||
         evType === 'turn.failed' ||
         (typeof ev?.command === 'string' && ev.command.trim()) ||
         (typeof ev?.fullText === 'string' && ev.fullText.trim()) ||
         (typeof ev?.agentMessage === 'string' && ev.agentMessage.trim()) ||
+        (typeof ev?.query === 'string' && ev.query.trim()) ||
         (Array.isArray(ev?.changes) && ev.changes.length > 0) ||
+        (Array.isArray(ev?.files) && ev.files.length > 0) ||
         (Array.isArray(ev?.items) && ev.items.length > 0) ||
+        ev?.error != null ||
         ev?.server ||
         ev?.tool,
     );
@@ -848,6 +1180,13 @@ export function parseEventsToSteps(events = [], isRunningTurn = false, options =
       const fullText = structuredText || (respM ? respM[2].trim() : raw);
       if (!fullText) continue;
 
+      const textTruncated = Boolean(ev?.textTruncated);
+      const legacyResponseSummary = Boolean(!structuredText && respM);
+      const declaredChars = respM
+        ? Number(respM[1])
+        : Number.isFinite(Number(ev?.messageChars))
+          ? Number(ev.messageChars)
+          : null;
       const preview = stripMarkdownInline(fullText, 160) || fullText.slice(0, 160);
       const html = renderCleanMarkdown(fullText);
       const mapKey = itemId ? `commentary:${itemId}` : null;
@@ -857,6 +1196,9 @@ export function parseEventsToSteps(events = [], isRunningTurn = false, options =
           target.label = preview;
           target.fullText = fullText;
           target.html = html;
+          target.textTruncated = textTruncated;
+          target.legacyResponseSummary = legacyResponseSummary;
+          target.declaredChars = declaredChars;
           target.ts = target.ts || ts;
         }
       } else {
@@ -868,6 +1210,9 @@ export function parseEventsToSteps(events = [], isRunningTurn = false, options =
           label: preview,
           fullText,
           html,
+          textTruncated,
+          legacyResponseSummary,
+          declaredChars,
           detail: '',
           ok: true,
           ts,
@@ -880,11 +1225,13 @@ export function parseEventsToSteps(events = [], isRunningTurn = false, options =
     // 3. Command execution (structured upserted OR paired legacy Command started/done)
     const cmdInfo = parseCommandEventInfo(ev, raw);
     if (cmdInfo) {
-      const key = itemId ? `item:${itemId}` : normalizeCommandKey(cmdInfo.previewCmd);
+      const key = itemId ? `item:${itemId}` : normalizeCommandKey(cmdInfo.fullCmd);
       const mapKey = itemId ? `cmd:${itemId}` : null;
 
       if (cmdInfo.running) {
-        const existingPendingIdx = findMatchingPendingCmdIndex(pendingCmds, key);
+        const existingPendingIdx = findMatchingPendingCmdIndex(pendingCmds, key, {
+          allowPrefixFallback: false,
+        });
         if (existingPendingIdx >= 0) {
           const p = pendingCmds[existingPendingIdx];
           const target = steps[p.stepIndex];
@@ -942,9 +1289,14 @@ export function parseEventsToSteps(events = [], isRunningTurn = false, options =
           const target = steps[existingStepIdx];
           target.label = label;
           target.command = cmdInfo.fullCmd || target.command;
-          target.output = cmdInfo.output || target.output || '';
-          target.outputTail = cmdInfo.outputTail || target.outputTail || '';
-          target.outputBytes = cmdInfo.outputBytes || target.outputBytes || 0;
+          const mergedOutput = cmdInfo.output || target.output || '';
+          const mergedTail = cmdInfo.outputTail || target.outputTail || '';
+          target.output = mergedOutput.trim() ? mergedOutput : mergedTail;
+          target.outputTail = mergedTail;
+          target.outputBytes =
+            cmdInfo.outputBytes ||
+            target.outputBytes ||
+            (target.output ? utf8ByteLength(target.output) : 0);
           target.outputTruncated = Boolean(cmdInfo.outputTruncated || target.outputTruncated);
           target.exitCode = cmdInfo.exitCode;
           target.status = cmdInfo.status;
@@ -958,15 +1310,19 @@ export function parseEventsToSteps(events = [], isRunningTurn = false, options =
           target.ts = target.ts || ts;
         } else {
           const stepIdx = steps.length;
+          const finalOutput = cmdInfo.output.trim()
+            ? cmdInfo.output
+            : cmdInfo.outputTail || '';
           const stepObj = {
             kind: 'cmd',
             stepKey: makeStepKey('cmd', itemId),
             itemId,
             label,
             command: cmdInfo.fullCmd,
-            output: cmdInfo.output,
+            output: finalOutput,
             outputTail: cmdInfo.outputTail,
-            outputBytes: cmdInfo.outputBytes,
+            outputBytes:
+              cmdInfo.outputBytes || (finalOutput ? utf8ByteLength(finalOutput) : 0),
             outputTruncated: cmdInfo.outputTruncated,
             exitCode: cmdInfo.exitCode,
             status: cmdInfo.status,
@@ -1048,12 +1404,7 @@ export function parseEventsToSteps(events = [], isRunningTurn = false, options =
       const status = String(
         ev?.status || (mcpSpaceM ? mcpSpaceM[2] : mcpColonM ? mcpColonM[2] : '') || 'completed',
       ).trim();
-      const error =
-        typeof ev?.error === 'string'
-          ? ev.error.trim()
-          : ev?.error && typeof ev.error.message === 'string'
-            ? ev.error.message.trim()
-            : '';
+      const error = stringifyErrorValue(ev?.error, '');
       const ok = !error && !/fail|error/i.test(status);
       const targetName = server && tool ? `${server}.${tool}` : server || tool;
       const label = targetName ? `MCP ${targetName}` : stripMarkdownInline(raw, 160) || 'MCP tool';
@@ -1091,10 +1442,12 @@ export function parseEventsToSteps(events = [], isRunningTurn = false, options =
       continue;
     }
 
-    // 6. Todo / checklist (`todo_list` -> kind: 'plan')
+    // 6. Todo / checklist (`todo_list` / `plan` -> kind: 'plan')
     if (
       itemType === 'todo_list' ||
       evType === 'todo_list' ||
+      itemType === 'plan' ||
+      evType === 'plan' ||
       /^Checklist\b/i.test(raw) ||
       /^Plan progress:/i.test(raw)
     ) {
@@ -1135,19 +1488,64 @@ export function parseEventsToSteps(events = [], isRunningTurn = false, options =
       continue;
     }
 
-    // 7. Web search
-    const searchM = raw.match(/^Web search:\s*(.+)$/i);
-    if (itemType === 'web_search' || searchM) {
-      const query = searchM ? searchM[1] : String(ev?.query || raw);
-      steps.push({
-        kind: 'read',
-        stepKey: makeStepKey('read', itemId),
-        itemId,
-        label: `Search: ${query}`,
-        detail: '',
-        ok: true,
-        ts,
-      });
+    // 7. Web search (deduplicate paired start/update/complete so search never renders double cards)
+    const searchM = raw.match(/^(?:Web search|Search):\s*(.+)$/i);
+    if (itemType === 'web_search' || evType === 'web_search' || searchM) {
+      const query = String((searchM ? searchM[1] : '') || ev?.query || raw || '').trim();
+      if (!query && !itemId) continue;
+      const label = query ? `Search: ${query}` : 'Search';
+      const rawStatus = String(ev?.status || '').trim().toLowerCase();
+      const isSearchRunning =
+        rawStatus === 'in_progress' ||
+        rawStatus === 'running' ||
+        (evType === 'item.started' && rawStatus !== 'completed' && rawStatus !== 'failed');
+      const ok = rawStatus !== 'failed';
+      const mapKey = itemId ? `read:${itemId}` : null;
+      const normQuery = query ? query.replace(/\s+/g, ' ').trim().toLowerCase() : '';
+
+      let targetIdx = -1;
+      if (mapKey && stepIndexByItemKey.has(mapKey)) {
+        targetIdx = stepIndexByItemKey.get(mapKey);
+      } else if (normQuery && pendingSearchByQuery.has(normQuery)) {
+        targetIdx = pendingSearchByQuery.get(normQuery);
+        if (!isSearchRunning) pendingSearchByQuery.delete(normQuery);
+      } else if (
+        !itemId &&
+        normQuery &&
+        steps.length > 0 &&
+        steps[steps.length - 1].kind === 'read' &&
+        stepSearchQueryByIdx.get(steps.length - 1) === normQuery
+      ) {
+        targetIdx = steps.length - 1;
+      }
+
+      if (targetIdx >= 0 && steps[targetIdx]) {
+        const target = steps[targetIdx];
+        target.label = label;
+        target.query = query;
+        target.running = isSearchRunning;
+        target.ok = ok;
+        target.ts = target.ts || ts;
+        if (normQuery) stepSearchQueryByIdx.set(targetIdx, normQuery);
+      } else {
+        const stepIdx = steps.length;
+        steps.push({
+          kind: 'read',
+          stepKey: makeStepKey('read', itemId),
+          itemId,
+          label,
+          query,
+          running: isSearchRunning,
+          detail: '',
+          ok,
+          ts,
+        });
+        if (mapKey) stepIndexByItemKey.set(mapKey, stepIdx);
+        if (normQuery) {
+          stepSearchQueryByIdx.set(stepIdx, normQuery);
+          if (isSearchRunning) pendingSearchByQuery.set(normQuery, stepIdx);
+        }
+      }
       continue;
     }
 
@@ -1182,7 +1580,8 @@ export function parseEventsToSteps(events = [], isRunningTurn = false, options =
       evType === 'turn.failed' ||
       /^(Error|Execution error|Turn failed):/i.test(raw);
     if (isErr) {
-      const errText = raw || String(ev?.error || 'Error');
+      const errText =
+        raw || stringifyErrorValue(ev?.error, '') || stringifyErrorValue(ev?.message, 'Error');
       const normalizedError = normalizeErrorMessage(errText);
       const existingErr = steps.find(
         (s) =>
@@ -1323,6 +1722,8 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
   };
   const out = [];
 
+  const priorItemIds = new Set();
+  const priorNormalizedResponses = new Set();
   for (let i = 0; i < turns.length; i++) {
     const tr = turns[i];
     const isLast = i === turns.length - 1 && !hasActiveTurn;
@@ -1333,6 +1734,7 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
     const { steps, thoughts } = parseEventsToSteps(turnEvents, false, { turnKey });
     const durTxt = formatDurationMs(tr.durationMs || st?.lastDurationMs || 0);
     const turnStatus = tr.status || (tr.error ? 'failed' : 'completed');
+    const isFailedTurn = turnStatus === 'failed';
 
     let workedLabel = t(locale, 'feedWorkedFor', { dur: durTxt });
     if (turnStatus === 'failed') workedLabel = t(locale, 'feedFailedAfter', { dur: durTxt });
@@ -1343,12 +1745,33 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
 
     const shortTid = st?.threadId ? `${st.threadId.slice(0, 12)}…` : '—';
     const responseText = tr.response || (isLast ? st?.lastMessage : '') || '';
-    const errorBanner =
-      tr.error || (isLast && effStatus === 'failed' ? st?.error || st?.lastError : '') || '';
-    const filteredSteps = deduplicateTrailingCommentary(
+    const turnFinalItemId =
+      tr.finalItemId ||
+      tr.responseItemId ||
+      (isLast &&
+      st?.lastMessageItemId &&
+      (!tr.response ||
+        normalizeCommentaryStrict(tr.response) === normalizeCommentaryStrict(st?.lastMessage))
+        ? st.lastMessageItemId
+        : null) ||
+      null;
+    if (turnFinalItemId) priorItemIds.add(String(turnFinalItemId).trim());
+    if (tr.response) priorNormalizedResponses.add(normalizeCommentaryStrict(tr.response));
+    for (const ev of turnEvents || []) {
+      if (ev?.itemId) priorItemIds.add(String(ev.itemId).trim());
+    }
+
+    const errorBanner = stringifyErrorValue(
+      tr.error || (isLast && effStatus === 'failed' ? st?.error || st?.lastError : ''),
+      '',
+    );
+    const { steps: filteredSteps, suppressedFinalResponse } = deduplicateTrailingCommentary(
       filterDuplicateErrorSteps(steps, errorBanner),
       responseText,
+      turnFinalItemId,
+      { isFailedTurn },
     );
+    const effectiveResponseText = suppressedFinalResponse ? '' : responseText;
     out.push({
       id: `${plan.id}:${worker.name}:t${turnIdx}`,
       status: turnStatus,
@@ -1367,7 +1790,7 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
         isLast && (effStatus === 'cancelled' || effStatus === 'interrupted')
           ? buildInterruptedBanner(shortTid)
           : '',
-      markdownHtml: renderCleanMarkdown(responseText),
+      markdownHtml: renderCleanMarkdown(effectiveResponseText),
     });
   }
 
@@ -1375,7 +1798,9 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
   if (hasActiveTurn || turns.length === 0) {
     const bucketIdx = hasActiveTurn ? turns.length : 0;
     const turnEvents = buckets[bucketIdx] || [];
-    const activeTurnIdx = turns.length + 1;
+    const lastArchivedTurnIdx =
+      turns.length > 0 ? Number(turns[turns.length - 1]?.turnIndex) || turns.length : 0;
+    const activeTurnIdx = Math.max(turns.length, lastArchivedTurnIdx) + 1;
     const turnKey = `${worker.name}:t${activeTurnIdx}`;
     const { steps, thoughts, liveCommand: parsedLiveCmd } = parseEventsToSteps(
       turnEvents,
@@ -1391,7 +1816,7 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
 
     // Determine prompt for the active turn
     let activePrompt = '';
-    let isFollowup = turns.length > 0;
+    const isFollowup = turns.length > 0;
     if (isFollowup) {
       const fEv = [...turnEvents].reverse().find((e) => String(e.text || '').startsWith('Follow-up sent:'));
       activePrompt = fEv ? String(fEv.text).replace(/^Follow-up sent:\s*/i, '') : '';
@@ -1402,17 +1827,69 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
     const startMs = Date.parse(turnEvents[0]?.ts || st?.updatedAt || plan?.launchedAt || '') || Date.now();
     const liveDurTxt = formatDurationMs(Math.max(1000, Date.now() - startMs));
     const shortTid = st?.threadId ? `${st.threadId.slice(0, 12)}…` : '—';
-    const responseText = st?.lastMessage || '';
-    const errorBanner =
-      !hasActiveTurn && effStatus === 'failed' ? st?.error || st?.lastError || '' : '';
-    const filteredSteps = deduplicateTrailingCommentary(
-      filterDuplicateErrorSteps(steps, errorBanner),
-      responseText,
+
+    // U6: Never attach a previous archived turn's stale lastMessage to a freshly started active turn.
+    const rawLastMsg = typeof st?.lastMessage === 'string' ? st.lastMessage : '';
+    const normLastMsg = normalizeCommentaryStrict(rawLastMsg);
+    const lastMsgItemId = st?.lastMessageItemId ? String(st.lastMessageItemId).trim() : null;
+    const currentTurnEventItemIds = new Set();
+    for (const ev of turnEvents) {
+      if (ev?.itemId) currentTurnEventItemIds.add(String(ev.itemId).trim());
+    }
+    const currentTurnCommentaries = steps.filter((s) => s.kind === 'commentary');
+    const lastMessageBelongsToActiveTurn = (() => {
+      if (!normLastMsg) return false;
+      if (turns.length === 0) return true;
+      if (st?.lastMessageTurnIndex !== undefined && st?.lastMessageTurnIndex !== null) {
+        return Number(st.lastMessageTurnIndex) === activeTurnIdx;
+      }
+      if (lastMsgItemId && currentTurnEventItemIds.has(lastMsgItemId)) {
+        return true;
+      }
+      if (lastMsgItemId && priorItemIds.has(lastMsgItemId)) {
+        return false;
+      }
+      if (
+        currentTurnCommentaries.some((s) =>
+          commentaryMatchesFinalResponse(s, rawLastMsg, lastMsgItemId),
+        )
+      ) {
+        return true;
+      }
+      if (priorNormalizedResponses.has(normLastMsg)) {
+        return false;
+      }
+      if (currentTurnCommentaries.length > 0) {
+        return true;
+      }
+      if (
+        hasActiveTurn &&
+        lastMsgItemId &&
+        /^(?:Writing response|Response ready)/i.test(String(st?.currentActivity || '').trim())
+      ) {
+        return true;
+      }
+      return false;
+    })();
+
+    const responseText = lastMessageBelongsToActiveTurn ? rawLastMsg : '';
+    const activeFinalItemId = lastMessageBelongsToActiveTurn ? lastMsgItemId : null;
+    const errorBanner = stringifyErrorValue(
+      !hasActiveTurn && effStatus === 'failed' ? st?.error || st?.lastError : '',
+      '',
     );
     const liveTurnStatus = isRunning ? 'running' : isStopping ? 'stopping' : effStatus;
+    const isFailedTurn = liveTurnStatus === 'failed' || Boolean(errorBanner);
+    const { steps: filteredSteps, suppressedFinalResponse } = deduplicateTrailingCommentary(
+      filterDuplicateErrorSteps(steps, errorBanner),
+      responseText,
+      activeFinalItemId,
+      { isFailedTurn },
+    );
+    const effectiveResponseText = suppressedFinalResponse ? '' : responseText;
 
     out.push({
-      id: `${plan.id}:${worker.name}:live${activeTurnIdx}`,
+      id: `${plan.id}:${worker.name}:t${activeTurnIdx}`,
       status: liveTurnStatus,
       ts: turnEvents[0]?.ts || st?.updatedAt || plan?.launchedAt || '',
       senderLabel: isFollowup ? t(locale, 'feedSenderFollowup') : t(locale, 'feedSenderDispatch'),
@@ -1439,7 +1916,7 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
         !hasActiveTurn && (effStatus === 'cancelled' || effStatus === 'interrupted')
           ? buildInterruptedBanner(shortTid)
           : '',
-      markdownHtml: renderCleanMarkdown(responseText),
+      markdownHtml: renderCleanMarkdown(effectiveResponseText),
     });
   }
 
@@ -1449,10 +1926,15 @@ export function buildWorkerTurnsViewModel(plan, worker, st, locale) {
 /**
  * Build cleaned, deduplicated compact log rows for `精简日志` mode.
  */
-export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates) {
+export function buildCompactLogEntries(planWorkers, targetWorkersOrFilter, workerStates) {
+  const targetWorkers = Array.isArray(targetWorkersOrFilter)
+    ? targetWorkersOrFilter
+    : resolveFeedTargetWorkers(planWorkers, targetWorkersOrFilter).targetWorkers;
   const rows = [];
   for (const w of targetWorkers) {
-    const st = workerStates.find((x) => x.workerName === w.name);
+    const st = (Array.isArray(workerStates) ? workerStates : []).find(
+      (x) => x.workerName === w.name,
+    );
     const recent = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
     const events =
       recent.length > 0
@@ -1462,6 +1944,10 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
           : [];
     const isActive = st?.status === 'running' || st?.status === 'stopping';
     const pendingCmds = [];
+    const entryByItemKey = new Map();
+    const pendingSearchByQuery = new Map();
+    let lastSearchEntry = null;
+    let lastSearchQuery = '';
     let turnFailEntries = [];
 
     const markPendingCmdsInterrupted = (suffix = 'interrupted') => {
@@ -1482,15 +1968,28 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
       const raw = String(ev?.text || '').trim();
       const itemType = String(ev?.itemType || '').trim();
       const evType = String(ev?.type || '').trim();
+      const itemId = ev?.itemId ? String(ev.itemId) : null;
       const hasStructured = Boolean(
         itemType ||
           evType === 'agent_message' ||
           evType === 'command_execution' ||
+          evType === 'file_change' ||
+          evType === 'mcp_tool_call' ||
+          evType === 'todo_list' ||
+          evType === 'plan' ||
+          evType === 'web_search' ||
           evType === 'error' ||
           evType === 'turn.failed' ||
           (typeof ev?.command === 'string' && ev.command.trim()) ||
           (typeof ev?.fullText === 'string' && ev.fullText.trim()) ||
-          (typeof ev?.agentMessage === 'string' && ev.agentMessage.trim()),
+          (typeof ev?.agentMessage === 'string' && ev.agentMessage.trim()) ||
+          (typeof ev?.query === 'string' && ev.query.trim()) ||
+          (Array.isArray(ev?.changes) && ev.changes.length > 0) ||
+          (Array.isArray(ev?.files) && ev.files.length > 0) ||
+          (Array.isArray(ev?.items) && ev.items.length > 0) ||
+          ev?.error != null ||
+          ev?.server ||
+          ev?.tool,
       );
       if (!raw && !hasStructured) continue;
       const ts = ev?.ts || '';
@@ -1498,15 +1997,20 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
 
       if (raw === 'Turn started' || raw.startsWith('Follow-up sent:') || evType === 'followup') {
         markPendingCmdsInterrupted('interrupted');
+        pendingSearchByQuery.clear();
+        lastSearchEntry = null;
+        lastSearchQuery = '';
         turnFailEntries = [];
       }
 
       const cmdInfo = parseCommandEventInfo(ev, raw);
       if (cmdInfo) {
         const cleaned = cmdInfo.previewCmd;
-        const key = ev?.itemId ? `item:${ev.itemId}` : normalizeCommandKey(cleaned);
+        const key = itemId ? `item:${itemId}` : normalizeCommandKey(cmdInfo.fullCmd);
         if (cmdInfo.running) {
-          const matchIdx = findMatchingPendingCmdIndex(pendingCmds, key);
+          const matchIdx = findMatchingPendingCmdIndex(pendingCmds, key, {
+            allowPrefixFallback: false,
+          });
           if (matchIdx >= 0) {
             const existing = pendingCmds[matchIdx].entry;
             existing.text = `$ ${cleaned}`;
@@ -1559,6 +2063,228 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
             if (cmdInfo.interrupted) entry.interrupted = true;
             rows.push(entry);
           }
+        }
+        continue;
+      }
+
+      // Structured file_change compact log row (upserts by itemId)
+      const fileM = raw.match(/^File change\s*\(([^)]*)\):\s*(.+)$/i);
+      const editedM = raw.match(/^Edited(?::|\s+)\s*(.+)$/i);
+      if (itemType === 'file_change' || evType === 'file_change' || fileM || editedM) {
+        const changes = Array.isArray(ev?.changes)
+          ? ev.changes
+              .map((c) => ({
+                path: String(c?.path || '').trim(),
+                kind: String(c?.kind || 'update').trim() || 'update',
+              }))
+              .filter((c) => c.path)
+          : [];
+        const fileList =
+          changes.length > 0
+            ? changes.map((c) => c.path)
+            : Array.isArray(ev?.files)
+              ? ev.files.map((f) => String(f || '').trim()).filter(Boolean)
+              : [];
+        const statusStr = String(ev?.status || (fileM ? fileM[1] : '') || '').trim().toLowerCase();
+        const isRunningFile = statusStr === 'in_progress' || statusStr === 'running';
+        const isFailFile = /fail|error/i.test(statusStr);
+        const text = cleanActivityLine(
+          fileM
+            ? `Edited ${fileM[2]}`
+            : editedM
+              ? `Edited ${editedM[1]}`
+              : fileList.length > 0
+                ? `Edited ${fileList.join(', ')}`
+                : raw || 'Edited files',
+          280,
+        );
+        const status = isFailFile ? 'fail' : isRunningFile ? 'running' : 'ok';
+        const badge = isFailFile ? '✕' : isRunningFile ? '●' : '✎';
+        const mapKey = itemId ? `file:${itemId}` : null;
+        if (mapKey && entryByItemKey.has(mapKey)) {
+          const existing = entryByItemKey.get(mapKey);
+          existing.text = text;
+          existing.status = status;
+          existing.badge = badge;
+          existing.ts = ts || existing.ts;
+          existing.tsMs = tsMs || existing.tsMs;
+        } else {
+          const entry = {
+            key: `${w.name}:${i}:${ts}`,
+            workerName: w.name,
+            ts,
+            tsMs,
+            seq: i,
+            text,
+            status,
+            badge,
+          };
+          if (mapKey) entryByItemKey.set(mapKey, entry);
+          rows.push(entry);
+        }
+        continue;
+      }
+
+      // Structured mcp_tool_call compact log row (upserts by itemId)
+      const mcpSpaceM = raw.match(/^MCP\s+([^:]+):\s*(.+)$/i);
+      const mcpColonM = raw.match(/^MCP:\s*([^\s(]+)(?:\s*\(([^)]+)\))?(?:\s*[-–:]\s*(.+))?$/i);
+      if (itemType === 'mcp_tool_call' || evType === 'mcp_tool_call' || mcpSpaceM || mcpColonM) {
+        const parsedFromText = mcpSpaceM
+          ? parseMcpTarget(mcpSpaceM[1])
+          : mcpColonM
+            ? parseMcpTarget(mcpColonM[1])
+            : { server: '', tool: '' };
+        const server = String(ev?.server || parsedFromText.server || '').trim();
+        const tool = String(ev?.tool || parsedFromText.tool || '').trim();
+        const statusStr = String(
+          ev?.status || (mcpSpaceM ? mcpSpaceM[2] : mcpColonM ? mcpColonM[2] : '') || 'completed',
+        ).trim();
+        const errMsg = stringifyErrorValue(ev?.error, '');
+        const isRunningMcp = /^(?:in_progress|running)$/i.test(statusStr);
+        const isFailMcp = Boolean(errMsg) || /fail|error/i.test(statusStr);
+        const targetName = server && tool ? `${server}.${tool}` : server || tool;
+        const fallbackLine = targetName
+          ? `MCP ${targetName}: ${statusStr}${errMsg ? ` (${errMsg})` : ''}`
+          : `MCP tool: ${statusStr}`;
+        const text = cleanActivityLine(raw || fallbackLine, 280);
+        const status = isFailMcp ? 'fail' : isRunningMcp ? 'running' : 'ok';
+        const badge = isFailMcp ? '✕' : isRunningMcp ? '●' : '✓';
+        const mapKey = itemId ? `mcp:${itemId}` : null;
+        if (mapKey && entryByItemKey.has(mapKey)) {
+          const existing = entryByItemKey.get(mapKey);
+          existing.text = text;
+          existing.status = status;
+          existing.badge = badge;
+          existing.ts = ts || existing.ts;
+          existing.tsMs = tsMs || existing.tsMs;
+        } else {
+          const entry = {
+            key: `${w.name}:${i}:${ts}`,
+            workerName: w.name,
+            ts,
+            tsMs,
+            seq: i,
+            text,
+            status,
+            badge,
+          };
+          if (mapKey) entryByItemKey.set(mapKey, entry);
+          rows.push(entry);
+        }
+        continue;
+      }
+
+      // Structured todo_list / plan compact log row (upserts by itemId)
+      if (
+        itemType === 'todo_list' ||
+        evType === 'todo_list' ||
+        itemType === 'plan' ||
+        evType === 'plan' ||
+        /^Checklist\b/i.test(raw) ||
+        /^Plan progress:/i.test(raw)
+      ) {
+        const items = Array.isArray(ev?.items)
+          ? ev.items
+              .map((it) => ({
+                text: String(it?.text || '').trim(),
+                completed: Boolean(it?.completed),
+              }))
+              .filter((it) => it.text)
+          : [];
+        const doneCount = items.filter((it) => it.completed).length;
+        const itemsSummary = items
+          .slice(0, 3)
+          .map((it) => `${it.completed ? '[x]' : '[ ]'} ${it.text}`)
+          .join('; ');
+        const fallbackLine = items.length
+          ? `Checklist (${doneCount}/${items.length}): ${itemsSummary}`
+          : 'Checklist (0/0)';
+        const text = cleanActivityLine(raw || fallbackLine, 280);
+        const allDone = items.length > 0 && doneCount === items.length;
+        const status = allDone ? 'ok' : 'info';
+        const badge = allDone ? '✓' : '·';
+        const mapKey = itemId ? `plan:${itemId}` : null;
+        if (mapKey && entryByItemKey.has(mapKey)) {
+          const existing = entryByItemKey.get(mapKey);
+          existing.text = text;
+          existing.status = status;
+          existing.badge = badge;
+          existing.ts = ts || existing.ts;
+          existing.tsMs = tsMs || existing.tsMs;
+        } else {
+          const entry = {
+            key: `${w.name}:${i}:${ts}`,
+            workerName: w.name,
+            ts,
+            tsMs,
+            seq: i,
+            text,
+            status,
+            badge,
+          };
+          if (mapKey) entryByItemKey.set(mapKey, entry);
+          rows.push(entry);
+        }
+        continue;
+      }
+
+      // Structured web_search compact log row (deduplicates paired start/update/end)
+      const searchM = raw.match(/^(?:Web search|Search):\s*(.+)$/i);
+      if (itemType === 'web_search' || evType === 'web_search' || searchM) {
+        const query = String((searchM ? searchM[1] : '') || ev?.query || raw || '').trim();
+        if (!query && !itemId) continue;
+        const rawStatus = String(ev?.status || '').trim().toLowerCase();
+        const isRunningSearch =
+          rawStatus === 'in_progress' ||
+          rawStatus === 'running' ||
+          (evType === 'item.started' && rawStatus !== 'completed' && rawStatus !== 'failed');
+        const isFailSearch = rawStatus === 'failed';
+        const text = cleanActivityLine(query ? `Search: ${query}` : 'Search', 280);
+        const status = isFailSearch ? 'fail' : isRunningSearch ? 'running' : 'ok';
+        const badge = isFailSearch ? '✕' : isRunningSearch ? '●' : '✓';
+        const mapKey = itemId ? `search:${itemId}` : null;
+        const normQuery = query ? query.replace(/\s+/g, ' ').trim().toLowerCase() : '';
+
+        let existing = null;
+        if (mapKey && entryByItemKey.has(mapKey)) {
+          existing = entryByItemKey.get(mapKey);
+        } else if (normQuery && pendingSearchByQuery.has(normQuery)) {
+          existing = pendingSearchByQuery.get(normQuery);
+          if (!isRunningSearch) pendingSearchByQuery.delete(normQuery);
+        } else if (
+          !itemId &&
+          normQuery &&
+          lastSearchEntry &&
+          lastSearchQuery === normQuery &&
+          rows[rows.length - 1] === lastSearchEntry
+        ) {
+          existing = lastSearchEntry;
+        }
+
+        if (existing) {
+          existing.text = text;
+          existing.status = status;
+          existing.badge = badge;
+          existing.ts = ts || existing.ts;
+          existing.tsMs = tsMs || existing.tsMs;
+          lastSearchEntry = existing;
+          lastSearchQuery = normQuery;
+        } else {
+          const entry = {
+            key: `${w.name}:${i}:${ts}`,
+            workerName: w.name,
+            ts,
+            tsMs,
+            seq: i,
+            text,
+            status,
+            badge,
+          };
+          if (mapKey) entryByItemKey.set(mapKey, entry);
+          if (isRunningSearch && normQuery) pendingSearchByQuery.set(normQuery, entry);
+          lastSearchEntry = entry;
+          lastSearchQuery = normQuery;
+          rows.push(entry);
         }
         continue;
       }
@@ -1620,7 +2346,8 @@ export function buildCompactLogEntries(planWorkers, targetWorkers, workerStates)
       const isFail =
         evType === 'error' || evType === 'turn.failed' || /^(Error|Execution error|Turn failed):/i.test(raw);
       if (isFail) {
-        const errText = raw || String(ev?.error || 'Error');
+        const errText =
+          raw || stringifyErrorValue(ev?.error, '') || stringifyErrorValue(ev?.message, 'Error');
         const normalizedErr = normalizeErrorMessage(errText);
         const existingFail = turnFailEntries.find((entry) =>
           errorBodiesMatch(entry._normalizedErr || entry.text, normalizedErr || errText),

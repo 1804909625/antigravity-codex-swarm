@@ -2,7 +2,7 @@
 
 **简体中文（当前）** | [English](./README.en.md)
 
-> 极简、纯直连的 **Google Antigravity** 多代理插件（`v2.7.0`）：直接基于 OpenAI 官方开源的 **`@openai/codex-sdk`** 驱动本机官方 Rust `codex` 二进制并发执行多代理任务（**零原生 Swarm 桥接层、零 Gemini 传话壳**）。内置 **右侧 `aux_pane` Sidecar 对话工作台（零点击自动绑定当前对话，含四视图实时看板、完整 Codex 执行时间线、配额监控与设置中心）**、**按会话独立记忆与策略覆盖**、**零超时行内审批与修订卡片（`✓ 同意并启动` / `拒绝（附修改意见）`）**、**严格 Git Worktree 隔离防误改保护**、**Codex 账户与实时配额监控**，以及 **归档优先（默认 `7d` 保留、设置页默认折叠防误点）的工作树与历史清理系统**。
+> 极简、纯直连的 **Google Antigravity** 多代理插件（`v2.7.1`）：直接基于 OpenAI 官方开源的 **`@openai/codex-sdk`** 驱动本机官方 Rust `codex` 二进制并发执行多代理任务（**零原生 Swarm 桥接层、零 Gemini 传话壳**）。内置 **右侧 `aux_pane` Sidecar 对话工作台（零点击自动绑定当前对话，含 SSE 实时推送、四视图实时看板、完整 Codex 执行时间线、配额监控与设置中心）**、**按会话独立记忆与策略覆盖**、**零超时行内审批与修订卡片（`✓ 同意并启动` / `拒绝（附修改意见）`）**、**严格 Git Worktree 隔离防误改保护**、**Codex 账户与实时配额监控**，以及 **归档优先（默认 `7d` 保留、设置页默认折叠防误点）的工作树与历史清理系统**。
 
 ---
 
@@ -12,12 +12,12 @@
 - **零点击自动绑定当前对话（`sidecars/codex_swarm_board`）**：
   - 由插件内置 Sidecar（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`）原生承载，通过 `/preload.js` 读取 `window.sidecar.conversationId` 实现 **零点击自动绑定当前对话**，无需手动挑选会话；
   - 支持 **`window.sidecar.ui.toggleConversation`** 跨会话一键跳转与 `toggleAuxPane` 侧栏文件预览；
-  - 与 MCP Server 共享同一份 `plugin_data/codex-swarm` 持久化数据目录，通过白名单受控的 `/api/tool` 进程内 MCP 桥接执行面板操作，并通过磁盘持久化停止信号（`stopRequestedAt`）实现跨进程安全中止；
-  - 也可在对话中通过 `[Open Codex Swarm](sidecar://codex-swarm/codex_swarm_board/?auto_open=false)` 快捷打开，点击顶部 **`⚙ 设置`** 即可集中管理 Codex 实时配额、全局默认策略 / 本会话策略覆盖与资源回收。
+  - 与 MCP Server 通过共享模块 `src/data-dir.mjs` 统一解析同一份 `plugin_data/codex-swarm` 持久化数据目录，通过白名单受控的 `/api/tool` 进程内 MCP 桥接执行面板操作，并通过 SSE `/api/events`（配合 `/api/rev` 轻量回退）实时推送状态变更，经磁盘持久化停止信号（`stopRequestedAt`）实现跨进程安全中止；
+  - 也可在对话中通过 `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` 快捷打开，点击顶部 **`⚙ 设置`** 即可集中管理 Codex 实时配额、全局默认策略 / 本会话策略覆盖与资源回收。
 - **四视图零闪烁看板（暗色 / 亮色 WCAG AA `>= 4.5:1` 高对比主题 + 320px/420px 窄栏自适应 + 中英双语）**：
   - **`总览（Overview）`**：目标卡片、任务进度清单、子代理真实运行状态胶囊与团队网格，点击直达对应子代理；
-  - **`实况流（Live Feed）`**：原生对话气泡流 + 紧凑原始日志双模式切换，完整还原 Codex 命令输出（可展开完整 stdout/stderr）、思考过程、正文/GFM 表格，并自动跟随最新消息滚动；
-  - **`子代理（Workers）`**：完整多轮对话记录（每轮 `prompt` 与 `response`，单轮安全上限 12,000 字符）、可点击改动文件列表，以及底部 **`Ctrl+Enter` 快捷追问输入框**（调用 `codex_worker_send` 续接官方 `resumeThread()`）；
+  - **`实况流（Live Feed）`**：原生对话气泡流 + 紧凑原始日志双模式切换，完整还原 Codex 命令输出（单条命令输出上限 **8,000 字符**，按 UTF-8 / 码点边界安全首尾截断并显示总字节数，可展开查看 stdout/stderr）、思考过程、正文/GFM 表格（单条 `agent_message` 时间线事件上限 **12,000 字符**，单轮事件归档总负载按 UTF-8 字节受控于 **180 KiB** 预算内），并自动跟随最新消息滚动；
+  - **`子代理（Workers）`**：完整多轮对话记录（每轮 `prompt` 与最终答复 `response` 上限 **40,000 字符**）、可点击改动文件列表、卡片级单人停止按钮，以及底部 **`Ctrl+Enter` 快捷追问输入框**（调用 `codex_worker_send` 续接官方 `resumeThread()`）；
   - **`关系图（Graph）`**：原生 SVG + 10 种动态蜜蜂头像组成的有机星型拓扑，支持拖拽与一键重排，悬浮/聚焦提示框自动钳制在画布边界内不裁切。
 
 ### 2. 按会话独立记忆（`conversations/<cid>.json`）与会话级策略覆盖
@@ -62,7 +62,7 @@
 | `codex_plan_create` | 创建会话隔离的子代理计划并渲染零超时行内审批与修订卡片 |
 | `codex_plan_approve` | 原子锁定并校验 `expectedUpdatedAt` 审批/修订/取消计划；支持 `launch: true` 一步启动 |
 | `codex_swarm_run` | 校验审批门禁、严格分配 Git Worktree 并并发启动全部 Codex Worker（`< 1s` 返回） |
-| `codex_swarm_wait` | 事件驱动等待（零轮询，上限 45s），任一 Worker 结束或过期死进程租约恢复即刻返回 |
+| `codex_swarm_wait` | 混合等待（上限 45s）：同进程本地 Worker 采用事件驱动（`EventEmitter`）完成即刻唤醒；跨进程 Worker 采用 250ms 轻量短轮询监控磁盘状态与死进程过期租约恢复 |
 | `codex_worker_send` | 调用官方 `resumeThread(threadId)` 向可续聊 Worker 追发多轮指令（面板与主对话均可用） |
 | `codex_worker_stop` | 通过 `AbortController` 与跨进程 `stopRequestedAt` 信号立即中止单个或全部 Worker，支持 `cleanupWorktree: true` |
 | `codex_worker_status` | 查询指定会话/计划的实时状态、活动、真实 `threadId`、Token、分支与改动文件 |
@@ -98,34 +98,38 @@ cd ~/.gemini/config/plugins/codex-swarm
 npm install --omit=dev
 ```
 
-### 本地开发构建、升级同步与安装目录校验（Windows PowerShell）
+### 本地开发构建、原子同步升级与校验
 
-仓库已包含预构建单文件 UI（`ui/app.html`、`ui/approval-card.html`）。如果你在本地开发目录拉取或修改了源码（包括 `ui-src/`、`src/`、`sidecars/`），请按以下步骤重新打包、同步到 Antigravity 插件目录并校验版本：
+仓库已包含预构建单文件 UI（`ui/app.html`、`ui/approval-card.html`）。如果你需要从源码开发、修改或升级同步（包括 `ui-src/`、`src/`、`sidecars/`），请务必使用**独立的本地开发克隆目录**（例如 `D:\dev\antigravity-codex-swarm` 或 `~/dev/antigravity-codex-swarm`，不要直接与已安装插件目录重叠或互相嵌套），然后通过内置的原子分阶段同步脚本 `scripts/sync-plugin.mjs` 完成同步：
 
+- `scripts/sync-plugin.mjs` 会先在目标目录同卷的临时暂存目录完成复制、100% SHA-256 校验以及所有 `.mjs` / `.js` 文件的 `node --check` 语法检查；**任意检查失败都不会触碰目标安装目录**；
+- 同步完成后会基于 `.codex-swarm-manifest.json` 自动清理已移除的旧托管文件与空子目录，并始终保留目标目录中的 `node_modules/`、跳过 `.git/`。
+
+**Windows (PowerShell 5.1+):**
 ```powershell
-# 1. 在源码仓库目录重新打包单文件 UI（需要已安装 devDependencies）
+# 在独立开发克隆目录执行（不要在 ~/.gemini/config/plugins/codex-swarm 内直接同步自身）
+# 1. 重新打包单文件 UI（需要已安装 devDependencies）
 npm.cmd run build:ui
 if ($LASTEXITCODE -ne 0) { throw "build:ui failed" }
 
-# 2. 将最新文件同步到 Antigravity 已安装插件目录（保留目标目录的 node_modules，不复制 .git）
-$src = (Get-Location).Path
+# 2. 预演查看变更（可选）
+node scripts/sync-plugin.mjs --dry-run
+
+# 3. 原子分阶段同步到 Antigravity 已安装插件目录并自动执行 SHA-256 与语法校验
+node scripts/sync-plugin.mjs
+if ($LASTEXITCODE -ne 0) { throw "sync-plugin failed" }
+
+# 4. 核对已安装版本号（应均为 2.7.1）
 $dst = "$env:USERPROFILE\.gemini\config\plugins\codex-swarm"
-New-Item -ItemType Directory -Force -Path $dst | Out-Null
-
-foreach ($f in @('package.json','package-lock.json','plugin.json','hooks.json','mcp_config.json','README.md','README.en.md')) {
-  Copy-Item -Force (Join-Path $src $f) (Join-Path $dst $f)
-}
-foreach ($d in @('assets','src','hooks','skills','sidecars','ui-src','ui')) {
-  $targetDir = Join-Path $dst $d
-  if (Test-Path $targetDir) { Remove-Item -Recurse -Force $targetDir }
-  Copy-Item -Recurse -Force (Join-Path $src $d) $targetDir
-}
-
-# 3. 检查已安装版本号（应均为 2.7.0）并验证核心入口语法
 (Get-Content (Join-Path $dst 'plugin.json')  -Raw | ConvertFrom-Json).version
 (Get-Content (Join-Path $dst 'package.json') -Raw | ConvertFrom-Json).version
-node --check (Join-Path $dst 'src\server.mjs')
-node --check (Join-Path $dst 'sidecars\codex_swarm_board\main.mjs')
+```
+
+**macOS / Linux:**
+```bash
+# 在独立开发克隆目录执行
+npm run build:ui
+node scripts/sync-plugin.mjs --target ~/.gemini/config/plugins/codex-swarm
 ```
 
 > **重载生效**：首次安装或升级同步（特别是更新了 MCP Server 或 `sidecars/codex_swarm_board`）后，请在 Antigravity 中执行 **Reload Window** 或重启 Antigravity，使新版本插件、Sidecar 与 MCP 工具立即生效。
@@ -155,21 +159,22 @@ node --check (Join-Path $dst 'sidecars\codex_swarm_board\main.mjs')
 
 ```text
 antigravity-codex-swarm/
-├── plugin.json                            # Antigravity 插件清单（v2.7.0）
+├── plugin.json                            # Antigravity 插件清单（v2.7.1）
 ├── mcp_config.json                        # stdio MCP Server 注册配置（9 个核心工具 eager 加载）
 ├── hooks.json                             # SessionStart / PreInvocation / PostToolUse 轻量活跃会话跟踪 Hook
-├── hooks/sync-approval.mjs                # 记录 last-active-conversation.json 及兼容审批状态同步
+├── hooks/sync-approval.mjs                # 记录 last-active-conversation.json 及全量反向流式审批同步
 ├── sidecars/codex_swarm_board/
 │   ├── sidecar.json                       # 右侧 aux_pane 内置 Sidecar 清单（SIDECAR_UI_ENTRYPOINT_AUX_PANE）
-│   └── main.mjs                           # Sidecar HTTP 服务、/preload.js 注入与受控 /api/tool 桥接
+│   └── main.mjs                           # Sidecar HTTP 服务、SSE /api/events 实时推送、/api/rev 与 /api/tool 桥接
 ├── skills/codex-swarm/SKILL.md            # /codex-swarm 协调器直连与行内审批规范
 ├── src/
-│   ├── models.mjs                         # models_cache.json 最新到最旧单分组解析与校验
+│   ├── data-dir.mjs                       # MCP / Sidecar / Hook 共享 plugin_data 目录唯一解析模块
+│   ├── models.mjs                         # models_cache.json 最新到最旧单分组解析与容错校验
 │   ├── router.mjs                         # global_fixed / agent_auto 白名单、推理等级锁与默认 7d 归档策略
-│   ├── store.mjs                          # 全局配置锁合并、conversations/<cid>.json 独立记忆/覆盖与计划锁
-│   ├── codex-runner.mjs                   # @openai/codex-sdk 直连执行器、严格 Git Worktree、多实例租约与跨进程中止
+│   ├── store.mjs                          # PID 感知锁与心跳续期、故障关闭持久化、独立记忆/覆盖与计划/Worker 锁
+│   ├── codex-runner.mjs                   # @openai/codex-sdk 直连执行器、严格 Git Worktree、UTF-8 归档预算与跨进程中止
 │   ├── codex-status.mjs                   # 本机 Codex 账号、5h/7d 与 extraLimits 配额状态服务
-│   ├── reclaimer.mjs                      # 防呆资源清理器（互斥锁、默认 7d 归档保留、过期空草稿清理与脏树保护）
+│   ├── reclaimer.mjs                      # 防呆资源清理器（锁内重算 TTL、默认 7d 归档保留、过期空草稿/0-worker 收敛与脏树保护）
 │   └── server.mjs                         # MCP Server、工具集与行内审批卡片 MCP App 资源注册
 ├── ui-src/
 │   ├── i18n.js                            # zh-CN / en 100% 对齐双语词典
@@ -177,10 +182,12 @@ antigravity-codex-swarm/
 │   ├── bee-avatars.js                     # 10 种动态蜜蜂头像与蜂王标志 SVG
 │   ├── feed-utils.js                      # 对话轮次聚合、实况活动清洗与紧凑日志构造
 │   ├── shared.js                          # 共享模型选择与行内审批成员编辑器
-│   ├── app.js                             # 右侧 Sidecar 增量 DOM 工作台（零点击自动绑定 + 四视图 + 设置中心）
+│   ├── app.js                             # 右侧 Sidecar 增量 DOM 工作台（零点击自动绑定 + SSE + 四视图 + 设置中心）
 │   └── approval-card.js                   # 零超时行内审批/修订卡片（expectedUpdatedAt 保护 + 重试通知）
 ├── ui/                                    # esbuild 预构建单文件自包含 HTML 产物（严格 CSP 兼容）
-├── scripts/build-ui.mjs                   # esbuild 单文件打包脚本
+├── scripts/
+│   ├── build-ui.mjs                       # esbuild 单文件打包脚本
+│   └── sync-plugin.mjs                    # 同卷原子暂存同步、SHA-256/语法预检与托管清单清理脚本
 └── tests/                                 # 后端并发/隔离/Sidecar 与真 Chrome 视觉/对比度/溢出 E2E 回归套件
 ```
 

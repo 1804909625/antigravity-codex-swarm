@@ -344,6 +344,23 @@ export const DICTIONARIES = {
     toastSyncFailed: '同步失败：{error}',
     toastSaveFailed: '保存失败：{error}',
     toastConnectFailed: '面板连接失败：{error}',
+    codexStatusRefreshFailed: '刷新 Codex 状态失败：{error}',
+    // v2.7.1 Workspace labels, permissions, active-run banner & card stop
+    workspaceShareLabel: '独立分支隔离',
+    workspaceShareTip:
+      '自动创建独立 Git 工作树与临时分支，不直接修改主目录，适合并行写代码',
+    workspaceInheritLabel: '直接当前目录',
+    workspaceInheritTip:
+      '直接在当前项目目录运行，不建副本，适合只读调研或非 Git 项目',
+    workspaceBranchLabel: '独立分支隔离 (branch)',
+    workspaceBranchTip: '兼容旧计划的独立 Git 分支隔离工作树',
+    sandboxReadOnly: '只读',
+    sandboxWorkspaceWrite: '可写',
+    ownedPathsTitle: '授权路径范围',
+    newActivePlanBanner: '本会话有新的运行中任务：{title}',
+    switchToLatestActiveBtn: '切换查看',
+    workerCardStopBtn: '停止',
+    workerCardStopConfirm: '确认停止',
     // Inline approval card
     cardLoading: '正在加载子代理清单...',
     cardLoadError: '加载子代理清单失败：{error}',
@@ -412,6 +429,10 @@ export const DICTIONARIES = {
     cardRevisionNoteLabel: '修改意见：',
     cardApproveBtn: '✓ 同意并启动',
     cardApprovingBtn: '正在启动…',
+    cardExpandRosterBtn: '展开详情',
+    cardCollapseRosterBtn: '收起详情',
+    cardExpandRosterTitle: '展开查看只读子代理清单',
+    cardCollapseRosterTitle: '收起子代理清单',
     cardRejectBtn: '拒绝',
     cardRejectDrawerTitle: '拒绝本次申请或填写修改意见（选填）',
     cardRejectPlaceholder:
@@ -772,6 +793,23 @@ export const DICTIONARIES = {
     toastSyncFailed: 'Sync failed: {error}',
     toastSaveFailed: 'Save failed: {error}',
     toastConnectFailed: 'Panel connection failed: {error}',
+    codexStatusRefreshFailed: 'Failed to refresh Codex status: {error}',
+    // v2.7.1 Workspace labels, permissions, active-run banner & card stop
+    workspaceShareLabel: 'Isolated Worktree',
+    workspaceShareTip:
+      'Creates an isolated Git worktree & branch without touching the main working tree; best for parallel coding',
+    workspaceInheritLabel: 'Direct Workspace',
+    workspaceInheritTip:
+      'Runs directly in the current workspace without creating a copy; best for read-only tasks or non-Git repos',
+    workspaceBranchLabel: 'Isolated Worktree (branch)',
+    workspaceBranchTip: 'Legacy isolated Git worktree branch mode',
+    sandboxReadOnly: 'Read-only',
+    sandboxWorkspaceWrite: 'Writable',
+    ownedPathsTitle: 'Allowed paths',
+    newActivePlanBanner: 'New active run in this conversation: {title}',
+    switchToLatestActiveBtn: 'Switch',
+    workerCardStopBtn: 'Stop',
+    workerCardStopConfirm: 'Confirm Stop',
     // Inline approval card
     cardLoading: 'Loading subagent roster...',
     cardLoadError: 'Failed to load subagent roster: {error}',
@@ -841,6 +879,10 @@ export const DICTIONARIES = {
     cardRevisionNoteLabel: 'Revision feedback: ',
     cardApproveBtn: '✓ Approve & Launch',
     cardApprovingBtn: 'Launching…',
+    cardExpandRosterBtn: 'Details',
+    cardCollapseRosterBtn: 'Hide',
+    cardExpandRosterTitle: 'Expand read-only subagent roster',
+    cardCollapseRosterTitle: 'Collapse subagent roster',
     cardRejectBtn: 'Reject',
     cardRejectDrawerTitle: 'Reject or Request Changes (Optional)',
     cardRejectPlaceholder:

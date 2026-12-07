@@ -77,43 +77,73 @@ export function deriveModelGroup(slug, visibility = 'list') {
 }
 
 function normalizeModel(raw) {
-  const slug = String(raw.slug || '').trim();
-  const displayName = String(raw.display_name || slug).trim();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const slug =
+    typeof raw.slug === 'string'
+      ? raw.slug.trim()
+      : typeof raw.slug === 'number' && Number.isFinite(raw.slug)
+        ? String(raw.slug).trim()
+        : '';
+  if (!slug) {
+    return null;
+  }
+  const displayName = (
+    typeof raw.display_name === 'string' && raw.display_name.trim()
+      ? raw.display_name
+      : slug
+  ).trim();
   const visibility = raw.visibility === 'hide' ? 'hide' : 'list';
   const version = parseModelVersion(slug);
   const supportedReasoningLevels = Array.isArray(raw.supported_reasoning_levels)
     ? raw.supported_reasoning_levels
+        .filter((r) => r && typeof r === 'object' && !Array.isArray(r))
         .map((r) => ({
-          effort: String(r?.effort || '').trim().toLowerCase(),
-          description: String(r?.description || '').trim(),
+          effort:
+            typeof r.effort === 'string' ? r.effort.trim().toLowerCase() : '',
+          description:
+            typeof r.description === 'string' ? r.description.trim() : '',
         }))
         .filter((r) => r.effort)
     : [];
 
-  const defaultReasoningLevel = String(
-    raw.default_reasoning_level ||
-      supportedReasoningLevels[0]?.effort ||
-      'medium',
+  const defaultReasoningLevel = (
+    typeof raw.default_reasoning_level === 'string' &&
+    raw.default_reasoning_level.trim()
+      ? raw.default_reasoning_level
+      : supportedReasoningLevels[0]?.effort || 'medium'
   )
     .trim()
     .toLowerCase();
 
   const serviceTiers = Array.isArray(raw.service_tiers)
     ? raw.service_tiers
-        .map((t) => ({
-          id: String(t?.id || '').trim(),
-          name: String(t?.name || t?.id || '').trim(),
-          description: String(t?.description || '').trim(),
-        }))
+        .filter((t) => t && typeof t === 'object' && !Array.isArray(t))
+        .map((t) => {
+          const id = typeof t.id === 'string' ? t.id.trim() : '';
+          const name =
+            typeof t.name === 'string' && t.name.trim() ? t.name.trim() : id;
+          return {
+            id,
+            name,
+            description:
+              typeof t.description === 'string' ? t.description.trim() : '',
+          };
+        })
         .filter((t) => t.id)
     : [];
 
   return {
     slug,
     displayName,
-    description: String(raw.description || '').trim(),
+    description:
+      typeof raw.description === 'string' ? raw.description.trim() : '',
     visibility,
-    priority: typeof raw.priority === 'number' ? raw.priority : 999,
+    priority:
+      typeof raw.priority === 'number' && Number.isFinite(raw.priority)
+        ? raw.priority
+        : 999,
     version,
     group: deriveModelGroup(slug, visibility),
     defaultReasoningLevel,
@@ -156,8 +186,24 @@ export function loadCodexCatalog({
     };
   }
 
-  const rawModels = Array.isArray(parsed?.models) ? parsed.models : [];
-  const normalized = rawModels.map(normalizeModel).filter((m) => m.slug);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      cachePath,
+      fetchedAt: null,
+      clientVersion: null,
+      error: `Invalid models cache format at ${cachePath}: expected a JSON object.`,
+      models: [],
+      allModels: [],
+      groups: [],
+    };
+  }
+
+  const rawModels = Array.isArray(parsed.models) ? parsed.models : [];
+  const normalized = rawModels
+    .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
+    .map(normalizeModel)
+    .filter((m) => m && m.slug);
 
   const visibleModels = normalized
     .filter((m) => m.visibility === 'list')

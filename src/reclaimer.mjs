@@ -37,8 +37,9 @@ export function isValidUuid(value) {
 
 /**
  * Call native `codex delete --force <UUID>` serially (never scans ~/.codex/sessions).
- * Idempotent: treats "not found / already deleted" (including Codex 0.174's bare
- * "Error: failed to delete session" when no IO/lock/permission/timeout failure occurred) as success.
+ * Idempotent: treats ONLY explicit "not found / already deleted" responses (without
+ * I/O, permission, lock, corruption, or timeout errors) as alreadyGone success.
+ * Generic failures (such as bare "Error: failed to delete session") are NOT treated as deleted.
  */
 export function deleteCodexSessionByUuid(uuid, { codexBinary = null } = {}) {
   const cleanUuid = String(uuid || '').trim();
@@ -69,7 +70,7 @@ export function deleteCodexSessionByUuid(uuid, { codexBinary = null } = {}) {
   }
 
   const combined = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
-  if (res.status === 0) {
+  if (res.status === 0 && !res.signal) {
     return {
       ok: true,
       alreadyGone: false,
@@ -77,24 +78,15 @@ export function deleteCodexSessionByUuid(uuid, { codexBinary = null } = {}) {
     };
   }
 
-  // Detect explicit non-fatal "not found" responses
-  if (
+  // Detect explicit non-fatal "not found" responses (never mask IO/permission/lock/timeout errors)
+  const isExplicitNotFound =
     /not found|no such session|does not exist|no matching session|already deleted|unknown session/i.test(
       combined,
-    )
-  ) {
-    return {
-      ok: true,
-      alreadyGone: true,
-      output: combined,
-    };
-  }
-
-  // Codex 0.174.0 outputs literally "Error: failed to delete session" (exit 1) when a UUID is absent
-  const isBareMissingIn0174 =
-    /^Error:\s*failed to delete session$/i.test(combined) &&
-    !/locked|busy|permission|denied|access|timeout|ebusy|eperm|eacces/i.test(combined);
-  if (isBareMissingIn0174) {
+    ) &&
+    !/locked|busy|permission|denied|access|timeout|timed?\s*out|i\/o error|eio|ebusy|eperm|eacces|enospc|corrupt/i.test(
+      combined,
+    );
+  if (isExplicitNotFound) {
     return {
       ok: true,
       alreadyGone: true,
@@ -105,7 +97,11 @@ export function deleteCodexSessionByUuid(uuid, { codexBinary = null } = {}) {
   return {
     ok: false,
     alreadyGone: false,
-    error: combined || `codex delete exited with code ${res.status}`,
+    error:
+      combined ||
+      (res.signal
+        ? `codex delete terminated by signal ${res.signal}`
+        : `codex delete exited with code ${res.status}`),
   };
 }
 
@@ -226,6 +222,67 @@ export class CodexResourceReclaimer {
     return draftLatestMs > 0 && nowMs - draftLatestMs < FRESH_DRAFT_GRACE_MS;
   }
 
+  #computePlanLatestActivityMs(plan, states = []) {
+    let latestMs = Math.max(
+      Date.parse(plan?.updatedAt || '') || 0,
+      Date.parse(plan?.createdAt || '') || 0,
+      Date.parse(plan?.launchedAt || '') || 0,
+      Date.parse(plan?.cancelledAt || '') || 0,
+      Date.parse(plan?.revisedAt || '') || 0,
+    );
+    for (const ws of Array.isArray(states) ? states : []) {
+      const wsMs = Math.max(
+        Date.parse(ws?.finishedAt || '') || 0,
+        Date.parse(ws?.updatedAt || '') || 0,
+        Date.parse(ws?.createdAt || '') || 0,
+      );
+      if (wsMs > latestMs) {
+        latestMs = wsMs;
+      }
+    }
+    return latestMs;
+  }
+
+  #isAbandonedZeroWorkerLaunchedPlan(plan, rosterNames, states, planCutoffMs) {
+    if (!plan || plan.status !== 'launched' || states.length > 0) {
+      return { abandoned: false, hasActiveRunner: false };
+    }
+    for (const wName of rosterNames) {
+      if (
+        this.runner &&
+        typeof this.runner.isWorkerActive === 'function' &&
+        this.runner.isWorkerActive(plan.id, wName)
+      ) {
+        return { abandoned: false, hasActiveRunner: true };
+      }
+    }
+    if (rosterNames.length === 0) {
+      // A launched plan with 0 workers in its roster can never spawn any worker.
+      return { abandoned: true, hasActiveRunner: false };
+    }
+    // Crashed launched plan with roster entries but 0 worker state files ever written:
+    // converge safely only once genuinely expired beyond planCutoffMs (24h+ retention)
+    // so an in-progress launch is never raced.
+    const planActivityMs = this.#computePlanLatestActivityMs(plan, []);
+    return {
+      abandoned: Boolean(planActivityMs > 0 && planActivityMs <= planCutoffMs),
+      hasActiveRunner: false,
+    };
+  }
+
+  #listPlanIdsFailClosed() {
+    let files = [];
+    try {
+      files = fs
+        .readdirSync(this.store.plansDir)
+        .filter((f) => f.endsWith('.json'));
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return [];
+      throw err;
+    }
+    return files.map((f) => f.slice(0, -'.json'.length));
+  }
+
   #withSortedWorkerLocks(planId, workerNames, fn, lockOptions = WORKER_RECLAIM_LOCK_OPTIONS) {
     const uniqueSorted = [
       ...new Set(workerNames.map((n) => String(n || '').trim()).filter(Boolean)),
@@ -252,14 +309,41 @@ export class CodexResourceReclaimer {
       (Array.isArray(protectedPlanIds) ? protectedPlanIds : []).filter(Boolean),
     );
     const nowMs = this.nowFn();
-    const plans = this.store.listAllPlans();
+    let ttlHours = 168;
+    try {
+      ttlHours = normalizeReclaimTtlHours(
+        this.store.getSettings().reclaimTtlHours,
+        168,
+      );
+    } catch {
+      ttlHours = 168;
+    }
+    const planCutoffMs = nowMs - Math.max(ttlHours, 24) * 3600 * 1000;
+
+    let planIds = [];
+    try {
+      planIds = this.#listPlanIdsFailClosed();
+    } catch {
+      planIds = [];
+    }
+
     let reclaimableSessions = 0;
     let reclaimableWorktrees = 0;
     let dirtyWorktrees = 0;
     let reclaimablePlans = 0;
 
-    for (const plan of plans) {
-      const states = this.store.listWorkerStates(plan.id);
+    for (const id of planIds) {
+      let plan;
+      let states;
+      try {
+        plan = this.store.getPlan(id);
+        if (!plan) continue;
+        states = this.store.listWorkerStates(plan.id);
+      } catch {
+        // Fail closed: never count unreadable/corrupt plans or workers as reclaimable
+        continue;
+      }
+
       const stateByName = new Map();
       for (const st of states) {
         if (st?.workerName) stateByName.set(st.workerName, st);
@@ -274,15 +358,28 @@ export class CodexResourceReclaimer {
         rosterNames.length > 0 ? true : states.length > 0;
 
       if (plan.status === 'launched') {
-        for (const wName of rosterNames) {
-          if (!stateByName.has(wName)) {
-            planHasFinishedWorkers = false;
-            if (
-              this.runner &&
-              typeof this.runner.isWorkerActive === 'function' &&
-              this.runner.isWorkerActive(plan.id, wName)
-            ) {
-              planHasActive = true;
+        const zeroWorkerEval = this.#isAbandonedZeroWorkerLaunchedPlan(
+          plan,
+          rosterNames,
+          states,
+          planCutoffMs,
+        );
+        if (zeroWorkerEval.abandoned) {
+          planHasFinishedWorkers = true;
+        } else {
+          if (zeroWorkerEval.hasActiveRunner) {
+            planHasActive = true;
+          }
+          for (const wName of rosterNames) {
+            if (!stateByName.has(wName)) {
+              planHasFinishedWorkers = false;
+              if (
+                this.runner &&
+                typeof this.runner.isWorkerActive === 'function' &&
+                this.runner.isWorkerActive(plan.id, wName)
+              ) {
+                planHasActive = true;
+              }
             }
           }
         }
@@ -336,7 +433,16 @@ export class CodexResourceReclaimer {
       }
     }
 
-    const persisted = this.store.getReclaimStatus();
+    let persisted = {
+      lastReclaimAt: null,
+      lastReclaimMode: null,
+      lastSummary: null,
+    };
+    try {
+      persisted = this.store.getReclaimStatus();
+    } catch {
+      // ignore corrupt status file for read-only stats display
+    }
     return {
       reclaimableSessions,
       reclaimableWorktrees,
@@ -357,6 +463,7 @@ export class CodexResourceReclaimer {
    * - When `dirtyWorktreesOnly: true`, ONLY cleans dirty worktrees of finished workers
    *   without deleting Codex sessions, clean worktrees, or plan histories.
    * - Rejects conflicting `dirtyWorktreesOnly: true` + `forceAllFinished: true` with `CONFLICTING_RECLAIM_FLAGS`.
+   * - Fail-closed on non-ENOENT I/O or corrupt JSON errors: aborts the sweep/entry without deleting anything.
    */
   async reclaim({
     mode = 'manual',
@@ -385,7 +492,36 @@ export class CodexResourceReclaimer {
       };
     }
 
-    const settings = this.store.getSettings();
+    const summary = {
+      reclaimedSessions: 0,
+      alreadyGoneSessions: 0,
+      reclaimedWorktrees: 0,
+      reclaimedPlans: 0,
+      skippedRunning: 0,
+      skippedNotExpired: 0,
+      skippedDirtyWorktrees: 0,
+      failedSessions: 0,
+      failedWorktrees: 0,
+      errors: [],
+    };
+
+    // B4: Fail closed if settings.json cannot be read or is corrupt — NEVER fall back
+    // to DEFAULT_SETTINGS (autoReclaimEnabled: true) and NEVER delete anything.
+    let settings;
+    try {
+      settings = this.store.getSettings();
+    } catch (err) {
+      const errMsg = `settings read failed: ${err?.message || String(err)}`;
+      summary.errors.push(errMsg);
+      return {
+        skipped: true,
+        reason: 'settings_read_failed',
+        mode,
+        error: errMsg,
+        summary,
+      };
+    }
+
     const isAutoMode = mode === 'startup' || mode === 'periodic';
     if (isAutoMode && !settings.autoReclaimEnabled) {
       return {
@@ -415,19 +551,6 @@ export class CodexResourceReclaimer {
       ].filter(Boolean),
     );
 
-    const summary = {
-      reclaimedSessions: 0,
-      alreadyGoneSessions: 0,
-      reclaimedWorktrees: 0,
-      reclaimedPlans: 0,
-      skippedRunning: 0,
-      skippedNotExpired: 0,
-      skippedDirtyWorktrees: 0,
-      failedSessions: 0,
-      failedWorktrees: 0,
-      errors: [],
-    };
-
     const reposToPrune = new Set();
     const explicitTargetIds = new Set();
     if (planId) explicitTargetIds.add(String(planId));
@@ -438,18 +561,47 @@ export class CodexResourceReclaimer {
     }
 
     try {
-      let plans = [];
+      const candidateIds = [];
       if (planId || Array.isArray(planIds)) {
         for (const id of explicitTargetIds) {
-          const single = this.store.getPlan(id);
-          if (single) plans.push(single);
+          candidateIds.push(id);
         }
       } else {
-        plans = this.store.listAllPlans();
+        try {
+          candidateIds.push(...this.#listPlanIdsFailClosed());
+        } catch (err) {
+          const errMsg = `plans directory read failed: ${err?.message || String(err)}`;
+          summary.errors.push(errMsg);
+          return {
+            skipped: true,
+            reason: 'plans_read_failed',
+            mode,
+            error: errMsg,
+            summary,
+          };
+        }
       }
 
-      for (const plan of plans) {
-        const states = this.store.listWorkerStates(plan.id);
+      for (const id of candidateIds) {
+        let plan;
+        try {
+          plan = this.store.getPlan(id);
+        } catch (err) {
+          summary.errors.push(`${id} plan read: ${err?.message || String(err)}`);
+          continue;
+        }
+        if (!plan) continue;
+
+        let states;
+        try {
+          states = this.store.listWorkerStates(plan.id);
+        } catch (err) {
+          summary.errors.push(
+            `${plan.id} worker states read: ${err?.message || String(err)}`,
+          );
+          continue;
+        }
+
         const stateByName = new Map();
         for (const st of states) {
           if (st?.workerName) stateByName.set(st.workerName, st);
@@ -461,22 +613,32 @@ export class CodexResourceReclaimer {
         let planHasActiveOrPending = false;
         let planHasRemainingWorktree = false;
         let planHasUnreclaimedSession = false;
-        let latestPlanFinishedMs = Date.parse(plan.updatedAt || plan.createdAt || '') || 0;
+        let planHasReadError = false;
+        let latestPlanFinishedMs = this.#computePlanLatestActivityMs(plan, states);
 
-        // Protect launched plans whose roster includes any uninitialized worker with no state file yet
+        // Protect launched plans whose roster includes uninitialized workers,
+        // while allowing 0-worker crashed/abandoned launched plans to converge safely.
         if (plan.status === 'launched') {
-          if (rosterNames.length === 0 && states.length === 0) {
-            planHasActiveOrPending = true;
-          }
-          for (const wName of rosterNames) {
-            if (!stateByName.has(wName)) {
+          const zeroWorkerEval = this.#isAbandonedZeroWorkerLaunchedPlan(
+            plan,
+            rosterNames,
+            states,
+            planCutoffMs,
+          );
+          if (!zeroWorkerEval.abandoned) {
+            if (rosterNames.length === 0 && states.length === 0) {
               planHasActiveOrPending = true;
-              if (
-                this.runner &&
-                typeof this.runner.isWorkerActive === 'function' &&
-                this.runner.isWorkerActive(plan.id, wName)
-              ) {
-                summary.skippedRunning++;
+            }
+            for (const wName of rosterNames) {
+              if (!stateByName.has(wName)) {
+                planHasActiveOrPending = true;
+                if (
+                  this.runner &&
+                  typeof this.runner.isWorkerActive === 'function' &&
+                  this.runner.isWorkerActive(plan.id, wName)
+                ) {
+                  summary.skippedRunning++;
+                }
               }
             }
           }
@@ -510,6 +672,9 @@ export class CodexResourceReclaimer {
                   planHasActiveOrPending = true;
                   return;
                 }
+
+                const lockNowMs = this.nowFn();
+                const lockNowIso = new Date(lockNowMs).toISOString();
 
                 if (isDirtyOnlyMode) {
                   if (!fresh.worktreePath || fresh.worktreeReclaimedAt) {
@@ -545,7 +710,7 @@ export class CodexResourceReclaimer {
                     this.store.upsertWorkerState(plan.id, workerName, {
                       worktreePath: null,
                       worktreeCleaned: true,
-                      worktreeReclaimedAt: nowIso,
+                      worktreeReclaimedAt: lockNowIso,
                       reclaimError: null,
                     });
                     summary.reclaimedWorktrees++;
@@ -562,20 +727,30 @@ export class CodexResourceReclaimer {
                   return;
                 }
 
+                // B8: Recompute worker TTL inside the lock using freshly re-read timestamps
+                const freshWorkerCutoffMs = lockNowMs - ttlHours * 3600 * 1000;
+                let fallbackPlanMs = 0;
+                if (!fresh.finishedAt && !fresh.updatedAt) {
+                  const freshPlanForWorker = this.store.getPlan(plan.id);
+                  fallbackPlanMs =
+                    Date.parse(
+                      freshPlanForWorker?.updatedAt ||
+                        freshPlanForWorker?.createdAt ||
+                        plan.updatedAt ||
+                        plan.createdAt ||
+                        '',
+                    ) || 0;
+                }
                 const finishedMs =
-                  Date.parse(
-                    fresh.finishedAt ||
-                      fresh.updatedAt ||
-                      plan.updatedAt ||
-                      plan.createdAt ||
-                      '',
-                  ) || 0;
+                  Date.parse(fresh.finishedAt || fresh.updatedAt || '') ||
+                  fallbackPlanMs;
                 if (finishedMs > latestPlanFinishedMs) {
                   latestPlanFinishedMs = finishedMs;
                 }
 
                 const expired =
-                  forceAllFinished || (finishedMs > 0 && finishedMs <= workerCutoffMs);
+                  forceAllFinished ||
+                  (finishedMs > 0 && finishedMs <= freshWorkerCutoffMs);
                 if (!expired) {
                   summary.skippedNotExpired++;
                   if (
@@ -603,7 +778,7 @@ export class CodexResourceReclaimer {
                   const attempts = Number(currentState.reclaimAttempts || 0) + 1;
                   if (delRes?.ok) {
                     currentState = this.store.upsertWorkerState(plan.id, workerName, {
-                      sessionReclaimedAt: nowIso,
+                      sessionReclaimedAt: lockNowIso,
                       reclaimError: null,
                       reclaimAttempts: attempts,
                     });
@@ -639,7 +814,7 @@ export class CodexResourceReclaimer {
                     currentState = this.store.upsertWorkerState(plan.id, workerName, {
                       worktreePath: null,
                       worktreeCleaned: true,
-                      worktreeReclaimedAt: nowIso,
+                      worktreeReclaimedAt: lockNowIso,
                     });
                   } else if (isUnknownState && !forceDirtyWorktrees) {
                     summary.skippedDirtyWorktrees++;
@@ -660,7 +835,7 @@ export class CodexResourceReclaimer {
                       currentState = this.store.upsertWorkerState(plan.id, workerName, {
                         worktreePath: null,
                         worktreeCleaned: true,
-                        worktreeReclaimedAt: nowIso,
+                        worktreeReclaimedAt: lockNowIso,
                         reclaimError: null,
                       });
                       summary.reclaimedWorktrees++;
@@ -685,11 +860,16 @@ export class CodexResourceReclaimer {
               planHasActiveOrPending = true;
               continue;
             }
-            throw err;
+            // B4: Fail closed on non-ENOENT I/O or corrupt worker JSON; do not delete plan
+            planHasReadError = true;
+            summary.errors.push(
+              `${plan.id}/${workerName}: ${err?.message || String(err)}`,
+            );
+            continue;
           }
         }
 
-        if (isDirtyOnlyMode) {
+        if (isDirtyOnlyMode || planHasReadError) {
           continue;
         }
 
@@ -766,25 +946,49 @@ export class CodexResourceReclaimer {
                       }
                     }
 
+                    // B8: Recompute TTL & draft grace strictly INSIDE the lock from fresh on-disk timestamps
+                    const lockNowMs = this.nowFn();
+                    const freshPlanCutoffMs =
+                      lockNowMs - Math.max(ttlHours, 24) * 3600 * 1000;
+                    const freshLatestFinishedMs =
+                      this.#computePlanLatestActivityMs(freshPlan, freshStates);
+                    const freshPlanExpired =
+                      (mode === 'manual' && forceAllFinished) ||
+                      (freshLatestFinishedMs > 0 &&
+                        freshLatestFinishedMs <= freshPlanCutoffMs);
+                    if (!freshPlanExpired) {
+                      summary.skippedNotExpired++;
+                      return;
+                    }
+
                     const freshIsUnlaunchedEmptyDraft =
                       UNLAUNCHED_DRAFT_STATUSES.has(freshPlan.status) &&
                       freshStates.length === 0 &&
                       !isExecutedMemoryPlan(freshPlan, freshStates);
                     const freshIsFreshActiveDraft = this.#isFreshActiveDraft(
                       freshPlan,
-                      nowMs,
+                      lockNowMs,
                     );
 
                     if (freshPlan.status === 'launched') {
-                      if (
-                        freshRosterNames.length === 0 &&
-                        freshStates.length === 0
-                      ) {
-                        return;
-                      }
-                      for (const wName of freshRosterNames) {
-                        if (!freshStateByName.has(wName)) {
+                      const freshZeroWorker =
+                        this.#isAbandonedZeroWorkerLaunchedPlan(
+                          freshPlan,
+                          freshRosterNames,
+                          freshStates,
+                          freshPlanCutoffMs,
+                        );
+                      if (!freshZeroWorker.abandoned) {
+                        if (
+                          freshRosterNames.length === 0 &&
+                          freshStates.length === 0
+                        ) {
                           return;
+                        }
+                        for (const wName of freshRosterNames) {
+                          if (!freshStateByName.has(wName)) {
+                            return;
+                          }
                         }
                       }
                     } else if (
@@ -823,7 +1027,7 @@ export class CodexResourceReclaimer {
                     }
 
                     const delRes = this.store.deletePlanAndWorkerFiles(plan.id);
-                    if (delRes && delRes.removed === true) {
+                    if (delRes && delRes.removed === true && !delRes.error) {
                       summary.reclaimedPlans++;
                       planDeleted = true;
                     } else if (delRes && delRes.error) {
@@ -839,7 +1043,8 @@ export class CodexResourceReclaimer {
             if (err && err.code === 'FILE_LOCK_TIMEOUT') {
               summary.skippedRunning++;
             } else {
-              throw err;
+              // B4: Fail closed on non-ENOENT I/O or corrupt metadata inside lock
+              summary.errors.push(`${plan.id} plan: ${err?.message || String(err)}`);
             }
           } finally {
             if (!planDeleted && workerDirPath && !workerDirExistedBefore) {
@@ -858,16 +1063,24 @@ export class CodexResourceReclaimer {
         pruneRepoWorktrees(repoRoot);
       }
 
-      const persistedStatus = this.store.saveReclaimStatus({
-        lastReclaimAt: nowIso,
-        lastReclaimMode: mode,
-        lastSummary: summary,
-      });
+      let persistedAt = nowIso;
+      try {
+        const persistedStatus = this.store.saveReclaimStatus({
+          lastReclaimAt: nowIso,
+          lastReclaimMode: mode,
+          lastSummary: summary,
+        });
+        persistedAt = persistedStatus.lastReclaimAt;
+      } catch (err) {
+        summary.errors.push(
+          `reclaim status save: ${err?.message || String(err)}`,
+        );
+      }
 
       return {
         skipped: false,
         mode,
-        reclaimedAt: persistedStatus.lastReclaimAt,
+        reclaimedAt: persistedAt,
         summary,
       };
     } finally {

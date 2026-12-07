@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { pickEffortForRole, resolveWorkerDraft } from '../src/router.mjs';
 import { openApp, openSidecarApp } from './helpers/browser-host.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -296,4 +297,71 @@ test('stdio regression: replay of one-step approval does not rerun a finished wo
   await call('codex_plan_approve', click);
   await wait(planId);
   assert.equal(calls().length, 1, 'number of native SDK exec invocations for one approval');
+});
+
+test('effort routing unlocks max for critical multi-worker and ultra for critical single-worker with graceful fallback', async t => {
+  const fullModel = {
+    slug: 'gpt-6.2-sol',
+    displayName: 'GPT-6.2-Sol',
+    visibility: 'list',
+    defaultReasoningLevel: 'low',
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    serviceTiers: [],
+  };
+  const fourTierModel = {
+    slug: 'gpt-5.3-codex',
+    displayName: 'GPT-5.3 Codex',
+    visibility: 'list',
+    defaultReasoningLevel: 'medium',
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+    serviceTiers: [],
+  };
+  const catalog = { ok: true, models: [fullModel, fourTierModel], allModels: [fullModel, fourTierModel] };
+
+  // Full 6-tier model: single-worker critical -> ultra; multi-worker critical -> max; high -> xhigh
+  assert.equal(pickEffortForRole(fullModel, { role: 'architect', complexity: 'critical', workerCount: 1 }), 'ultra');
+  assert.equal(pickEffortForRole(fullModel, { role: 'coder', complexity: 'critical', workerCount: 1 }), 'ultra');
+  assert.equal(pickEffortForRole(fullModel, { role: 'architect', complexity: 'critical', workerCount: 3 }), 'max');
+  assert.equal(pickEffortForRole(fullModel, { role: 'coder', complexity: 'critical', workerCount: 2 }), 'max');
+  assert.equal(pickEffortForRole(fullModel, { role: 'verifier', complexity: 'critical', workerCount: 1 }), 'max');
+  assert.equal(pickEffortForRole(fullModel, { role: 'debugger', complexity: 'high', workerCount: 2 }), 'xhigh');
+  assert.equal(pickEffortForRole(fullModel, { role: 'researcher', complexity: 'low', workerCount: 1 }), 'low');
+
+  // 4-tier model gracefully degrades ultra/max -> xhigh
+  assert.equal(pickEffortForRole(fourTierModel, { role: 'architect', complexity: 'critical', workerCount: 1 }), 'xhigh');
+  assert.equal(pickEffortForRole(fourTierModel, { role: 'architect', complexity: 'critical', workerCount: 2 }), 'xhigh');
+
+  // resolveWorkerDraft under global_fixed + auto effort respects workerCount
+  const autoSettings = {
+    modelSelectionMode: 'global_fixed',
+    defaultCodexModel: 'gpt-6.2-sol',
+    defaultCodexEffort: 'auto',
+  };
+  const singleRes = resolveWorkerDraft(
+    catalog,
+    { name: 'solo', role: 'architect', complexity: 'critical', task: 'Hard solo task' },
+    0,
+    autoSettings,
+    { workerCount: 1 },
+  );
+  assert.equal(singleRes.ok, true);
+  assert.equal(singleRes.worker.reasoningEffort, 'ultra');
+
+  const multiRes = resolveWorkerDraft(
+    catalog,
+    { name: 'lead', role: 'architect', complexity: 'critical', task: 'Hard multi task' },
+    0,
+    autoSettings,
+    { workerCount: 3 },
+  );
+  assert.equal(multiRes.ok, true);
+  assert.equal(multiRes.worker.reasoningEffort, 'max');
+
+  // codex_list_models includes Reasoning Effort Guide for coordinator
+  const { raw } = await fixture(t);
+  const listed = await raw('codex_list_models');
+  const text = listed.content?.[0]?.text || '';
+  assert.match(text, /Reasoning Effort Guide/);
+  assert.match(text, /ultra/);
+  assert.match(text, /max/);
 });

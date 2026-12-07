@@ -26,9 +26,21 @@ import {
   t,
   tPlural,
 } from './i18n.js';
-import { applyThemeToDocument, escapeHtml, normalizePlanStatus } from './shared.js';
+import {
+  applyThemeToDocument,
+  escapeHtml,
+  formatSandboxLabel,
+  formatWorkspaceLabel,
+  formatWorkspaceTooltip,
+  normalizePlanStatus,
+} from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '2.7.0' }, {});
+const app = new App({ name: 'Codex Swarm', version: '2.7.1' }, {});
+
+const FEED_FILTER_ALL = '__all__';
+function isFeedFilterAll(filterVal = state.boardFilter) {
+  return !filterVal || filterVal === FEED_FILTER_ALL;
+}
 
 const CONVERSATION_OVERRIDABLE_KEYS = new Set([
   'defaultApprovalMode',
@@ -53,7 +65,7 @@ const state = {
   swarmSubView: 'overview', // 'overview' | 'feed' | 'workers' | 'graph'
   lastSwarmSubView: null,
   tasksOpen: false,
-  boardFilter: 'all', // 'all' | workerName
+  boardFilter: FEED_FILTER_ALL, // FEED_FILTER_ALL | workerName
   boardMode: 'chat', // 'chat' | 'raw'
   expandedWorked: new Set(),
   expandedThoughts: new Set(),
@@ -75,7 +87,11 @@ const state = {
   settingsScope: 'global', // 'global' | 'conversation'
   settingsScopeUserPicked: false,
   selectedPlanId: null,
+  userPinnedOldPlan: false,
+  newerActivePlanNotice: null, // { id, title } | null
   boundConversationId: null,
+  lastObservedSidecarCid: null,
+  lastSeenSidecarRev: null,
   boundPlanId: null,
   switchingContext: false,
   sawToolInput: false,
@@ -102,13 +118,55 @@ const state = {
 };
 
 let activeSaveToken = 0;
+let contextGen = 0;
+let stopSingleArmTimer = null;
+
+function bumpContextGeneration() {
+  contextGen += 1;
+  dashboardRequestId += 1;
+  return contextGen;
+}
+
+function clearSingleStopArm({ rerender = false } = {}) {
+  if (stopSingleArmTimer) {
+    clearTimeout(stopSingleArmTimer);
+    stopSingleArmTimer = null;
+  }
+  if (state.stopSingleArmed !== null) {
+    state.stopSingleArmed = null;
+    if (rerender && state.mounted && state.dashboard?.activePlan) {
+      patchFeedSubView(false);
+      patchMembersSubView();
+    }
+  }
+}
+
+function armSingleStop(singleStopKey) {
+  if (stopSingleArmTimer) {
+    clearTimeout(stopSingleArmTimer);
+    stopSingleArmTimer = null;
+  }
+  state.stopSingleArmed = singleStopKey;
+  stopSingleArmTimer = setTimeout(() => {
+    stopSingleArmTimer = null;
+    if (state.stopSingleArmed === singleStopKey) {
+      state.stopSingleArmed = null;
+      if (state.mounted && state.dashboard?.activePlan) {
+        patchFeedSubView(false);
+        patchMembersSubView();
+      }
+    }
+  }, 4000);
+}
 
 const graphPhysics = {
   planId: null,
   seedOffset: 0.38,
-  nodes: new Map(), // workerName -> { x, y, dragged }
+  nodes: new Map(), // workerName -> { x, y, dragged, ring }
   stageW: 680,
   stageH: 460,
+  layoutW: 0,
+  layoutH: 0,
   hoveredName: null,
 };
 
@@ -121,7 +179,7 @@ let feedScrollRaf2 = 0;
 let feedScrollClearRaf = 0;
 let lastProgrammaticScrollTop = 0;
 
-function cancelPendingFeedScroll() {
+function cancelScheduledFeedScroll() {
   if (feedScrollRaf1) {
     cancelAnimationFrame(feedScrollRaf1);
     feedScrollRaf1 = 0;
@@ -134,6 +192,7 @@ function cancelPendingFeedScroll() {
     cancelAnimationFrame(feedScrollClearRaf);
     feedScrollClearRaf = 0;
   }
+  state.isProgrammaticFeedScroll = false;
 }
 
 function syncJumpLatestPill() {
@@ -229,32 +288,97 @@ function scrollSelectedModelRowIntoView() {
   return true;
 }
 
+function fastTextHash(str) {
+  const s = String(str ?? '');
+  if (!s) return '0';
+  let h1 = 2166136261;
+  let h2 = 33554467;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 16777619) >>> 0;
+    h2 ^= c + ((i & 0xff) << 1);
+    h2 = Math.imul(h2, 2654435761) >>> 0;
+  }
+  return `${s.length}:${h1.toString(36)}:${h2.toString(36)}`;
+}
+
 function fingerprintEvents(evs) {
   if (!Array.isArray(evs) || evs.length === 0) return '0';
-  let sumOut = 0;
-  let sumFull = 0;
-  let sumChanges = 0;
-  let sumItems = 0;
-  let lastMut = '';
-  const tailStart = Math.max(0, evs.length - 6);
+  let h1 = 2166136261;
+  let h2 = 33554467;
+  const feed = (val) => {
+    const s = val == null ? '' : String(val);
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 16777619) >>> 0;
+      h2 ^= c + 31;
+      h2 = Math.imul(h2, 2654435761) >>> 0;
+    }
+    h1 ^= 0x1e;
+    h1 = Math.imul(h1, 16777619) >>> 0;
+    h2 ^= 0x1e;
+    h2 = Math.imul(h2, 2654435761) >>> 0;
+  };
+
   for (let i = 0; i < evs.length; i++) {
     const e = evs[i];
-    if (!e) continue;
-    sumOut += typeof e.output === 'string' ? e.output.length : 0;
-    sumFull += typeof e.fullText === 'string' ? e.fullText.length : 0;
-    sumChanges += Array.isArray(e.changes) ? e.changes.length : 0;
-    if (Array.isArray(e.items)) {
-      for (let j = 0; j < e.items.length; j++) {
-        sumItems += e.items[j]?.completed ? 2 : 1;
-      }
+    if (!e) {
+      feed('null');
+      continue;
     }
-    if (i >= tailStart) {
-      lastMut += `;${e.updatedAt || e.completedAt || e.ts || ''}|${e.type || ''}|${e.status || ''}|${e.exitCode ?? ''}|${e.outputBytes ?? ''}|${String(e.outputTail || '').slice(-40)}`;
+    feed(i);
+    feed(e.rev ?? '');
+    feed(e.updatedAt || '');
+    feed(e.completedAt || '');
+    feed(e.ts || '');
+    feed(e.type || '');
+    feed(e.itemId || '');
+    feed(e.status || '');
+    feed(e.command || '');
+    feed(e.exitCode ?? '');
+    feed(e.outputBytes ?? '');
+    feed(e.outputTruncated ? '1' : '0');
+    feed(e.textTruncated ? '1' : '0');
+    feed(e.text || '');
+    feed(e.fullText || '');
+    feed(e.output || '');
+    feed(e.outputTail || '');
+    feed(e.server || '');
+    feed(e.tool || '');
+    feed(e.query || '');
+    if (e.error && typeof e.error === 'object') {
+      try {
+        feed(e.error.message || JSON.stringify(e.error));
+      } catch {
+        feed(String(e.error));
+      }
+    } else {
+      feed(e.error || '');
+    }
+    if (Array.isArray(e.items)) {
+      feed(`items:${e.items.length}`);
+      for (let j = 0; j < e.items.length; j++) {
+        const it = e.items[j];
+        feed(it?.completed ? '1' : '0');
+        feed(it?.text || '');
+      }
+    } else {
+      feed('items:0');
+    }
+    if (Array.isArray(e.changes)) {
+      feed(`changes:${e.changes.length}`);
+      for (let j = 0; j < e.changes.length; j++) {
+        const ch = e.changes[j];
+        feed(ch?.kind || '');
+        feed(ch?.path || '');
+      }
+    } else {
+      feed('changes:0');
     }
   }
-  const first = evs[0];
-  const last = evs[evs.length - 1];
-  return `${evs.length}:${first?.ts || ''}:${last?.ts || ''}:${last?.itemId || ''}:${String(last?.text || '').slice(-60)}:${sumOut}:${sumFull}:${sumChanges}:${sumItems}${lastMut}`;
+  return `${evs.length}:${h1.toString(36)}:${h2.toString(36)}`;
 }
 
 function getLocale() {
@@ -307,64 +431,205 @@ async function callTool(name, args = {}) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    if (!resp || typeof resp !== 'object') {
+      throw new Error(`Invalid Sidecar response for ${name}`);
+    }
+
+    let rawText = '';
     let data = null;
-    try {
-      data = await resp.json();
-    } catch {
-      let text = '';
+    let parseErr = null;
+    if (typeof resp.text === 'function') {
       try {
-        text = await resp.text();
-      } catch {
-        // ignore body read error
+        rawText = await resp.text();
+      } catch (err) {
+        parseErr = err;
       }
-      if (!resp.ok) {
-        return {
-          isError: true,
-          content: [{ type: 'text', text: text || `HTTP ${resp.status}` }],
-        };
+      if (!parseErr && rawText && rawText.trim()) {
+        try {
+          data = JSON.parse(rawText);
+        } catch (err) {
+          parseErr = err;
+        }
       }
-      return { content: [], structuredContent: null };
+    } else if (typeof resp.json === 'function') {
+      try {
+        data = await resp.json();
+      } catch (err) {
+        parseErr = err;
+      }
+    } else {
+      throw new Error(`Unreadable Sidecar response for ${name}`);
     }
-    if (!resp.ok && data && !data.isError) {
-      return {
-        ...data,
-        isError: true,
-        content:
-          Array.isArray(data.content) && data.content.length
-            ? data.content
-            : [{ type: 'text', text: data.error || `HTTP ${resp.status}` }],
-      };
+
+    const extractErrText = (obj, fallback) => {
+      if (obj && typeof obj === 'object') {
+        const cText = Array.isArray(obj.content)
+          ? obj.content.find((c) => c && typeof c.text === 'string' && c.text.trim())?.text
+          : '';
+        if (cText) return cText.trim();
+        if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim();
+        if (obj.error && typeof obj.error.message === 'string' && obj.error.message.trim()) {
+          return obj.error.message.trim();
+        }
+        if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
+      }
+      const trimmed = String(rawText || '').trim();
+      if (trimmed && !trimmed.startsWith('<')) return trimmed.slice(0, 240);
+      return fallback;
+    };
+
+    if (!resp.ok) {
+      const err = new Error(extractErrText(data, `HTTP ${resp.status || 'error'}`));
+      err.httpStatus = resp.status;
+      if (data?.isError) err.isToolError = true;
+      throw err;
     }
-    return data || { content: [], structuredContent: null };
+    if (parseErr || !data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error(`Invalid JSON response for ${name} (HTTP ${resp.status || 200})`);
+    }
+    const hasExpectedPayload =
+      Array.isArray(data.content) || data.structuredContent !== undefined;
+    if (!hasExpectedPayload) {
+      throw new Error(extractErrText(data, `Unexpected response payload for ${name}`));
+    }
+    if (data.isError) {
+      const err = new Error(extractErrText(data, `Tool ${name} failed`));
+      err.isToolError = true;
+      throw err;
+    }
+    return data;
   }
-  return app.callServerTool({ name, arguments: args || {} });
+  const res = await app.callServerTool({ name, arguments: args || {} });
+  if (!res || typeof res !== 'object') {
+    throw new Error(`Invalid MCP response for ${name}`);
+  }
+  return res;
+}
+
+function resolveColorToRgb(colorStr) {
+  const raw = String(colorStr || '').trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  const hex3 = lower.match(/^#([0-9a-f]{3})$/);
+  const hex6 = lower.match(/^#([0-9a-f]{6})(?:[0-9a-f]{2})?$/);
+  const rgbM = lower.match(
+    /^rgba?\(\s*([\d.]+)(?:\s*,\s*|\s+)([\d.]+)(?:\s*,\s*|\s+)([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/,
+  );
+  if (hex3) {
+    return [
+      parseInt(hex3[1][0] + hex3[1][0], 16),
+      parseInt(hex3[1][1] + hex3[1][1], 16),
+      parseInt(hex3[1][2] + hex3[1][2], 16),
+    ];
+  }
+  if (hex6) {
+    return [
+      parseInt(hex6[1].slice(0, 2), 16),
+      parseInt(hex6[1].slice(2, 4), 16),
+      parseInt(hex6[1].slice(4, 6), 16),
+    ];
+  }
+  if (rgbM) {
+    const alphaRaw = rgbM[4];
+    if (alphaRaw !== undefined) {
+      const a = alphaRaw.endsWith('%') ? parseFloat(alphaRaw) / 100 : parseFloat(alphaRaw);
+      if (Number.isFinite(a) && a <= 0) return null;
+    }
+    return [Number(rgbM[1]), Number(rgbM[2]), Number(rgbM[3])];
+  }
+
+  // Probe browser-normalized computed RGB (handles hsl(...), hsla(...), oklch(...), named colors, var(...))
+  if (typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+    const host = document.body || document.documentElement;
+    if (host) {
+      const probe = document.createElement('span');
+      probe.style.cssText =
+        'position:fixed;left:-9999px;top:-9999px;width:0;height:0;visibility:hidden;pointer-events:none;background-color:transparent;';
+      probe.style.backgroundColor = raw;
+      if (!probe.style.backgroundColor || probe.style.backgroundColor === 'transparent') {
+        if (/^[\d.]+\s+[\d.]+%\s+[\d.]+%/.test(raw)) {
+          probe.style.backgroundColor = `hsl(${raw})`;
+        }
+      }
+      host.appendChild(probe);
+      try {
+        const computed = getComputedStyle(probe).backgroundColor || '';
+        const m = computed.match(
+          /^rgba?\(\s*([\d.]+)(?:\s*,\s*|\s+)([\d.]+)(?:\s*,\s*|\s+)([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)$/i,
+        );
+        if (m) {
+          const alpha = m[4] !== undefined ? Number(m[4]) : 1;
+          if (!Number.isFinite(alpha) || alpha > 0) {
+            return [Number(m[1]), Number(m[2]), Number(m[3])];
+          }
+        }
+      } finally {
+        probe.remove();
+      }
+    }
+  }
+
+  // Pure-JS HSL/HSLA fallback when DOM getComputedStyle is unavailable
+  const hslM = lower.match(
+    /^hsla?\(\s*([+-]?[\d.]+)(deg|rad|turn|grad)?(?:\s*,\s*|\s+)([\d.]+)%(?:\s*,\s*|\s+)([\d.]+)%(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/,
+  );
+  if (hslM) {
+    const alphaRaw = hslM[5];
+    if (alphaRaw !== undefined) {
+      const a = alphaRaw.endsWith('%') ? parseFloat(alphaRaw) / 100 : parseFloat(alphaRaw);
+      if (Number.isFinite(a) && a <= 0) return null;
+    }
+    let h = Number(hslM[1]);
+    const unit = hslM[2] || 'deg';
+    if (unit === 'rad') h = (h * 180) / Math.PI;
+    else if (unit === 'turn') h *= 360;
+    else if (unit === 'grad') h *= 0.9;
+    h = ((h % 360) + 360) % 360;
+    const s = Math.max(0, Math.min(100, Number(hslM[3]))) / 100;
+    const l = Math.max(0, Math.min(100, Number(hslM[4]))) / 100;
+    const c = (1 - Math.abs(2 * l - 1)) * s;
+    const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+    const m = l - c / 2;
+    let r1 = 0;
+    let g1 = 0;
+    let b1 = 0;
+    if (h < 60) [r1, g1, b1] = [c, x, 0];
+    else if (h < 120) [r1, g1, b1] = [x, c, 0];
+    else if (h < 180) [r1, g1, b1] = [0, c, x];
+    else if (h < 240) [r1, g1, b1] = [0, x, c];
+    else if (h < 300) [r1, g1, b1] = [x, 0, c];
+    else [r1, g1, b1] = [c, 0, x];
+    return [Math.round((r1 + m) * 255), Math.round((g1 + m) * 255), Math.round((b1 + m) * 255)];
+  }
+  return null;
 }
 
 function inferThemeModeFromColor(colorStr) {
-  const raw = String(colorStr || '').trim().toLowerCase();
-  if (!raw) return null;
-  let r = null;
-  let g = null;
-  let b = null;
-  const hex3 = raw.match(/^#([0-9a-f]{3})$/);
-  const hex6 = raw.match(/^#([0-9a-f]{6})/);
-  const rgbM = raw.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
-  if (hex3) {
-    r = parseInt(hex3[1][0] + hex3[1][0], 16);
-    g = parseInt(hex3[1][1] + hex3[1][1], 16);
-    b = parseInt(hex3[1][2] + hex3[1][2], 16);
-  } else if (hex6) {
-    r = parseInt(hex6[1].slice(0, 2), 16);
-    g = parseInt(hex6[1].slice(2, 4), 16);
-    b = parseInt(hex6[1].slice(4, 6), 16);
-  } else if (rgbM) {
-    r = Number(rgbM[1]);
-    g = Number(rgbM[2]);
-    b = Number(rgbM[3]);
-  }
-  if (r === null || g === null || b === null) return null;
+  const rgb = resolveColorToRgb(colorStr);
+  if (!rgb) return null;
+  const [r, g, b] = rgb;
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
   const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
   return lum >= 0.5 ? 'light' : 'dark';
+}
+
+function inferThemeModeFromCssVars(vars) {
+  if (!vars || typeof vars !== 'object') return null;
+  const keys = [
+    '--background',
+    '--vscode-editor-background',
+    '--canvas',
+    '--bg',
+    '--color-background-primary',
+    '--surface-background',
+  ];
+  for (const k of keys) {
+    if (vars[k]) {
+      const m = inferThemeModeFromColor(vars[k]);
+      if (m) return m;
+    }
+  }
+  return null;
 }
 
 function applySidecarThemePayload(payload) {
@@ -373,6 +638,7 @@ function applySidecarThemePayload(payload) {
   if (typeof payload === 'string') {
     const s = payload.trim().toLowerCase();
     if (s === 'light' || s === 'dark') mode = s;
+    else mode = inferThemeModeFromColor(payload);
   } else if (typeof payload === 'object') {
     const cand = String(payload.theme || payload.mode || payload.colorScheme || '')
       .trim()
@@ -382,10 +648,13 @@ function applySidecarThemePayload(payload) {
     } else if (typeof payload.isDark === 'boolean') {
       mode = payload.isDark ? 'dark' : 'light';
     } else if (payload.cssVariables && typeof payload.cssVariables === 'object') {
-      const vars = payload.cssVariables;
-      mode = inferThemeModeFromColor(
-        vars['--background'] || vars['--vscode-editor-background'] || vars['--canvas'],
-      );
+      mode = inferThemeModeFromCssVars(payload.cssVariables);
+    } else if (payload.styles?.variables && typeof payload.styles.variables === 'object') {
+      mode = inferThemeModeFromCssVars(payload.styles.variables);
+    } else if (payload.background || payload.backgroundColor) {
+      mode = inferThemeModeFromColor(payload.background || payload.backgroundColor);
+    } else {
+      mode = inferThemeModeFromCssVars(payload);
     }
   }
   if (!mode) return;
@@ -397,6 +666,65 @@ function applySidecarThemePayload(payload) {
   applyThemeToDocument(mode);
 }
 
+function extractConversationIdFromSidecarEvent(payload) {
+  if (payload == null) return { present: false, value: null };
+  if (typeof payload === 'string') {
+    const clean = payload.trim();
+    return { present: true, value: clean || null };
+  }
+  if (typeof payload !== 'object') return { present: false, value: null };
+  const inner =
+    payload.detail && typeof payload.detail === 'object'
+      ? payload.detail
+      : payload.payload && typeof payload.payload === 'object'
+        ? payload.payload
+        : payload;
+  const patch = extractConversationIdPatchFromHostContext(inner);
+  if (patch.present) return patch;
+  if (inner !== payload) {
+    return extractConversationIdPatchFromHostContext(payload);
+  }
+  return { present: false, value: null };
+}
+
+function applySidecarConversationChange(nextCidRaw, { allowNull = true } = {}) {
+  const nextCid = normalizeCid(nextCidRaw);
+  if (nextCid === null && !allowNull) return false;
+  if (nextCid === state.boundConversationId) return false;
+
+  activeSaveToken++;
+  setBusy(false);
+  bumpContextGeneration();
+  state.boundConversationId = nextCid;
+  state.selectedPlanId = null;
+  state.boundPlanId = null;
+  state.userPinnedOldPlan = false;
+  state.newerActivePlanNotice = null;
+  state.boardFilter = FEED_FILTER_ALL;
+  state.settingsScopeUserPicked = false;
+  if (!nextCid) {
+    state.settingsScope = 'global';
+  }
+  state.switchingContext = true;
+  clearTransientMonitorContext();
+  if (state.mounted) {
+    loadState(true);
+  }
+  return true;
+}
+
+function syncSidecarConversationIdFromHost() {
+  if (!state.isSidecar && !isSidecarRuntime()) return false;
+  if (!window.sidecar || !Object.hasOwn(window.sidecar, 'conversationId')) return false;
+  const hostCid = normalizeCid(window.sidecar.conversationId);
+  if (hostCid === state.lastObservedSidecarCid) return false;
+  state.lastObservedSidecarCid = hostCid;
+  if (hostCid !== state.boundConversationId) {
+    return applySidecarConversationChange(hostCid, { allowNull: true });
+  }
+  return false;
+}
+
 let sidecarEventsBound = false;
 function bindSidecarHostEvents() {
   if (sidecarEventsBound || typeof window === 'undefined') return;
@@ -405,17 +733,282 @@ function bindSidecarHostEvents() {
     applySidecarThemePayload(window.sidecar.theme);
   }
   const onThemeEvt = (payload) => applySidecarThemePayload(payload?.detail || payload);
+  const onConvEvt = (payload) => {
+    const patch = extractConversationIdFromSidecarEvent(payload);
+    if (patch.present) {
+      state.lastObservedSidecarCid = patch.value;
+      applySidecarConversationChange(patch.value, { allowNull: true });
+    }
+  };
   if (typeof window.sidecar?.on === 'function') {
     window.sidecar.on('theme-change', onThemeEvt);
+    window.sidecar.on('conversation-change', onConvEvt);
   } else if (typeof window.sidecar?.addEventListener === 'function') {
     window.sidecar.addEventListener('theme-change', onThemeEvt);
+    window.sidecar.addEventListener('conversation-change', onConvEvt);
   }
   window.addEventListener('theme-change', onThemeEvt);
+  window.addEventListener('conversation-change', onConvEvt);
   window.addEventListener('message', (ev) => {
     if (ev?.data?.type === 'theme-change') {
       applySidecarThemePayload(ev.data.payload || ev.data);
+    } else if (ev?.data?.type === 'conversation-change') {
+      const patch = extractConversationIdFromSidecarEvent(ev.data.payload ?? ev.data);
+      if (patch.present) {
+        state.lastObservedSidecarCid = patch.value;
+        applySidecarConversationChange(patch.value, { allowNull: true });
+      }
     }
   });
+}
+
+// =========================================================================
+// SIDECAR REAL-TIME SYNC (/api/events SSE + /api/rev lightweight fallback)
+// =========================================================================
+let sidecarSseController = null;
+let sidecarSseReconnectTimer = null;
+let sidecarSseBackoffMs = 1000;
+let sidecarSseConnected = false;
+let sidecarSseUnsupported = false;
+let sidecarRevTimer = null;
+let sidecarRevUnsupported = false;
+let sidecarRevInFlight = false;
+let sidecarStateSyncTimer = null;
+let sidecarLiveStopped = false;
+
+function scheduleSidecarStateSync(delayMs = 100) {
+  if (sidecarStateSyncTimer) return;
+  sidecarStateSyncTimer = setTimeout(() => {
+    sidecarStateSyncTimer = null;
+    if (!state.mounted || sidecarLiveStopped) return;
+    loadState(true);
+  }, delayMs);
+}
+
+function handleSidecarRevAdvance(rev, { allowRefresh = true } = {}) {
+  if (typeof rev !== 'number' || !Number.isFinite(rev)) return;
+  if (state.lastSeenSidecarRev === null) {
+    state.lastSeenSidecarRev = rev;
+    return;
+  }
+  if (rev > state.lastSeenSidecarRev) {
+    state.lastSeenSidecarRev = rev;
+    if (allowRefresh) scheduleSidecarStateSync(100);
+  }
+}
+
+function parseSseChunkBuffer(chunkText, onEvent) {
+  const normalized = chunkText.replace(/\r\n/g, '\n');
+  const blocks = normalized.split('\n\n');
+  const remainder = blocks.pop() ?? '';
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    let eventName = 'message';
+    const dataLines = [];
+    for (const line of block.split('\n')) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim() || 'message';
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length > 0) {
+      onEvent(eventName, dataLines.join('\n'));
+    }
+  }
+  return remainder;
+}
+
+function scheduleSidecarSseReconnect(overrideDelayMs = null) {
+  if (sidecarLiveStopped || sidecarSseUnsupported) return;
+  if (sidecarSseReconnectTimer) {
+    clearTimeout(sidecarSseReconnectTimer);
+    sidecarSseReconnectTimer = null;
+  }
+  const delay = overrideDelayMs !== null ? overrideDelayMs : sidecarSseBackoffMs;
+  if (overrideDelayMs === null) {
+    sidecarSseBackoffMs = Math.min(15000, sidecarSseBackoffMs * 2);
+  }
+  sidecarSseReconnectTimer = setTimeout(() => {
+    sidecarSseReconnectTimer = null;
+    if (!sidecarLiveStopped && !sidecarSseUnsupported) {
+      connectSidecarEvents();
+    }
+  }, delay);
+}
+
+async function connectSidecarEvents() {
+  if (sidecarLiveStopped || sidecarSseUnsupported || !isSidecarRuntime()) return;
+  if (sidecarSseController) {
+    try {
+      sidecarSseController.abort();
+    } catch {
+      // ignore
+    }
+    sidecarSseController = null;
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  sidecarSseController = controller;
+  try {
+    const fetchOpts = { method: 'GET' };
+    if (controller) fetchOpts.signal = controller.signal;
+    const resp = await window.sidecar.fetch('/api/events', fetchOpts);
+    if (sidecarLiveStopped || controller?.signal?.aborted) return;
+    if (!resp || resp.status === 404 || resp.status === 405 || resp.status === 501) {
+      sidecarSseUnsupported = true;
+      sidecarSseConnected = false;
+      return;
+    }
+    if (!resp.ok) {
+      sidecarSseConnected = false;
+      scheduleSidecarSseReconnect();
+      return;
+    }
+
+    const onSseEvent = (eventName, rawData) => {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(rawData);
+      } catch {
+        parsed = null;
+      }
+      if (eventName === 'ready') {
+        sidecarSseBackoffMs = 1000;
+        if (parsed && typeof parsed.rev === 'number') {
+          handleSidecarRevAdvance(parsed.rev, { allowRefresh: state.lastSeenSidecarRev !== null });
+        }
+      } else if (eventName === 'state-changed') {
+        sidecarSseBackoffMs = 1000;
+        if (parsed && typeof parsed.rev === 'number') {
+          handleSidecarRevAdvance(parsed.rev, { allowRefresh: true });
+        } else {
+          scheduleSidecarStateSync(100);
+        }
+      }
+    };
+
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      sidecarSseConnected = true;
+      sidecarSseBackoffMs = 1000;
+      const reader = resp.body.getReader();
+      const decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
+      let buf = '';
+      try {
+        while (!sidecarLiveStopped && !controller?.signal?.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const textChunk =
+            typeof value === 'string'
+              ? value
+              : decoder
+                ? decoder.decode(value, { stream: true })
+                : String(value || '');
+          buf = parseSseChunkBuffer(buf + textChunk, onSseEvent);
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+      sidecarSseConnected = false;
+      if (!sidecarLiveStopped && !controller?.signal?.aborted) {
+        scheduleSidecarSseReconnect();
+      }
+      return;
+    }
+
+    // Non-streaming fallback response (e.g. buffered mock)
+    if (typeof resp.text === 'function') {
+      const txt = await resp.text();
+      if (txt) parseSseChunkBuffer(`${txt}\n\n`, onSseEvent);
+    }
+    sidecarSseConnected = false;
+    scheduleSidecarSseReconnect();
+  } catch {
+    sidecarSseConnected = false;
+    if (!sidecarLiveStopped && !controller?.signal?.aborted && !sidecarSseUnsupported) {
+      scheduleSidecarSseReconnect();
+    }
+  }
+}
+
+async function pollSidecarRevOnce() {
+  if (
+    sidecarLiveStopped ||
+    sidecarRevUnsupported ||
+    sidecarRevInFlight ||
+    !isSidecarRuntime() ||
+    (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+  ) {
+    return;
+  }
+  sidecarRevInFlight = true;
+  try {
+    const resp = await window.sidecar.fetch('/api/rev', { method: 'GET' });
+    if (!resp || resp.status === 404 || resp.status === 405 || resp.status === 501) {
+      sidecarRevUnsupported = true;
+      if (sidecarRevTimer) {
+        clearInterval(sidecarRevTimer);
+        sidecarRevTimer = null;
+      }
+      return;
+    }
+    if (!resp.ok) return;
+    let data = null;
+    if (typeof resp.json === 'function') {
+      data = await resp.json();
+    } else if (typeof resp.text === 'function') {
+      const txt = await resp.text();
+      data = txt ? JSON.parse(txt) : null;
+    }
+    if (data && typeof data.rev === 'number') {
+      handleSidecarRevAdvance(data.rev, { allowRefresh: true });
+    }
+  } catch {
+    // Graceful degradation with zero console/page errors
+  } finally {
+    sidecarRevInFlight = false;
+  }
+}
+
+function startSidecarLiveSync() {
+  if (!isSidecarRuntime()) return;
+  sidecarLiveStopped = false;
+  if (!sidecarSseUnsupported) {
+    connectSidecarEvents();
+  }
+  if (!sidecarRevUnsupported && !sidecarRevTimer) {
+    pollSidecarRevOnce();
+    sidecarRevTimer = setInterval(pollSidecarRevOnce, 2500);
+  }
+}
+
+function stopSidecarLiveSync() {
+  sidecarLiveStopped = true;
+  sidecarSseConnected = false;
+  if (sidecarSseController) {
+    try {
+      sidecarSseController.abort();
+    } catch {
+      // ignore
+    }
+    sidecarSseController = null;
+  }
+  if (sidecarSseReconnectTimer) {
+    clearTimeout(sidecarSseReconnectTimer);
+    sidecarSseReconnectTimer = null;
+  }
+  if (sidecarRevTimer) {
+    clearInterval(sidecarRevTimer);
+    sidecarRevTimer = null;
+  }
+  if (sidecarStateSyncTimer) {
+    clearTimeout(sidecarStateSyncTimer);
+    sidecarStateSyncTimer = null;
+  }
 }
 
 function extractConversationIdPatchFromHostContext(ctx) {
@@ -973,15 +1566,18 @@ function getEffectiveAgentAllowedSet(settingsObj = null) {
 }
 
 function clearTransientMonitorContext({ clearActivePlan = true, clearReclaim = true } = {}) {
+  cancelScheduledFeedScroll();
   state.stopAllArmed = false;
-  state.stopSingleArmed = null;
+  clearSingleStopArm();
   state.resetOverridesArmed = false;
+  state.newerActivePlanNotice = null;
   if (clearReclaim) state.reclaimPending = null;
   state.expandedMembers.clear();
   state.expandedStepKeys.clear();
   state.feedStickToBottom = true;
   state.feedViewKey = '';
   if (dom.btnFeedJumpLatest) dom.btnFeedJumpLatest.hidden = true;
+  if (dom.newActivePlanBanner) dom.newActivePlanBanner.hidden = true;
   if (clearActivePlan && state.dashboard) {
     state.dashboard = {
       ...state.dashboard,
@@ -1029,6 +1625,7 @@ function setScreen(nextScreen, opts = {}) {
     state.reclaimOpen = false;
     state.reclaimPending = null;
     state.resetOverridesArmed = false;
+    clearSingleStopArm();
   }
   if (changed && nextScreen === 'settings') {
     state.settingsScopeUserPicked = false;
@@ -1083,6 +1680,7 @@ function setSubView(nextView) {
   dom.paneGraph.hidden = nextView !== 'graph';
 
   if (changed) {
+    clearSingleStopArm();
     const activePane =
       nextView === 'overview'
         ? dom.paneOverview
@@ -1106,7 +1704,7 @@ function setSubView(nextView) {
 function jumpToWorkerChat(workerName) {
   if (!workerName) return;
   state.boardFilter = workerName;
-  state.stopSingleArmed = null;
+  clearSingleStopArm();
   state.feedStickToBottom = true;
   if (state.screen !== 'home') setScreen('home');
   setSubView('feed');
@@ -1162,6 +1760,13 @@ function mountShellOnce() {
             <label class="conv-plan-label" id="lbl-conv-plan-picker" for="conv-plan-select"></label>
             <select id="conv-plan-select" class="conv-plan-select"></select>
             <span id="conv-turn-badge" class="conv-turn-badge" hidden></span>
+          </div>
+
+          <!-- Newer Active Plan Banner (when user pinned an older plan while a newer run is active) -->
+          <div id="new-active-plan-banner" class="new-active-plan-banner" hidden role="status" aria-live="polite">
+            <span class="new-active-plan-dot" aria-hidden="true"></span>
+            <span id="new-active-plan-text" class="new-active-plan-text"></span>
+            <button type="button" id="btn-switch-latest-active" class="dala-pill-cta dala-trans new-active-plan-btn"></button>
           </div>
 
           <div id="home-tab-bar" class="tab-rail-bar">
@@ -1513,6 +2118,9 @@ function mountShellOnce() {
   dom.lblConvPlanPicker = document.getElementById('lbl-conv-plan-picker');
   dom.convPlanSelect = document.getElementById('conv-plan-select');
   dom.convTurnBadge = document.getElementById('conv-turn-badge');
+  dom.newActivePlanBanner = document.getElementById('new-active-plan-banner');
+  dom.newActivePlanText = document.getElementById('new-active-plan-text');
+  dom.btnSwitchLatestActive = document.getElementById('btn-switch-latest-active');
 
   dom.auxUnboundCard = document.getElementById('aux-unbound-card');
   dom.auxUnboundTitle = document.getElementById('aux-unbound-title');
@@ -1685,9 +2293,28 @@ function bindEventsOnce() {
   dom.btnEmptySwitchLatest.addEventListener('click', () => {
     const targetPlanId = String(dom.btnEmptySwitchLatest.dataset.targetPlanId || '').trim();
     if (!targetPlanId) return;
+    bumpContextGeneration();
     state.selectedPlanId = targetPlanId;
     state.boundPlanId = targetPlanId;
-    state.boardFilter = 'all';
+    state.userPinnedOldPlan = false;
+    state.newerActivePlanNotice = null;
+    state.boardFilter = FEED_FILTER_ALL;
+    state.switchingContext = true;
+    clearTransientMonitorContext();
+    loadState(false);
+  });
+  dom.btnSwitchLatestActive.addEventListener('click', () => {
+    const targetPlanId =
+      String(dom.btnSwitchLatestActive.dataset.targetPlanId || '').trim() ||
+      state.newerActivePlanNotice?.id ||
+      '';
+    if (!targetPlanId) return;
+    bumpContextGeneration();
+    state.selectedPlanId = targetPlanId;
+    state.boundPlanId = targetPlanId;
+    state.userPinnedOldPlan = false;
+    state.newerActivePlanNotice = null;
+    state.boardFilter = FEED_FILTER_ALL;
     state.switchingContext = true;
     clearTransientMonitorContext();
     loadState(false);
@@ -1709,6 +2336,20 @@ function bindEventsOnce() {
     dom.btnRefresh.classList.remove('is-spinning');
     void dom.btnRefresh.offsetWidth;
     dom.btnRefresh.classList.add('is-spinning');
+    state.userPinnedOldPlan = false;
+    const newerActive = findNewerActiveConversationPlan(state.dashboard);
+    if (newerActive) {
+      bumpContextGeneration();
+      state.selectedPlanId = newerActive.id;
+      state.boundPlanId = newerActive.id;
+      state.newerActivePlanNotice = null;
+      state.boardFilter = FEED_FILTER_ALL;
+      state.switchingContext = true;
+      clearTransientMonitorContext();
+    } else if (dom.newActivePlanBanner) {
+      state.newerActivePlanNotice = null;
+      dom.newActivePlanBanner.hidden = true;
+    }
     loadState(false);
     refreshCodexStatusAction(false);
   });
@@ -1757,9 +2398,19 @@ function bindEventsOnce() {
   dom.convPlanSelect.addEventListener('change', () => {
     const picked = dom.convPlanSelect.value;
     if (!picked || picked === state.selectedPlanId) return;
+    const sc = state.dashboard;
+    const rawConvPlans = Array.isArray(sc?.conversationPlans)
+      ? sc.conversationPlans
+      : Array.isArray(sc?.recentPlans)
+        ? sc.recentPlans
+        : [];
+    const convPlans = filterExecutedConvPlans(rawConvPlans, sc?.activePlan);
+    const latestId = convPlans[0]?.id || null;
+    bumpContextGeneration();
     state.selectedPlanId = picked;
     state.boundPlanId = picked;
-    state.boardFilter = 'all';
+    state.userPinnedOldPlan = Boolean(latestId && picked !== latestId);
+    state.boardFilter = FEED_FILTER_ALL;
     state.switchingContext = true;
     clearTransientMonitorContext();
     loadState(false);
@@ -1779,10 +2430,13 @@ function bindEventsOnce() {
     if (!cid) return;
     activeSaveToken++;
     setBusy(false);
+    bumpContextGeneration();
     state.boundConversationId = cid;
     state.selectedPlanId = null;
     state.boundPlanId = null;
-    state.boardFilter = 'all';
+    state.userPinnedOldPlan = false;
+    state.newerActivePlanNotice = null;
+    state.boardFilter = FEED_FILTER_ALL;
     state.settingsScopeUserPicked = false;
     state.switchingContext = true;
     clearTransientMonitorContext();
@@ -1834,18 +2488,37 @@ function bindEventsOnce() {
 
   // Feed filter pills
   dom.boardFilters.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-bf]');
+    const btn = e.target.closest('button[data-filter], button[data-bf]');
     if (!btn) return;
-    const next = btn.dataset.bf || 'all';
+    let next = FEED_FILTER_ALL;
+    const dataFilter = btn.dataset.filter;
+    if (dataFilter === 'all') {
+      next = FEED_FILTER_ALL;
+    } else if (typeof dataFilter === 'string' && dataFilter.startsWith('worker:')) {
+      next = dataFilter.slice('worker:'.length);
+    } else if (typeof btn.dataset.workerName === 'string' && btn.dataset.workerName) {
+      next = btn.dataset.workerName;
+    } else if (btn.dataset.bf && btn.dataset.bf !== 'all') {
+      next = btn.dataset.bf;
+    }
     if (next === state.boardFilter) return;
     state.boardFilter = next;
-    state.stopSingleArmed = null;
+    clearSingleStopArm();
     state.feedStickToBottom = true;
     patchFeedSubView(true);
     scheduleFeedScrollToBottom();
   });
 
   // Feed scroll-up pause detection + "↓ Latest" floating pill
+  dom.boardStream.addEventListener(
+    'wheel',
+    (e) => {
+      if (e.deltaY < 0) {
+        cancelScheduledFeedScroll();
+      }
+    },
+    { passive: true },
+  );
   dom.boardStream.addEventListener(
     'scroll',
     () => {
@@ -1857,13 +2530,13 @@ function bindEventsOnce() {
         if (dist <= 36 || Math.abs(el.scrollTop - lastProgrammaticScrollTop) <= 2) {
           return;
         }
-        cancelPendingFeedScroll();
-        state.isProgrammaticFeedScroll = false;
+        cancelScheduledFeedScroll();
       }
       if (dist <= 36) {
         state.feedStickToBottom = true;
         if (dom.btnFeedJumpLatest) dom.btnFeedJumpLatest.hidden = true;
       } else if (el.scrollHeight > el.clientHeight + 36) {
+        cancelScheduledFeedScroll();
         state.feedStickToBottom = false;
         if (dom.btnFeedJumpLatest) dom.btnFeedJumpLatest.hidden = false;
       }
@@ -1917,6 +2590,8 @@ function bindEventsOnce() {
     }
     const stepToggleBtn = e.target.closest('button[data-toggle-step]');
     if (stepToggleBtn) {
+      // Cancel any pending rAF scroll-to-bottom immediately so expanding a card between frames NEVER yanks scrollTop!
+      cancelScheduledFeedScroll();
       const stepKey = stepToggleBtn.dataset.toggleStep;
       if (!stepKey) return;
       const willOpen = !state.expandedStepKeys.has(stepKey);
@@ -1942,10 +2617,12 @@ function bindEventsOnce() {
           }
         }
       }
+      syncJumpLatestPill();
       return;
     }
     const workedBtn = e.target.closest('button[data-toggle-worked]');
     if (workedBtn) {
+      cancelScheduledFeedScroll();
       const id = workedBtn.dataset.toggleWorked;
       const hadFocus = document.activeElement === workedBtn;
       if (state.expandedWorked.has(id)) state.expandedWorked.delete(id);
@@ -1962,6 +2639,7 @@ function bindEventsOnce() {
     }
     const thoughtBtn = e.target.closest('button[data-toggle-thought]');
     if (thoughtBtn) {
+      cancelScheduledFeedScroll();
       const id = thoughtBtn.dataset.toggleThought;
       const hadFocus = document.activeElement === thoughtBtn;
       if (state.expandedThoughts.has(id)) state.expandedThoughts.delete(id);
@@ -2025,6 +2703,29 @@ function bindEventsOnce() {
     }
   };
   dom.paneMembers.addEventListener('click', (e) => {
+    const stopCardBtn = e.target.closest('button[data-stop-worker-card]');
+    if (stopCardBtn) {
+      e.stopPropagation();
+      if (stopCardBtn.disabled) return;
+      const plan = state.dashboard?.activePlan;
+      const workerName = stopCardBtn.dataset.stopWorkerCard;
+      if (!plan || !workerName) return;
+      const singleStopKey = `${plan.id}:${workerName}`;
+      if (state.stopSingleArmed === singleStopKey) {
+        clearSingleStopArm();
+        patchMembersSubView();
+        patchFeedSubView(false);
+        stopWorkerAction(plan.id, workerName, {
+          expectedConversationId: state.dashboard?.boundConversationId || null,
+          expectedSurface: state.surface,
+        });
+      } else {
+        armSingleStop(singleStopKey);
+        patchMembersSubView();
+        patchFeedSubView(false);
+      }
+      return;
+    }
     const winBtn = e.target.closest('button[data-open-win]');
     if (winBtn) {
       e.stopPropagation();
@@ -2042,6 +2743,19 @@ function bindEventsOnce() {
       const hadFocus = document.activeElement === head;
       toggleMemberAccordion(head.dataset.toggleMember, hadFocus);
     }
+  });
+
+  // Cancel any armed single-stop confirmation when clicking elsewhere
+  document.addEventListener('click', (e) => {
+    if (!state.stopSingleArmed) return;
+    if (
+      e.target.closest(
+        'button[data-stop-worker-card], #btn-single-stop-arm, #btn-single-stop-yes, #btn-single-stop-no, .stop-confirm-inline',
+      )
+    ) {
+      return;
+    }
+    clearSingleStopArm({ rerender: true });
   });
   dom.paneMembers.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -2267,6 +2981,37 @@ function bindEventsOnce() {
       patchGraphSubView(false);
     }
   });
+
+  // Multi-channel visibility wake observers on #shell (hidden 0x0 -> visible & intersection false -> true)
+  if (dom.shell && typeof ResizeObserver === 'function') {
+    let prevShellVisible = null;
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries?.[0]?.contentRect || dom.shell.getBoundingClientRect();
+      const isVisibleNow = Boolean(rect && rect.width > 0 && rect.height > 0);
+      if (prevShellVisible === false && isVisibleNow) {
+        onPaneBecameVisible();
+      }
+      prevShellVisible = isVisibleNow;
+      if (isVisibleNow) {
+        syncTabIndicator();
+        if (state.screen === 'home' && state.swarmSubView === 'graph') {
+          patchGraphSubView(false);
+        }
+      }
+    });
+    ro.observe(dom.shell);
+  }
+  if (dom.shell && typeof IntersectionObserver === 'function') {
+    let prevIntersecting = null;
+    const io = new IntersectionObserver((entries) => {
+      const isInt = Boolean(entries?.[0]?.isIntersecting);
+      if (prevIntersecting === false && isInt) {
+        onPaneBecameVisible();
+      }
+      prevIntersecting = isInt;
+    });
+    io.observe(dom.shell);
+  }
 }
 
 // =========================================================================
@@ -2475,6 +3220,97 @@ function resolvePlanMemoryBadge(plan, resolvedStatus, activePlan = null, workerS
     return anyResumable ? 'resumable' : 'archived';
   }
   return null;
+}
+
+function hasExecutedWorkerEvidence(workerStates) {
+  if (!Array.isArray(workerStates) || workerStates.length === 0) return false;
+  return workerStates.some((ws) => {
+    if (!ws) return false;
+    if (ws.startedAt || ws.threadId) return true;
+    if (Array.isArray(ws.turns) && ws.turns.length > 0) return true;
+    if (Array.isArray(ws.recentEvents) && ws.recentEvents.length > 0) return true;
+    const st = String(ws.status || '');
+    return st === 'running' || st === 'stopping' || st === 'completed' || st === 'failed';
+  });
+}
+
+function getEffectiveActivePlan(sc) {
+  const plan = sc?.activePlan || null;
+  if (!plan) return null;
+  const hasExplicitPlanId = Boolean(state.selectedPlanId || state.toolInputHadPlanId);
+  if (hasExplicitPlanId) return plan;
+  const normStatus = normalizePlanStatus(plan);
+  if (normStatus === 'cancelled' || normStatus === 'revision_requested') {
+    const workerStates = sc?.workerStates || [];
+    const explicitlyExecuted = plan.executed === true;
+    const launched = Boolean(plan.launchedAt) || hasExecutedWorkerEvidence(workerStates);
+    if (!explicitlyExecuted && !launched) {
+      return null;
+    }
+  }
+  return plan;
+}
+
+function isPlanTerminal(plan, workerStates = []) {
+  if (!plan) return false;
+  const metrics = collectPlanMetrics(plan, workerStates);
+  const st = planSummaryStatus(plan, metrics);
+  return (
+    st === 'completed' ||
+    st === 'failed' ||
+    st === 'interrupted' ||
+    st === 'cancelled' ||
+    st === 'revision_requested'
+  );
+}
+
+function findNewerActiveConversationPlan(sc) {
+  if (!sc) return null;
+  const rawPlans = Array.isArray(sc.conversationPlans) ? sc.conversationPlans : [];
+  const plans = filterExecutedConvPlans(rawPlans, sc.activePlan);
+  if (plans.length === 0) return null;
+  const curPlan = sc.activePlan || null;
+  const curId = state.selectedPlanId || curPlan?.id || null;
+  if (!curId) return null;
+
+  const curSummary = plans.find((p) => p.id === curId) || null;
+  const curIsActive =
+    curPlan && curPlan.id === curId
+      ? !isPlanTerminal(curPlan, sc.workerStates || [])
+      : curSummary
+        ? isPlanSummaryActive(curSummary)
+        : false;
+  if (curIsActive) return null;
+
+  const activeCandidates = plans.filter((p) => p && p.id && p.id !== curId && isPlanSummaryActive(p));
+  if (activeCandidates.length === 0) return null;
+
+  const curTime = Date.parse(curPlan?.createdAt || curSummary?.createdAt || '') || 0;
+  const curIdx = plans.findIndex((p) => p.id === curId);
+  const newer = activeCandidates.find((p) => {
+    const pTime = Date.parse(p.createdAt || p.updatedAt || '') || 0;
+    if (curTime > 0 && pTime > 0) return pTime >= curTime;
+    const pIdx = plans.findIndex((x) => x.id === p.id);
+    return curIdx < 0 || (pIdx >= 0 && pIdx < curIdx);
+  });
+  return newer || activeCandidates[0];
+}
+
+function patchNewActivePlanBanner() {
+  if (!state.mounted || !dom.newActivePlanBanner) return;
+  const notice = state.userPinnedOldPlan ? state.newerActivePlanNotice : null;
+  if (!notice || !notice.id) {
+    dom.newActivePlanBanner.hidden = true;
+    dom.btnSwitchLatestActive.dataset.targetPlanId = '';
+    return;
+  }
+  const loc = getLocale();
+  dom.newActivePlanText.textContent = t(loc, 'newActivePlanBanner', {
+    title: notice.title || notice.id,
+  });
+  dom.btnSwitchLatestActive.textContent = t(loc, 'switchToLatestActiveBtn');
+  dom.btnSwitchLatestActive.dataset.targetPlanId = notice.id;
+  dom.newActivePlanBanner.hidden = false;
 }
 
 function patchConvPlanPicker() {
@@ -2780,6 +3616,7 @@ function patchMonitorViews() {
   if (!state.dashboard) {
     patchHomeHeader();
     dom.convPlanBar.hidden = true;
+    if (dom.newActivePlanBanner) dom.newActivePlanBanner.hidden = true;
     dom.auxUnboundCard.hidden = true;
     dom.homeBoard.hidden = true;
     dom.homeTabBar.hidden = true;
@@ -2802,6 +3639,7 @@ function patchMonitorViews() {
   }
 
   patchConvPlanPicker();
+  patchNewActivePlanBanner();
   patchHomeHeader();
 
   const sc = state.dashboard;
@@ -2882,10 +3720,14 @@ function patchMonitorViews() {
     for (const w of workers) {
       const st = workerStates.find((x) => x.workerName === w.name);
       const turns = Array.isArray(st?.turns) ? st.turns : [];
+      let lastArchivedTurnIdx = 0;
       if (turns.length > 0) {
-        state.expandedWorked.add(`${plan.id}:${w.name}:t${turns[turns.length - 1].turnIndex || turns.length}`);
+        lastArchivedTurnIdx = turns[turns.length - 1].turnIndex || turns.length;
+        state.expandedWorked.add(`${plan.id}:${w.name}:t${lastArchivedTurnIdx}`);
       }
-      state.expandedWorked.add(`${plan.id}:${w.name}:live${turns.length + 1}`);
+      const nextTurnIdx = Math.max(turns.length, lastArchivedTurnIdx) + 1;
+      state.expandedWorked.add(`${plan.id}:${w.name}:t${nextTurnIdx}`);
+      state.expandedWorked.add(`${plan.id}:${w.name}:live${nextTurnIdx}`);
     }
   }
 
@@ -2995,7 +3837,7 @@ function patchOverviewSubView(plan, workerStates) {
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
       const eff = getWorkerEffectiveStatus(plan, st);
-      return `${w.name}:${eff}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${st?.turns?.length || 0}:${(st?.currentActivity || '').slice(0, 40)}:${(st?.lastMessage || '').length}`;
+      return `${w.name}:${eff}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${st?.turns?.length || 0}:${fastTextHash(st?.currentActivity || '')}:${fastTextHash(st?.lastMessage || '')}`;
     })
     .join('|')}`;
 
@@ -3149,7 +3991,7 @@ function renderTimelineStepHtml(plan, turn, s, stepIdx, baseDir, loc) {
     ).trim();
     const rawOutput = typeof s.output === 'string' ? s.output : '';
     const outputTail = typeof s.outputTail === 'string' ? s.outputTail.trim() : '';
-    const effectiveOutput = rawOutput || (isRunning ? outputTail : '');
+    const effectiveOutput = rawOutput || outputTail;
     const outputBytes = Number(s.outputBytes) || 0;
     const outputTruncated = Boolean(s.outputTruncated);
     const detailText =
@@ -3557,10 +4399,10 @@ function patchFeedSubView(animateBody = false) {
   const workerStates = state.dashboard.workerStates || [];
   const workers = plan.workers || [];
 
-  if (state.boardFilter !== 'all' && !workers.some((w) => w.name === state.boardFilter)) {
-    state.boardFilter = 'all';
+  if (!isFeedFilterAll() && !workers.some((w) => w.name === state.boardFilter)) {
+    state.boardFilter = FEED_FILTER_ALL;
   }
-  const isAll = state.boardFilter === 'all';
+  const isAll = isFeedFilterAll();
   const activeWorker = isAll ? null : workers.find((w) => w.name === state.boardFilter);
   const activeSt = activeWorker
     ? workerStates.find((x) => x.workerName === activeWorker.name)
@@ -3571,14 +4413,15 @@ function patchFeedSubView(animateBody = false) {
   dom.btnModeRaw.classList.toggle('active', state.boardMode === 'raw');
 
   // Filter pills bar
-  const filterSig = `${loc}|${plan.id}|${state.boardFilter}|${workers
+  const filterKey = isAll ? FEED_FILTER_ALL : `w:${state.boardFilter}`;
+  const filterSig = `${loc}|${plan.id}|${filterKey}|${workers
     .map((w) => `${w.name}:${getWorkerEffectiveStatus(plan, workerStates.find((x) => x.workerName === w.name))}`)
     .join(',')}`;
 
   if (dom.boardFilters.dataset.sig !== filterSig) {
     dom.boardFilters.dataset.sig = filterSig;
     const allPill = `
-      <button type="button" data-bf="all" class="bf-pill dala-trans${isAll ? ' is-all-active' : ''}">
+      <button type="button" data-filter="all" data-bf="all" class="bf-pill dala-trans${isAll ? ' is-all-active' : ''}">
         ${escapeHtml(t(loc, 'feedFilterAllReadonly', { count: workers.length }))}
       </button>
     `;
@@ -3588,12 +4431,13 @@ function patchFeedSubView(animateBody = false) {
         const eff = getWorkerEffectiveStatus(plan, st);
         const av = getWorkerAvatar(w.name, workers);
         const sc = statusPalette(eff);
-        const active = state.boardFilter === w.name;
+        const active = !isAll && state.boardFilter === w.name;
         const activeStyle = active
           ? `background:color-mix(in srgb, ${av.color} 22%, transparent);color:var(--fg);border-color:${av.color};`
           : '';
+        const bfAttr = w.name === 'all' ? 'worker:all' : w.name;
         return `
-          <button type="button" data-bf="${escapeHtml(w.name)}" class="bf-pill has-av dala-trans" style="${activeStyle}">
+          <button type="button" data-filter="worker:${escapeHtml(w.name)}" data-bf="${escapeHtml(bfAttr)}" data-worker-name="${escapeHtml(w.name)}" class="bf-pill has-av dala-trans${active ? ' is-worker-active' : ''}" style="${activeStyle}">
             ${renderAvatarBadge(av, 24, eff)}
             <span>@${escapeHtml(w.name)}</span>
             <span style="color:${sc.text};">${sc.icon}</span>
@@ -3638,14 +4482,17 @@ function patchFeedSubView(animateBody = false) {
       state.stoppingKeys.has(singleStopKey) ||
       state.stoppingKeys.has(`${plan.id}:__all__`);
     if (stopping && state.stopSingleArmed === singleStopKey) {
-      state.stopSingleArmed = null;
+      clearSingleStopArm();
     }
     const armed = state.stopSingleArmed === singleStopKey && !stopping;
     const durTxt = activeSt?.lastDurationMs ? formatDurationMs(activeSt.lastDurationMs) : '';
     const tokTxt = formatWorkerTokens(activeSt, loc);
     const shortBranch = activeSt?.branch ? activeSt.branch.split('/').pop() : '';
+    const wsMode = activeWorker.workspace || 'share';
+    const wsLabel = formatWorkspaceLabel(wsMode, loc);
+    const wsTip = formatWorkspaceTooltip(wsMode, loc);
     const lastMsg = activeSt?.lastMessage || '';
-    const headSig = `single|${loc}|${plan.id}|${activeWorker.name}|${eff}|${armed}|${stopping}|${durTxt}|${tokTxt}|${lastMsg.length}:${lastMsg.slice(-24)}`;
+    const headSig = `single|${loc}|${plan.id}|${activeWorker.name}|${eff}|${wsMode}|${armed}|${stopping}|${durTxt}|${tokTxt}|${activeSt?.timelineRev ?? ''}|${fastTextHash(lastMsg)}`;
 
     if (dom.boardWindowHeader.dataset.sig !== headSig) {
       dom.boardWindowHeader.dataset.sig = headSig;
@@ -3660,7 +4507,7 @@ function patchFeedSubView(animateBody = false) {
               </div>
               <div class="board-single-meta">
                 <span>${escapeHtml(activeWorker.modelDisplayName || activeWorker.model)} · ${escapeHtml(activeWorker.reasoningEffort || 'high')}</span>
-                <span>${escapeHtml(activeWorker.workspace || 'share')}${shortBranch ? ` · ${escapeHtml(shortBranch)}` : ''}</span>
+                <span title="${escapeHtml(wsTip)}">${escapeHtml(wsLabel)}${shortBranch ? ` · ${escapeHtml(shortBranch)}` : ''}</span>
                 ${durTxt || tokTxt ? `<span>${escapeHtml([durTxt, tokTxt].filter(Boolean).join(' · '))}</span>` : ''}
               </div>
             </div>
@@ -3703,16 +4550,19 @@ function patchFeedSubView(animateBody = false) {
       });
       document.getElementById('btn-single-stop-arm')?.addEventListener('click', () => {
         if (stopping) return;
-        state.stopSingleArmed = singleStopKey;
+        armSingleStop(singleStopKey);
         patchFeedSubView(false);
+        patchMembersSubView();
       });
       document.getElementById('btn-single-stop-no')?.addEventListener('click', () => {
-        state.stopSingleArmed = null;
+        clearSingleStopArm();
         patchFeedSubView(false);
+        patchMembersSubView();
       });
       document.getElementById('btn-single-stop-yes')?.addEventListener('click', () => {
         if (state.stopSingleArmed !== singleStopKey) return;
-        state.stopSingleArmed = null;
+        clearSingleStopArm();
+        patchMembersSubView();
         stopWorkerAction(plan.id, activeWorker.name, {
           expectedConversationId: state.dashboard?.boundConversationId || null,
           expectedSurface: state.surface,
@@ -3731,10 +4581,11 @@ function patchFeedStreamOnly(animateBody = false, opts = {}) {
   const loc = getLocale();
   const workerStates = state.dashboard.workerStates || [];
   const workers = plan.workers || [];
-  const isAll = state.boardFilter === 'all';
+  const isAll = isFeedFilterAll();
   const targetWorkers = isAll ? workers : workers.filter((w) => w.name === state.boardFilter);
 
-  const nextFeedViewKey = `${plan.id || ''}|${state.boardFilter || 'all'}|${state.boardMode || 'chat'}`;
+  const filterKey = isAll ? FEED_FILTER_ALL : `w:${state.boardFilter}`;
+  const nextFeedViewKey = `${plan.id || ''}|${filterKey}|${state.boardMode || 'chat'}`;
   const viewChanged = nextFeedViewKey !== state.feedViewKey;
   if (viewChanged) {
     state.feedViewKey = nextFeedViewKey;
@@ -3743,7 +4594,7 @@ function patchFeedStreamOnly(animateBody = false, opts = {}) {
   }
 
   // NOTE: Intentionally omit expandedStepKeys from sig so step card expand/collapse toggles in-place!
-  const streamSig = `${loc}|${plan.id}|${state.boardFilter}|${state.boardMode}|${[...state.expandedWorked].join(',')}|${[...state.expandedThoughts].join(',')}|${targetWorkers
+  const streamSig = `${loc}|${plan.id}|${filterKey}|${state.boardMode}|${[...state.expandedWorked].join(',')}|${[...state.expandedThoughts].join(',')}|${targetWorkers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
       const evs = Array.isArray(st?.recentEvents) ? st.recentEvents : [];
@@ -3752,11 +4603,12 @@ function patchFeedStreamOnly(animateBody = false, opts = {}) {
       const turnsFp = turns
         .map(
           (tr, idx) =>
-            `${tr.turnIndex || idx + 1}|${tr.status || ''}|${tr.completedAt || ''}|${(tr.response || '').length}|${tr.error || ''}|${fingerprintEvents(tr.events)}`,
+            `${tr.turnIndex || idx + 1}|${tr.status || ''}|${tr.completedAt || ''}|${tr.durationMs ?? ''}|${tr.finalItemId || ''}|${fastTextHash(tr.prompt || '')}|${fastTextHash(tr.response || '')}|${fastTextHash(tr.error || '')}|${fingerprintEvents(tr.events)}`,
         )
         .join(',');
       const lastMsg = st?.lastMessage || '';
-      return `${w.name}:${st?.status || ''}:${Boolean(st?.sessionReclaimedAt)}:${evFp}:${turns.length}:${turnsFp}:${lastMsg.length}:${lastMsg.slice(-24)}:${st?.currentActivity || ''}:${st?.error || st?.lastError || ''}`;
+      const tRev = st?.timelineRev ?? w?.timelineRev ?? '';
+      return `${w.name}:${st?.status || ''}:${tRev}:${st?.lastDurationMs ?? ''}:${Boolean(st?.sessionReclaimedAt)}:${evFp}:${turns.length}:${turnsFp}:${st?.lastMessageItemId || ''}:${fastTextHash(lastMsg)}:${fastTextHash(st?.currentActivity || '')}:${fastTextHash(st?.error || st?.lastError || '')}`;
     })
     .join('|')}`;
 
@@ -3996,11 +4848,16 @@ function patchMembersSubView() {
   const workerStates = state.dashboard.workerStates || [];
   const workers = plan.workers || [];
 
-  const sig = `${loc}|${plan.id}|${[...state.expandedMembers].join(',')}|${workers
+  const sig = `${loc}|${plan.id}|${state.stopSingleArmed || ''}|${[...state.expandedMembers].join(',')}|${workers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
       const eff = getWorkerEffectiveStatus(plan, st);
-      return `${w.name}:${eff}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${(st?.lastMessage || '').length}:${(st?.currentActivity || '').slice(0, 32)}:${Boolean(st?.sessionReclaimedAt)}`;
+      const singleStopKey = `${plan.id}:${w.name}`;
+      const stopping =
+        eff === 'stopping' ||
+        state.stoppingKeys.has(singleStopKey) ||
+        state.stoppingKeys.has(`${plan.id}:__all__`);
+      return `${w.name}:${eff}:${w.workspace || 'share'}:${w.sandbox || ''}:${stopping ? '1' : '0'}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${fastTextHash(st?.lastMessage || '')}:${fastTextHash(st?.currentActivity || '')}:${Boolean(st?.sessionReclaimedAt)}`;
     })
     .join('|')}`;
 
@@ -4011,6 +4868,17 @@ function patchMembersSubView() {
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
       const eff = getWorkerEffectiveStatus(plan, st);
+      const norm = normalizeAvatarStatus(eff);
+      const isRun = norm === 'running' || norm === 'stopping';
+      const singleStopKey = `${plan.id}:${w.name}`;
+      const stopping =
+        eff === 'stopping' ||
+        state.stoppingKeys.has(singleStopKey) ||
+        state.stoppingKeys.has(`${plan.id}:__all__`);
+      if (stopping && state.stopSingleArmed === singleStopKey) {
+        clearSingleStopArm();
+      }
+      const armed = state.stopSingleArmed === singleStopKey && !stopping;
       const av = getWorkerAvatar(w.name, workers);
       const sc = statusPalette(eff);
       const open = state.expandedMembers.has(w.name);
@@ -4019,6 +4887,11 @@ function patchMembersSubView() {
       const oneLine = getWorkerOneLine(plan, w, st, loc);
       const files = Array.isArray(st?.changedFiles) ? st.changedFiles : [];
       const baseDir = st?.workingDirectory || st?.worktreePath || plan.cwd || '';
+      const wsMode = w.workspace || 'share';
+      const wsLabel = formatWorkspaceLabel(wsMode, loc);
+      const wsTip = formatWorkspaceTooltip(wsMode, loc);
+      const sandboxLabel = w.sandbox ? formatSandboxLabel(w.sandbox, loc) : '';
+      const sandboxCls = w.sandbox === 'read-only' ? 'is-ro' : 'is-rw';
 
       return `
         <div class="dala-surface member-card">
@@ -4033,6 +4906,11 @@ function patchMembersSubView() {
               <div class="member-head-right">
                 ${durTxt || tokTxt ? `<span class="tiny mono">${escapeHtml([durTxt, tokTxt].filter(Boolean).join(' · '))}</span>` : ''}
                 <span style="color:${sc.text};font-weight:500;">${sc.icon} ${escapeHtml(statusLabel(eff, loc, 'worker'))}</span>
+                ${
+                  isRun
+                    ? `<button type="button" class="dala-danger-pill${armed ? ' is-solid is-armed' : ''} dala-trans worker-card-stop-btn" data-stop-worker-card="${escapeHtml(w.name)}" data-stop-worker="${escapeHtml(w.name)}" data-armed="${armed ? '1' : '0'}" ${stopping ? 'disabled' : ''} title="${escapeHtml(t(loc, 'workerStopTitle', { name: w.name }))}">${escapeHtml(stopping ? t(loc, 'statusStopping') : armed ? t(loc, 'workerCardStopConfirm') : t(loc, 'workerCardStopBtn'))}</button>`
+                    : ''
+                }
               </div>
             </div>
             <div class="member-oneline">${escapeHtml(oneLine)}</div>
@@ -4043,7 +4921,12 @@ function patchMembersSubView() {
               <div class="member-body">
                 <div class="member-body-top">
                   <div class="meta-pills">
-                    <span class="meta-pill">${escapeHtml(t(loc, 'memberModeLabel'))}: ${escapeHtml(w.workspace || 'share')}</span>
+                    <span class="meta-pill" title="${escapeHtml(wsTip)}">${escapeHtml(t(loc, 'memberModeLabel'))}: ${escapeHtml(wsLabel)}</span>
+                    ${
+                      sandboxLabel
+                        ? `<span class="roster-perm-badge ${sandboxCls}">${escapeHtml(sandboxLabel)}</span>`
+                        : ''
+                    }
                     ${
                       st?.threadId
                         ? `<span class="meta-pill" title="${escapeHtml(st.threadId)}">${escapeHtml(t(loc, 'workerThreadLabel'))}: ${escapeHtml(st.threadId.slice(0, 14))}…</span>`
@@ -4115,12 +4998,22 @@ function computeOrganicPositions(plan, workerStates, W, H, reseed = false, prese
 
   const raw = new Map();
   const pinnedNames = new Set();
-  const innerRx = Math.min(W * 0.25, 195);
+  const isVeryNarrow = W < 380;
+  const isNarrow = W < 520;
+  const minGap = isVeryNarrow ? 72 : isNarrow ? 84 : 112;
+  const padX = isVeryNarrow ? 48 : isNarrow ? 58 : 84;
+  const padY = 56;
+  const centerMinDist = isVeryNarrow ? 76 : isNarrow ? 90 : 116;
+
+  const innerRx = Math.min(W * (isVeryNarrow ? 0.28 : 0.25), isVeryNarrow ? 110 : 195);
   const innerRy = Math.min(H * 0.27, 130);
   running.forEach((w, idx) => {
     const prev = prevNodes.get(w.name);
     if (preserveDragged && prev?.dragged) {
-      raw.set(w.name, { x: prev.x, y: prev.y });
+      raw.set(w.name, {
+        x: Math.max(padX, Math.min(W - padX, prev.x)),
+        y: Math.max(padY, Math.min(H - padY, prev.y)),
+      });
       pinnedNames.add(w.name);
       return;
     }
@@ -4132,12 +5025,15 @@ function computeOrganicPositions(plan, workerStates, W, H, reseed = false, prese
     });
   });
 
-  const outerRx = Math.min(W * 0.40, 325);
+  const outerRx = Math.min(W * (isVeryNarrow ? 0.36 : 0.40), isVeryNarrow ? 132 : 325);
   const outerRy = Math.min(H * 0.39, 185);
   others.forEach((w, idx) => {
     const prev = prevNodes.get(w.name);
     if (preserveDragged && prev?.dragged) {
-      raw.set(w.name, { x: prev.x, y: prev.y });
+      raw.set(w.name, {
+        x: Math.max(padX, Math.min(W - padX, prev.x)),
+        y: Math.max(padY, Math.min(H - padY, prev.y)),
+      });
       pinnedNames.add(w.name);
       return;
     }
@@ -4151,10 +5047,6 @@ function computeOrganicPositions(plan, workerStates, W, H, reseed = false, prese
 
   // 42-step spring-repulsion so NO two nodes or pills collide
   const names = workers.map((w) => w.name);
-  const minGap = W < 520 ? 84 : 112;
-  const padX = W < 520 ? 58 : 84;
-  const padY = 56;
-  const centerMinDist = W < 520 ? 90 : 116;
 
   for (let iter = 0; iter < 42; iter++) {
     for (let i = 0; i < names.length; i++) {
@@ -4208,6 +5100,8 @@ function computeOrganicPositions(plan, workerStates, W, H, reseed = false, prese
       ring,
     });
   }
+  graphPhysics.layoutW = W;
+  graphPhysics.layoutH = H;
 }
 
 function positionGraphTooltip(nodeEl, stageEl, stageW, stageH) {
@@ -4255,14 +5149,31 @@ function patchGraphSubView(forceRelayout = false) {
   const workers = plan.workers || [];
 
   const rect = dom.graphStage.getBoundingClientRect();
-  const W = Math.max(280, Math.round(rect.width || graphPhysics.stageW || 640));
+  const W = Math.max(260, Math.round(rect.width || graphPhysics.stageW || 640));
   const H = Math.max(380, Math.round(rect.height || 460));
   const planChanged = graphPhysics.planId !== plan.id;
-  const widthChanged = Math.abs(W - graphPhysics.stageW) > 28;
-  const countChanged = graphPhysics.nodes.size !== workers.length;
+  const namesChanged =
+    graphPhysics.nodes.size !== workers.length ||
+    workers.some((w) => !graphPhysics.nodes.has(w.name));
+  const layoutW = graphPhysics.layoutW || 0;
+  const layoutH = graphPhysics.layoutH || 0;
+  const padXCheck = W < 380 ? 44 : W < 520 ? 54 : 72;
+  const padYCheck = 46;
+  const nodeOutOfBounds = workers.some((w) => {
+    const p = graphPhysics.nodes.get(w.name);
+    if (!p) return true;
+    return p.x < padXCheck || p.x > W - padXCheck || p.y < padYCheck || p.y > H - padYCheck;
+  });
+  const widthChanged =
+    !layoutW ||
+    Math.abs(W - layoutW) > 24 ||
+    Math.abs(H - layoutH) > 24 ||
+    (W < 520) !== (layoutW < 520) ||
+    (W < 380) !== (layoutW < 380) ||
+    nodeOutOfBounds;
   const ringChanged =
     !planChanged &&
-    !countChanged &&
+    !namesChanged &&
     workers.some((w) => {
       const prev = graphPhysics.nodes.get(w.name);
       if (!prev || prev.dragged) return false;
@@ -4275,7 +5186,7 @@ function patchGraphSubView(forceRelayout = false) {
       const st = workerStates.find((x) => x.workerName === w.name);
       const eff = getWorkerEffectiveStatus(plan, st);
       const u = getEffectiveUsage(st);
-      return `${w.name}:${eff}:${st?.lastDurationMs || 0}:${u?.input_tokens || 0}:${u?.output_tokens || 0}`;
+      return `${w.name}:${eff}:${w.workspace || 'share'}:${st?.lastDurationMs || 0}:${u?.input_tokens || 0}:${u?.output_tokens || 0}`;
     })
     .join('|')}`;
 
@@ -4283,7 +5194,7 @@ function patchGraphSubView(forceRelayout = false) {
     !forceRelayout &&
     !planChanged &&
     !widthChanged &&
-    !countChanged &&
+    !namesChanged &&
     !ringChanged &&
     dom.graphStage.dataset.sig === sig
   ) {
@@ -4294,10 +5205,10 @@ function patchGraphSubView(forceRelayout = false) {
   graphPhysics.stageW = W;
   graphPhysics.stageH = H;
 
-  if (forceRelayout || planChanged || widthChanged || countChanged) {
+  if (forceRelayout || planChanged || widthChanged) {
     computeOrganicPositions(plan, workerStates, W, H, forceRelayout, false);
-  } else if (ringChanged) {
-    computeOrganicPositions(plan, workerStates, W, H, false, true);
+  } else if (namesChanged || ringChanged) {
+    computeOrganicPositions(plan, workerStates, W, H, false, !planChanged);
   }
 
   const cx = W / 2;
@@ -4356,6 +5267,9 @@ function patchGraphSubView(forceRelayout = false) {
                 : `border-color:${sc.border};`;
         const durTxt = st?.lastDurationMs ? formatDurationMs(st.lastDurationMs) : '';
         const tokTxt = formatWorkerTokens(st, loc);
+        const wsMode = w.workspace || 'share';
+        const wsLabel = formatWorkspaceLabel(wsMode, loc);
+        const wsTip = formatWorkspaceTooltip(wsMode, loc);
         const shortName = w.name.length > 14 ? `${w.name.slice(0, 13)}…` : w.name;
         const stLabelText = statusLabel(eff, loc, 'worker');
 
@@ -4368,7 +5282,7 @@ function patchGraphSubView(forceRelayout = false) {
               </div>
               <div class="tiny" style="color:var(--fg-2);">${escapeHtml(stripMarkdownInline(w.task || w.role || '', 72))}</div>
               <div class="tiny mono">${escapeHtml(w.modelDisplayName || w.model)} · ${escapeHtml(w.reasoningEffort || 'high')}${durTxt ? ` · ${escapeHtml(durTxt)}` : ''}</div>
-              <div class="tiny mono">${escapeHtml([tokTxt, w.workspace || 'share'].filter(Boolean).join(' · '))}</div>
+              <div class="tiny mono" title="${escapeHtml(wsTip)}">${escapeHtml([tokTxt, wsLabel].filter(Boolean).join(' · '))}</div>
             </div>
             <div class="hive-halo">
               ${renderAvatarBadge(av, 48, eff)}
@@ -4800,6 +5714,14 @@ async function refreshCodexStatusAction(isManual = true) {
   patchCodexStatusCard();
   try {
     const res = await callTool('app_refresh_codex_status', {});
+    if (res?.isError) {
+      const errText =
+        res.content?.find?.((c) => typeof c?.text === 'string' && c.text.trim())?.text ||
+        res.error ||
+        'Unknown error';
+      showToast(t(getLocale(), 'codexStatusRefreshFailed', { error: errText }), 'error');
+      return;
+    }
     const cs = res?.structuredContent?.codexStatus;
     if (cs && state.dashboard) {
       state.dashboard.codexStatus = cs;
@@ -4812,10 +5734,18 @@ async function refreshCodexStatusAction(isManual = true) {
           cs.source === 'live' ? 'success' : 'warn',
         );
       }
+    } else if (isManual) {
+      showToast(
+        t(getLocale(), 'codexStatusRefreshFailed', { error: 'Empty status payload' }),
+        'error',
+      );
     }
-  } catch {
-    if (isManual) {
-      showToast(t(getLocale(), 'toastCodexRefreshFallback'), 'warn');
+  } catch (err) {
+    if (isManual || err?.isToolError) {
+      showToast(
+        t(getLocale(), 'codexStatusRefreshFailed', { error: err?.message || String(err) }),
+        'error',
+      );
     }
   } finally {
     state.codexRefreshing = false;
@@ -5370,6 +6300,7 @@ async function sendFollowupAction(planId, workerName, expectedConversationId = u
   state.sendingFollowups.add(key);
   state.feedStickToBottom = true;
   patchFeedSubView(false);
+  const sentViewKey = state.feedViewKey;
   scheduleFeedScrollToBottom();
 
   try {
@@ -5378,14 +6309,33 @@ async function sendFollowupAction(planId, workerName, expectedConversationId = u
       workerName,
       message: draft,
     });
-    if (res?.isError) throw new Error(res.content?.[0]?.text || 'Follow-up failed');
+    const hasExpectedPayload =
+      res &&
+      typeof res === 'object' &&
+      (Array.isArray(res.content) || res.structuredContent !== undefined);
+    if (!hasExpectedPayload || res.isError) {
+      const errText =
+        res?.content?.find?.((c) => typeof c?.text === 'string' && c.text.trim())?.text ||
+        res?.error ||
+        'Follow-up failed';
+      throw new Error(errText);
+    }
     state.followupDrafts.set(key, '');
     const ta = document.getElementById('native-composer-input');
     if (ta && dom.boardFooter.dataset.draftKey === key) ta.value = '';
     showToast(t(getLocale(), 'toastFollowupSent', { name: workerName }), 'success');
-    state.feedStickToBottom = true;
     await loadState(true);
-    scheduleFeedScrollToBottom();
+    // Respect the user's latest scroll intent and active view: NEVER yank if user scrolled up or switched views while waiting!
+    if (
+      state.screen === 'home' &&
+      state.swarmSubView === 'feed' &&
+      state.feedViewKey === sentViewKey &&
+      state.feedStickToBottom === true
+    ) {
+      scheduleFeedScrollToBottom();
+    } else {
+      syncJumpLatestPill();
+    }
   } catch (err) {
     showToast(t(getLocale(), 'toastFollowupFailed', { error: err?.message || err }), 'error');
   } finally {
@@ -5710,15 +6660,48 @@ function buildScopedArgs() {
 let dashboardRequestId = 0;
 async function loadState(isSilent = false) {
   const requestId = ++dashboardRequestId;
+  const requestGen = contextGen;
+  const scopedArgs = buildScopedArgs();
+  const requestPlanId = scopedArgs.planId || null;
   try {
-    const res = await callTool('app_get_dashboard_state', buildScopedArgs());
-    if (requestId !== dashboardRequestId) return;
+    const res = await callTool('app_get_dashboard_state', scopedArgs);
+    if (requestId !== dashboardRequestId || requestGen !== contextGen) return;
     if (res?.isError) {
       throw new Error(res.content?.[0]?.text || 'Dashboard sync failed');
     }
-    const sc = res?.structuredContent;
-    if (!sc) {
+    const rawSc = res?.structuredContent;
+    if (!rawSc) {
       throw new Error('Empty dashboard state response');
+    }
+
+    // U8: Clean empty state when activePlan is an unlaunched cancelled/revision_requested draft without explicit planId
+    const effectivePlan = getEffectiveActivePlan(rawSc);
+    const sc =
+      !effectivePlan && rawSc.activePlan
+        ? { ...rawSc, activePlan: null, workerStates: [] }
+        : rawSc;
+
+    // 体验项 B: Unlock stale selectedPlanId when a newer plan in this conversation is running/active
+    const newerActive = findNewerActiveConversationPlan(sc);
+    if (newerActive) {
+      if (!state.userPinnedOldPlan && requestPlanId !== newerActive.id) {
+        bumpContextGeneration();
+        state.selectedPlanId = newerActive.id;
+        state.boundPlanId = newerActive.id;
+        state.boardFilter = FEED_FILTER_ALL;
+        state.newerActivePlanNotice = null;
+        return loadState(isSilent);
+      }
+      if (state.userPinnedOldPlan) {
+        state.newerActivePlanNotice = {
+          id: newerActive.id,
+          title: newerActive.swarmTitle || newerActive.goal || newerActive.id,
+        };
+      } else {
+        state.newerActivePlanNotice = null;
+      }
+    } else {
+      state.newerActivePlanNotice = null;
     }
 
     state.hasLoadedOnce = true;
@@ -5750,6 +6733,8 @@ async function loadState(isSilent = false) {
     }
     if (sc.activePlan?.id) {
       state.boundPlanId = sc.activePlan.id;
+    } else if (!state.selectedPlanId) {
+      state.boundPlanId = null;
     }
 
     patchAll();
@@ -5766,7 +6751,7 @@ async function loadState(isSilent = false) {
       refreshCodexStatusAction(false);
     }
   } catch (err) {
-    if (requestId === dashboardRequestId) {
+    if (requestId === dashboardRequestId && requestGen === contextGen) {
       state.loadingInitial = false;
       state.switchingContext = false;
       const errMsg = err?.message || String(err);
@@ -5786,10 +6771,37 @@ async function loadState(isSilent = false) {
   }
 }
 
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && state.mounted) {
-    loadState(true);
+let lastPaneWakeAt = 0;
+function onPaneBecameVisible() {
+  if (!state.mounted || !state.hasLoadedOnce) return;
+  const now = Date.now();
+  if (syncSidecarConversationIdFromHost()) {
+    lastPaneWakeAt = now;
+    return;
   }
+  if (now - lastPaneWakeAt < 400) return;
+  lastPaneWakeAt = now;
+  if (state.isSidecar && !sidecarSseConnected && !sidecarSseUnsupported) {
+    scheduleSidecarSseReconnect(0);
+  }
+  loadState(true);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    onPaneBecameVisible();
+  }
+});
+window.addEventListener('focus', () => {
+  onPaneBecameVisible();
+});
+window.addEventListener('pageshow', (ev) => {
+  if (ev?.persisted) {
+    onPaneBecameVisible();
+  }
+});
+window.addEventListener('pagehide', () => {
+  stopSidecarLiveSync();
 });
 
 app.ontoolinput = ({ arguments: args }) => {
@@ -5811,7 +6823,8 @@ app.ontoolinput = ({ arguments: args }) => {
         state.boundConversationId = null;
         state.selectedPlanId = null;
         state.boundPlanId = null;
-        state.boardFilter = 'all';
+        state.userPinnedOldPlan = false;
+        state.boardFilter = FEED_FILTER_ALL;
         state.settingsScopeUserPicked = false;
         state.settingsScope = 'global';
         contextChanged = true;
@@ -5822,7 +6835,8 @@ app.ontoolinput = ({ arguments: args }) => {
         setBusy(false);
         state.selectedPlanId = null;
         state.boundPlanId = null;
-        state.boardFilter = 'all';
+        state.userPinnedOldPlan = false;
+        state.boardFilter = FEED_FILTER_ALL;
         state.settingsScopeUserPicked = false;
         contextChanged = true;
       }
@@ -5832,7 +6846,8 @@ app.ontoolinput = ({ arguments: args }) => {
 
   if (args?.planId) {
     if (state.selectedPlanId !== args.planId || state.boundPlanId !== args.planId) {
-      state.boardFilter = 'all';
+      state.boardFilter = FEED_FILTER_ALL;
+      state.userPinnedOldPlan = false;
       contextChanged = true;
     }
     state.selectedPlanId = args.planId;
@@ -5840,9 +6855,11 @@ app.ontoolinput = ({ arguments: args }) => {
   } else if (args?.conversationId) {
     if (state.selectedPlanId !== null) contextChanged = true;
     state.selectedPlanId = null;
+    state.userPinnedOldPlan = false;
   }
 
   if (contextChanged) {
+    bumpContextGeneration();
     state.switchingContext = true;
     clearTransientMonitorContext();
   }
@@ -5875,7 +6892,8 @@ app.ontoolresult = (result) => {
         state.boundConversationId = null;
         state.selectedPlanId = null;
         state.boundPlanId = null;
-        state.boardFilter = 'all';
+        state.userPinnedOldPlan = false;
+        state.boardFilter = FEED_FILTER_ALL;
         state.settingsScopeUserPicked = false;
         state.settingsScope = 'global';
         contextChanged = true;
@@ -5886,7 +6904,8 @@ app.ontoolresult = (result) => {
         setBusy(false);
         if (!state.toolInputHadPlanId) state.selectedPlanId = null;
         state.boundPlanId = null;
-        state.boardFilter = 'all';
+        state.userPinnedOldPlan = false;
+        state.boardFilter = FEED_FILTER_ALL;
         state.settingsScopeUserPicked = false;
         contextChanged = true;
       }
@@ -5901,7 +6920,8 @@ app.ontoolresult = (result) => {
     state.boundPlanId = sc.planId;
     if (!state.sawToolInput || state.toolInputHadPlanId) {
       if (state.selectedPlanId !== sc.planId) {
-        state.boardFilter = 'all';
+        state.boardFilter = FEED_FILTER_ALL;
+        state.userPinnedOldPlan = false;
         contextChanged = true;
       }
       state.selectedPlanId = sc.planId;
@@ -5909,6 +6929,7 @@ app.ontoolresult = (result) => {
   }
 
   if (contextChanged) {
+    bumpContextGeneration();
     state.switchingContext = true;
     clearTransientMonitorContext();
   }
@@ -5929,11 +6950,17 @@ app.ontoolresult = (result) => {
 };
 
 app.onhostcontextchanged = (ctx) => {
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   if (ctx?.theme) {
     applyDocumentTheme(ctx.theme);
     applyThemeToDocument(ctx.theme);
+  } else if (ctx?.styles?.variables) {
+    const inferred = inferThemeModeFromCssVars(ctx.styles.variables);
+    if (inferred) {
+      applyDocumentTheme(inferred);
+      applyThemeToDocument(inferred);
+    }
   }
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   if (ctx?.locale) {
     const nextLoc = normalizeLocale(ctx.locale);
     const prevHostLoc = state.hostLocale;
@@ -5969,7 +6996,8 @@ app.onhostcontextchanged = (ctx) => {
         state.boundConversationId = null;
         state.selectedPlanId = null;
         state.boundPlanId = null;
-        state.boardFilter = 'all';
+        state.userPinnedOldPlan = false;
+        state.boardFilter = FEED_FILTER_ALL;
         state.settingsScopeUserPicked = false;
         state.settingsScope = 'global';
         contextChanged = true;
@@ -5981,7 +7009,8 @@ app.onhostcontextchanged = (ctx) => {
       state.boundConversationId = hostCidPatch.value;
       state.selectedPlanId = null;
       state.boundPlanId = null;
-      state.boardFilter = 'all';
+      state.userPinnedOldPlan = false;
+      state.boardFilter = FEED_FILTER_ALL;
       state.settingsScopeUserPicked = false;
       contextChanged = true;
       shouldReload = true;
@@ -5989,6 +7018,7 @@ app.onhostcontextchanged = (ctx) => {
   }
 
   if (contextChanged) {
+    bumpContextGeneration();
     state.switchingContext = true;
     clearTransientMonitorContext();
   }
@@ -6010,18 +7040,27 @@ async function init() {
       typeof window !== 'undefined' && typeof URLSearchParams !== 'undefined'
         ? new URLSearchParams(window.location?.search || '').get('conversationId')
         : null;
-    state.boundConversationId = normalizeCid(window.sidecar?.conversationId || urlCid);
+    const initialHostCid = normalizeCid(window.sidecar?.conversationId);
+    state.lastObservedSidecarCid = initialHostCid;
+    state.boundConversationId = normalizeCid(initialHostCid || urlCid);
+    startSidecarLiveSync();
     await loadState(false);
     return;
   }
 
   await app.connect();
   const ctx = app.getHostContext();
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   if (ctx?.theme) {
     applyDocumentTheme(ctx.theme);
     applyThemeToDocument(ctx.theme);
+  } else if (ctx?.styles?.variables) {
+    const inferred = inferThemeModeFromCssVars(ctx.styles.variables);
+    if (inferred) {
+      applyDocumentTheme(inferred);
+      applyThemeToDocument(inferred);
+    }
   }
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   if (ctx?.locale) {
     state.hostLocale = normalizeLocale(ctx.locale);
     if (!state.dashboard && state.mounted) {

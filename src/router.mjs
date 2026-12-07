@@ -139,6 +139,7 @@ export function resolveEffortForAgentModel(
     requestedEffort = '',
     settings = DEFAULT_SETTINGS,
     catalog = null,
+    workerCount = null,
   } = {},
 ) {
   const override = getRoleOverride(settings, role);
@@ -162,7 +163,7 @@ export function resolveEffortForAgentModel(
   const dynamic =
     req && req !== AUTO_EFFORT
       ? pickNearestEffort(modelEntry, req)
-      : pickEffortForRole(modelEntry, { role, complexity });
+      : pickEffortForRole(modelEntry, { role, complexity, workerCount });
   return {
     effort: dynamic,
     locked: false,
@@ -286,27 +287,44 @@ function findModelByFamilyKeyword(visibleModels, keyword) {
 
 export function pickEffortForRole(
   modelEntry,
-  { role = 'coder', complexity = 'medium', fallbackEffort = 'high' } = {},
+  {
+    role = 'coder',
+    complexity = 'medium',
+    fallbackEffort = 'high',
+    workerCount = null,
+  } = {},
 ) {
   const roleKey = String(role || 'coder').trim().toLowerCase();
   const compKey = String(complexity || 'medium').trim().toLowerCase();
   const safeFallback =
     fallbackEffort && fallbackEffort !== AUTO_EFFORT ? fallbackEffort : 'high';
+  const isSingleWorker = Number(workerCount) === 1;
 
   let desired = safeFallback;
   if (
     roleKey === 'architect' ||
     roleKey === 'debugger' ||
-    roleKey === 'planner' ||
-    compKey === 'critical'
+    roleKey === 'planner'
   ) {
-    desired = compKey === 'critical' ? 'xhigh' : 'high';
+    if (compKey === 'critical') desired = isSingleWorker ? 'ultra' : 'max';
+    else if (compKey === 'high') desired = 'xhigh';
+    else if (compKey === 'low') desired = 'medium';
+    else desired = 'high';
   } else if (roleKey === 'verifier' || roleKey === 'reviewer' || roleKey === 'auditor') {
-    desired = compKey === 'low' ? 'medium' : 'high';
+    if (compKey === 'critical') desired = 'max';
+    else if (compKey === 'high') desired = 'xhigh';
+    else if (compKey === 'low') desired = 'medium';
+    else desired = 'high';
   } else if (roleKey === 'researcher' || roleKey === 'docs' || roleKey === 'explorer') {
-    desired = compKey === 'high' ? 'high' : compKey === 'low' ? 'low' : 'medium';
+    if (compKey === 'critical') desired = 'xhigh';
+    else if (compKey === 'high') desired = 'high';
+    else if (compKey === 'low') desired = 'low';
+    else desired = 'medium';
   } else {
-    desired = compKey === 'low' ? 'medium' : compKey === 'critical' ? 'xhigh' : safeFallback;
+    if (compKey === 'critical') desired = isSingleWorker ? 'ultra' : 'max';
+    else if (compKey === 'high') desired = 'xhigh';
+    else if (compKey === 'low') desired = 'medium';
+    else desired = safeFallback;
   }
 
   return pickNearestEffort(modelEntry, desired);
@@ -314,7 +332,13 @@ export function pickEffortForRole(
 
 export function pickAutoCodexModel(
   catalog,
-  { role = 'coder', complexity = 'medium', settings = DEFAULT_SETTINGS, allowedModels = null } = {},
+  {
+    role = 'coder',
+    complexity = 'medium',
+    settings = DEFAULT_SETTINGS,
+    allowedModels = null,
+    workerCount = null,
+  } = {},
 ) {
   const mergedSettings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
   const roleKey = String(role || 'coder').trim().toLowerCase();
@@ -344,6 +368,7 @@ export function pickAutoCodexModel(
         complexity: compKey,
         settings: mergedSettings,
         catalog,
+        workerCount,
       });
       const check = validateCodexSelection(catalog, {
         model: ovEntry.slug,
@@ -420,6 +445,7 @@ export function pickAutoCodexModel(
     complexity: compKey,
     settings: mergedSettings,
     catalog,
+    workerCount,
   });
 
   return {
@@ -457,6 +483,13 @@ export function resolveWorkerDraft(
 ) {
   const mergedSettings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
   const respectManualOverride = Boolean(options.respectManualOverride);
+  const rawWorkerCount = options.workerCount;
+  const workerCount =
+    rawWorkerCount !== null &&
+    rawWorkerCount !== undefined &&
+    Number.isFinite(Number(rawWorkerCount))
+      ? Number(rawWorkerCount)
+      : null;
   const name = sanitizeWorkerName(draft.name, index + 1);
   const role = String(draft.role || 'coder').trim().toLowerCase();
   const complexity = String(draft.complexity || 'medium').trim().toLowerCase();
@@ -518,7 +551,7 @@ export function resolveWorkerDraft(
         roleOvEffort ||
         (requestedEffort && requestedEffort !== AUTO_EFFORT
           ? pickNearestEffort(lockedEntry, requestedEffort)
-          : pickEffortForRole(lockedEntry, { role, complexity }));
+          : pickEffortForRole(lockedEntry, { role, complexity, workerCount }));
       rationale =
         draft.rationale ||
         (fellBack
@@ -598,7 +631,7 @@ export function resolveWorkerDraft(
         .toLowerCase();
       const concreteEffort =
         !rawEff || rawEff === AUTO_EFFORT
-          ? pickEffortForRole(modelEntry, { role, complexity })
+          ? pickEffortForRole(modelEntry, { role, complexity, workerCount })
           : rawEff;
 
       const validated = validateCodexSelection(catalog, {
@@ -642,6 +675,7 @@ export function resolveWorkerDraft(
         requestedEffort: draft.reasoningEffort,
         settings: mergedSettings,
         catalog,
+        workerCount,
       });
 
       const validated = validateCodexSelection(catalog, {
@@ -685,6 +719,7 @@ export function resolveWorkerDraft(
         complexity,
         settings: mergedSettings,
         allowedModels: allowedPoolInfo.models,
+        workerCount,
       });
       const pickedEntry = findCodexModel(catalog, constrained.model);
       const {
@@ -697,6 +732,7 @@ export function resolveWorkerDraft(
         requestedEffort: draft.reasoningEffort,
         settings: mergedSettings,
         catalog,
+        workerCount,
       });
 
       return {
@@ -744,6 +780,7 @@ export function resolveWorkerDraft(
     complexity,
     settings: mergedSettings,
     allowedModels: allowedPoolInfo?.models || null,
+    workerCount,
   });
   const pickedEntry = findCodexModel(catalog, autoPicked.model);
   const {
@@ -756,6 +793,7 @@ export function resolveWorkerDraft(
     requestedEffort: draft.reasoningEffort,
     settings: mergedSettings,
     catalog,
+    workerCount,
   });
 
   return {

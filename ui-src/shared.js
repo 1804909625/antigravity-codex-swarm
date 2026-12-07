@@ -10,6 +10,48 @@ export function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+export function formatWorkspaceLabel(workspace, locale = 'zh-CN') {
+  const loc = normalizeLocale(locale);
+  const mode = String(workspace ?? 'share').trim().toLowerCase();
+  if (mode === 'inherit') return t(loc, 'workspaceInheritLabel');
+  if (mode === 'branch') return t(loc, 'workspaceBranchLabel');
+  if (mode === 'share' || !mode) return t(loc, 'workspaceShareLabel');
+  return String(workspace);
+}
+
+export function formatWorkspaceTooltip(workspace, locale = 'zh-CN') {
+  const loc = normalizeLocale(locale);
+  const mode = String(workspace ?? 'share').trim().toLowerCase();
+  if (mode === 'inherit') return t(loc, 'workspaceInheritTip');
+  if (mode === 'branch') return t(loc, 'workspaceBranchTip');
+  if (mode === 'share' || !mode) return t(loc, 'workspaceShareTip');
+  return t(loc, 'workspaceTitle');
+}
+
+export function formatSandboxLabel(sandbox, locale = 'zh-CN') {
+  const loc = normalizeLocale(locale);
+  const mode = String(sandbox ?? '').trim().toLowerCase();
+  if (mode === 'read-only' || mode === 'readonly') return t(loc, 'sandboxReadOnly');
+  if (mode === 'workspace-write' || mode === 'danger-full-access' || !mode) {
+    return t(loc, 'sandboxWorkspaceWrite');
+  }
+  return String(sandbox);
+}
+
+function formatShortOwnedPath(rawPath) {
+  const norm = String(rawPath || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '');
+  if (norm.length <= 28) return norm;
+  const parts = norm.split('/').filter(Boolean);
+  if (parts.length >= 2) {
+    const tail = parts.slice(-2).join('/');
+    return tail.length <= 28 ? `…/${tail}` : `…/${parts[parts.length - 1].slice(-24)}`;
+  }
+  return `…${norm.slice(-26)}`;
+}
+
 export function normalizePlanStatus(plan) {
   if (!plan) return 'pending';
   const raw = String(plan.status || '').trim();
@@ -101,6 +143,37 @@ export function renderRosterEditorRows(
       const isOpen = expandedTasks.has(idx);
       const taskPreview = stripMarkdownInline(w.task || '', 88);
       const preset = AVATAR_PRESETS[idx % AVATAR_PRESETS.length];
+      const wsMode = String(w.workspace || 'share').trim().toLowerCase();
+      const wsSelectTitle = `${t(loc, 'workspaceTitle')}: ${formatWorkspaceTooltip(wsMode, loc)}`;
+      const wsOptionsHtml = [
+        `<option value="share" title="${escapeHtml(formatWorkspaceTooltip('share', loc))}" ${wsMode === 'share' ? 'selected' : ''}>${escapeHtml(formatWorkspaceLabel('share', loc))}</option>`,
+        `<option value="inherit" title="${escapeHtml(formatWorkspaceTooltip('inherit', loc))}" ${wsMode === 'inherit' ? 'selected' : ''}>${escapeHtml(formatWorkspaceLabel('inherit', loc))}</option>`,
+        ...(wsMode === 'branch'
+          ? [
+              `<option value="branch" title="${escapeHtml(formatWorkspaceTooltip('branch', loc))}" selected>${escapeHtml(formatWorkspaceLabel('branch', loc))}</option>`,
+            ]
+          : []),
+      ].join('');
+      const sandboxMode = String(w.sandbox || 'workspace-write').trim().toLowerCase();
+      const isReadOnly = sandboxMode === 'read-only' || sandboxMode === 'readonly';
+      const sandboxCls = isReadOnly ? 'is-ro' : 'is-rw';
+      const sandboxLabel = formatSandboxLabel(sandboxMode, loc);
+      const ownedPaths = Array.isArray(w.ownedPaths)
+        ? w.ownedPaths.map((p) => String(p || '').trim()).filter(Boolean)
+        : [];
+      const ownedPathsHtml =
+        ownedPaths.length > 0
+          ? (() => {
+              const visiblePaths = ownedPaths.slice(0, 2).map(formatShortOwnedPath);
+              const extraCount = ownedPaths.length - visiblePaths.length;
+              const badgeText =
+                extraCount > 0
+                  ? `${visiblePaths.join(', ')} +${extraCount}`
+                  : visiblePaths.join(', ');
+              const fullTitle = `${t(loc, 'ownedPathsTitle')}: ${ownedPaths.join(', ')}`;
+              return `<span class="roster-paths-badge mono" title="${escapeHtml(fullTitle)}">${escapeHtml(badgeText)}</span>`;
+            })()
+          : '';
       return `
         <div class="roster-item dala-trans" data-worker-idx="${idx}">
           <div class="roster-top ${editable ? '' : 'readonly'}">
@@ -122,11 +195,13 @@ export function renderRosterEditorRows(
             <select class="roster-select dala-trans" data-field="reasoningEffort" data-idx="${idx}" title="${escapeHtml(t(loc, 'effortTitle'))}" ${editable ? '' : 'disabled'}>
               ${renderEffortOptions(dashboard, w.model, w.reasoningEffort)}
             </select>
-            <select class="roster-select dala-trans" data-field="workspace" data-idx="${idx}" title="${escapeHtml(t(loc, 'workspaceTitle'))}" ${editable ? '' : 'disabled'}>
-              <option value="share" ${w.workspace === 'share' ? 'selected' : ''}>share</option>
-              <option value="inherit" ${w.workspace === 'inherit' ? 'selected' : ''}>inherit</option>
-              <option value="branch" ${w.workspace === 'branch' ? 'selected' : ''}>branch</option>
+            <select class="roster-select dala-trans" data-field="workspace" data-idx="${idx}" title="${escapeHtml(wsSelectTitle)}" ${editable ? '' : 'disabled'}>
+              ${wsOptionsHtml}
             </select>
+          </div>
+          <div class="roster-perm-row">
+            <span class="roster-perm-badge ${sandboxCls}">${escapeHtml(sandboxLabel)}</span>
+            ${ownedPathsHtml}
           </div>
           <button type="button" class="roster-task-toggle dala-trans ${isOpen ? 'is-open' : ''}" data-action="toggle-task" data-idx="${idx}" aria-expanded="${isOpen ? 'true' : 'false'}">
             <span class="task-caret" aria-hidden="true">›</span>
@@ -178,6 +253,10 @@ export function bindRosterInputs(
         onRerender();
         onImmediateSave();
       } else if (isSelect) {
+        if (field === 'workspace') {
+          const curLoc = normalizeLocale(getLocale());
+          el.title = `${t(curLoc, 'workspaceTitle')}: ${formatWorkspaceTooltip(w.workspace, curLoc)}`;
+        }
         onImmediateSave();
       } else {
         onDebouncedSave();

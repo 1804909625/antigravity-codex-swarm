@@ -58,8 +58,20 @@ async function setup(t, options = {}) {
 }
 async function locked(frame) {
   await frame.locator('.inline-dialog.readonly').waitFor();
+  await frame.locator('.inline-dialog.readonly.is-collapsed[data-collapsed="true"]').waitFor();
+  const toggleRoster = frame.locator('#btn-toggle-roster');
+  await toggleRoster.waitFor({ state: 'visible' });
+  assert.equal(await toggleRoster.getAttribute('aria-expanded'), 'false', 'settled card must auto-collapse');
+  assert.equal(
+    await frame.evaluate(() => Boolean(document.getElementById('inline-roster-acc')?.inert)),
+    true,
+    'collapsed settled roster must be inert',
+  );
   assert.equal(await frame.locator('[data-field]').count(), 5);
   assert.equal(await frame.locator('[data-field]:enabled, #btn-add, #btn-approve-launch, #btn-reject-toggle').count(), 0);
+  await toggleRoster.click();
+  assert.equal(await toggleRoster.getAttribute('aria-expanded'), 'true', 'toggle expands settled roster');
+  assert.equal(await frame.locator('.inline-dialog.is-collapsed').count(), 0);
   const toggle = frame.locator('[data-action="toggle-task"]');
   await toggle.click();
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true', 'locked briefs remain inspectable');
@@ -319,4 +331,74 @@ test('P1-6: first-load MCP error shows error UI with retry button instead of stu
   await retryBtn.click();
   await frame.locator('#btn-approve-launch').waitFor({ state: 'visible' });
   assert.equal(await frame.locator('[data-field=name]').inputValue(), 'tester');
+});
+
+test('approval card stays fully expanded before approval, auto-collapses after approval, and toggles cleanly (including 320px)', async t => {
+  const { frame } = await setup(t, { locale: 'zh-CN' });
+  // Before approval: fully expanded, no collapse toggle
+  assert.equal(await frame.locator('#btn-toggle-roster').count(), 0);
+  assert.equal(await frame.locator('.inline-dialog.is-collapsed').count(), 0);
+  const expandedBox = await frame.locator('.inline-dialog').boundingBox();
+  assert.ok(expandedBox && expandedBox.height > 200, `expected expanded height > 200px, got ${expandedBox?.height}`);
+
+  // Approve -> auto-collapses into compact summary card
+  await frame.locator('#btn-approve-launch').click();
+  await frame.locator('.inline-dialog.readonly.is-collapsed[data-collapsed="true"]').waitFor();
+  await delay(300);
+  const collapsedBox = await frame.locator('.inline-dialog').boundingBox();
+  assert.ok(
+    collapsedBox && collapsedBox.height < expandedBox.height - 80,
+    `collapsed height (${collapsedBox?.height}) should shrink substantially vs expanded (${expandedBox.height})`,
+  );
+
+  // Toggle expand -> inspect -> toggle collapse back
+  const toggleBtn = frame.locator('#btn-toggle-roster');
+  assert.equal(await toggleBtn.getAttribute('aria-expanded'), 'false');
+  await toggleBtn.click();
+  assert.equal(await toggleBtn.getAttribute('aria-expanded'), 'true');
+  assert.equal(await frame.locator('.inline-dialog.is-collapsed').count(), 0);
+  await delay(300);
+  const reopenedBox = await frame.locator('.inline-dialog').boundingBox();
+  assert.ok(reopenedBox && reopenedBox.height > collapsedBox.height + 80);
+
+  await toggleBtn.click();
+  assert.equal(await toggleBtn.getAttribute('aria-expanded'), 'false');
+  await frame.locator('.inline-dialog.readonly.is-collapsed[data-collapsed="true"]').waitFor();
+
+  // Auto-approved card also starts collapsed on load with zero overflow at 320px
+  const autoPlan = {
+    id: 'p-auto-collapse',
+    status: 'approved',
+    approvalMode: 'auto',
+    swarmTitle: 'Auto Approved Compact Card',
+    workers: [
+      { name: 'alpha', model: model.slug, reasoningEffort: 'high', workspace: 'share', task: 'Do task A' },
+      { name: 'beta', model: model.slug, reasoningEffort: 'high', workspace: 'inherit', task: 'Do task B' },
+    ],
+  };
+  const narrow = await openApp({
+    htmlPath,
+    locale: 'zh-CN',
+    viewport: { width: 320, height: 700 },
+    toolResult: { structuredContent: { plan: autoPlan } },
+    onTool: async (name) => {
+      if (name === 'app_get_plan_status') return { structuredContent: { status: autoPlan.status, locale: 'zh-CN' } };
+      return {
+        structuredContent: {
+          activePlan: autoPlan,
+          settings: { locale: 'zh-CN' },
+          catalog: { allModels: [model], groups: [{ models: [model] }] },
+        },
+      };
+    },
+  });
+  t.after(async () => {
+    await narrow.close();
+    assert.deepEqual(narrow.errors, []);
+  });
+  await narrow.frame.locator('.inline-dialog.readonly.is-collapsed[data-collapsed="true"]').waitFor();
+  const overflow = await narrow.frame.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  assert.ok(overflow <= 1, `narrow collapsed card overflow=${overflow}`);
 });

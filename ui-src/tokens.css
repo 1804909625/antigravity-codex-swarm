@@ -1,4 +1,4 @@
-/* Codex Swarm v2.7.0 — Dala Constellation ("constellation floating on black velvet") */
+/* Codex Swarm v2.7.1 — Dala Constellation ("constellation floating on black velvet") */
 :root {
   color-scheme: dark;
 
@@ -35,6 +35,7 @@
   --iris-text: #b497ff;
   --iris-soft: rgba(128, 82, 255, 0.18);
   --iris-border: rgba(128, 82, 255, 0.45);
+  --focus-ring: #b497ff; /* >= 7.7:1 contrast against dark velvet surfaces */
   --accent: var(--iris);
   --accent-soft: var(--iris-soft);
   --accent-border: var(--iris-border);
@@ -156,6 +157,7 @@ body[data-theme="light"] {
   --iris-text: #5b21b6;
   --iris-soft: rgba(109, 61, 245, 0.12);
   --iris-border: rgba(109, 61, 245, 0.36);
+  --focus-ring: #4f26c8; /* >= 7.5:1 contrast against light surfaces */
 
   /* Solid Action Button Tokens (WCAG AA >= 4.5:1 static & hover in light theme) */
   --btn-primary-bg: #6d3df5;        /* #ffffff on #6d3df5 = 5.78:1 */
@@ -211,6 +213,16 @@ body[data-theme="light"] {
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+[role="button"]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
 
 html,
 body {
@@ -886,20 +898,74 @@ body[data-theme="light"] ::-webkit-scrollbar-thumb:hover { background: rgba(15, 
 
 /* Aux Pane Session Memory Turn Select */
 .conv-plan-select {
+  appearance: none;
+  -webkit-appearance: none;
   flex: 1 1 160px;
   min-width: 0;
   max-width: 100%;
   height: 28px;
-  padding: 0 10px;
+  padding: 0 28px 0 11px;
   border-radius: var(--r-pill);
-  background: var(--card);
+  background-color: var(--card);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%23b4b4be' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
   border: 1px solid var(--border-1);
   color: var(--fg);
   font-size: 12px;
   font-family: inherit;
   outline: none;
+  cursor: pointer;
 }
-.conv-plan-select:focus { border-color: var(--iris-border); }
+html[data-theme="light"] .conv-plan-select,
+body[data-theme="light"] .conv-plan-select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%23334155' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+.conv-plan-select:focus { border-color: var(--focus-ring); }
+.conv-plan-select:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Newer Active Plan Banner (shown when user pinned an older plan while a newer run is active) */
+#new-active-plan-banner,
+.new-active-plan-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  padding: 8px 12px;
+  border-radius: var(--r-lg);
+  background: var(--iris-soft);
+  border: 1px solid var(--iris-border);
+  color: var(--fg);
+  font-size: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+.new-active-plan-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: var(--iris);
+  flex-shrink: 0;
+  animation: pulseDot 1.6s ease-in-out infinite;
+}
+.new-active-plan-text {
+  flex: 1 1 150px;
+  min-width: 0;
+  color: var(--fg);
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.new-active-plan-btn {
+  padding: 4px 12px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  flex-shrink: 0;
+}
 
 /* Zero-Scrollbar Underline Tab Rail (bottom: 0 strictly inside bounds!) */
 .tab-rail-bar {
@@ -1129,7 +1195,7 @@ body[data-theme="light"] ::-webkit-scrollbar-thumb:hover { background: rgba(15, 
 .raw-log-row:focus-visible,
 .model-row:focus-visible,
 .hive-node:focus-visible {
-  outline: 2px solid var(--iris-border);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 .thread-left {
@@ -1441,7 +1507,7 @@ body[data-theme="light"] .mode-switch-btn.active {
 }
 .feed-jump-latest-btn:active { transform: translateY(0); }
 .feed-jump-latest-btn:focus-visible {
-  outline: 2px solid var(--iris-text);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 html[data-theme="light"] .feed-jump-latest-btn,
@@ -1604,7 +1670,7 @@ body[data-theme="light"] .step-card.is-running {
 .step-card-toggle:hover { background: var(--surface-2); }
 .step-card.is-fail .step-card-toggle:hover { background: rgba(255, 92, 108, 0.08); }
 .step-card-toggle:focus-visible {
-  outline: 2px solid var(--iris-text);
+  outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
   border-radius: 13px;
 }
@@ -2289,27 +2355,52 @@ body[data-theme="light"] .step-commentary {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 .member-head:hover { background: var(--surface); }
+.member-head:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
 .member-head-top {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 .member-head-left {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 9px;
+  gap: 7px 9px;
   min-width: 0;
+  flex: 1 1 160px;
 }
 .member-head-right {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 6px 10px;
   font-size: 11.5px;
   flex-shrink: 0;
+  max-width: 100%;
+}
+.worker-card-stop-btn {
+  padding: 3px 10px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+.worker-card-stop-btn.is-armed {
+  background: var(--btn-danger-bg);
+  color: var(--btn-danger-fg);
+  border-color: var(--btn-danger-border);
+}
+.worker-card-stop-btn.is-armed:hover:not(:disabled) {
+  background: var(--btn-danger-bg-hover);
+  color: var(--btn-danger-fg);
 }
 .member-oneline {
   padding-left: 44px;
@@ -2940,7 +3031,7 @@ body[data-theme="light"] .models-scroll-list::-webkit-scrollbar-thumb {
   min-width: 0;
 }
 .reclaim-toggle-btn:focus-visible {
-  outline: 2px solid var(--iris-border);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 4px;
   border-radius: var(--r-sm);
 }
@@ -3204,7 +3295,7 @@ input[type="text"],
 select { height: 28px; padding: 0 9px; min-width: 0; }
 input[type="text"]:focus,
 select:focus,
-textarea:focus { border-color: var(--iris-border); }
+textarea:focus { border-color: var(--focus-ring); }
 input:disabled,
 select:disabled,
 textarea:disabled { opacity: 0.72; cursor: default; }
@@ -3246,6 +3337,38 @@ body[data-theme="light"] .inline-dialog {
   background: var(--surface);
   border-bottom: 1px solid var(--border-1);
   min-width: 0;
+}
+.card-header-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+.card-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.card-collapse-btn .caret-rot {
+  font-size: 12px;
+  color: currentColor;
+}
+.inline-dialog.is-collapsed .card-header {
+  padding: 11px 16px;
+  border-bottom: none;
+}
+.inline-dialog.is-collapsed .card-footer {
+  padding: 8px 16px;
+}
+.inline-dialog.is-collapsed .revision-quote-box {
+  margin: 10px 16px;
 }
 .card-title-wrap {
   display: flex;
@@ -3455,9 +3578,10 @@ body[data-theme="light"] .inline-dialog {
 
 .roster-controls {
   display: grid;
-  grid-template-columns: 1fr 94px 96px;
+  grid-template-columns: minmax(140px, 1.35fr) minmax(82px, 0.7fr) minmax(136px, 1.15fr);
   gap: 7px;
   padding-left: 42px;
+  min-width: 0;
 }
 .roster-select {
   appearance: none;
@@ -3466,7 +3590,7 @@ body[data-theme="light"] .inline-dialog {
   padding: 0 26px 0 11px;
   border-radius: var(--r-pill);
   background-color: var(--control-well);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%239a9a9a' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%23b4b4be' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 9px center;
   border: 1px solid var(--border-1);
@@ -3474,13 +3598,78 @@ body[data-theme="light"] .inline-dialog {
   font-family: var(--font-mono);
   font-size: 11.5px;
   cursor: pointer;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+html[data-theme="light"] .roster-select,
+body[data-theme="light"] .roster-select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%23334155' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 .roster-select:hover:not(:disabled) { border-color: var(--border-2); }
-.roster-select:focus { border-color: var(--iris-border); }
+.roster-select:focus { border-color: var(--focus-ring); }
+.roster-select:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
 .roster-select option,
 .roster-select optgroup {
   background: var(--card);
   color: var(--fg);
+}
+
+/* Permission Boundary Metadata Row (Sandbox + Allowed Paths) */
+.roster-perm-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-left: 42px;
+  min-width: 0;
+  max-width: 100%;
+}
+.roster-perm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border-1);
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.roster-perm-badge.is-ro {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+.roster-perm-badge.is-rw {
+  background: var(--saffron-soft);
+  border-color: var(--saffron-border);
+  color: var(--warn-text);
+}
+.roster-paths-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border-1);
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.35;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .roster-task-toggle {
@@ -3503,7 +3692,7 @@ body[data-theme="light"] .inline-dialog {
 }
 .roster-task-toggle:hover { color: var(--fg); }
 .roster-task-toggle:focus-visible {
-  outline: 2px solid var(--iris-border);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
   color: var(--fg);
 }
@@ -3899,7 +4088,11 @@ body[data-theme="light"] .inline-dialog {
   .home-policy-hint { display: none; }
   .mini-bar-track { display: none; }
   .hive-stage { height: 420px; }
-  .roster-controls,
+  .roster-controls {
+    grid-template-columns: minmax(120px, 1.2fr) minmax(76px, 0.7fr) minmax(128px, 1.1fr);
+    padding-left: 0;
+  }
+  .roster-perm-row,
   .roster-task-toggle,
   .task-collapse-wrap { padding-left: 0; }
   .aux-session-row { flex-direction: column; align-items: stretch; }
@@ -3951,6 +4144,8 @@ body[data-theme="light"] .inline-dialog {
   }
   .inline-dialog .card-body { padding: 12px; }
   .inline-dialog .card-footer { padding: 10px 14px; }
+  .inline-dialog.is-collapsed .card-header { padding: 10px 14px; }
+  .inline-dialog.is-collapsed .card-footer { padding: 8px 14px; }
   .inline-dialog .card-title-wrap {
     flex: 1 1 160px;
     align-items: flex-start;
@@ -3968,6 +4163,11 @@ body[data-theme="light"] .inline-dialog {
     word-break: break-word;
   }
   .roster-item { padding: 10px 12px; }
+  .roster-perm-row { padding-left: 0; gap: 5px; }
+  .member-head { padding: 11px 13px; }
+  .member-oneline { padding-left: 0; }
+  #new-active-plan-banner,
+  .new-active-plan-banner { padding: 7px 10px; gap: 6px 8px; }
   .roster-controls {
     display: flex;
     flex-wrap: wrap;

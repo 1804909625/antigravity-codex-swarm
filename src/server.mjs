@@ -6,7 +6,11 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { CodexSwarmRunner, formatWorkerSummary } from './codex-runner.mjs';
+import {
+  CodexSwarmRunner,
+  formatWorkerSummary,
+  inspectWorktreeState,
+} from './codex-runner.mjs';
 import { CodexDeviceStatusService } from './codex-status.mjs';
 import {
   AUTO_EFFORT,
@@ -14,7 +18,7 @@ import {
   loadCodexCatalog,
   validateCodexSelection,
 } from './models.mjs';
-import { CodexResourceReclaimer } from './reclaimer.mjs';
+import { CodexResourceReclaimer, isValidUuid } from './reclaimer.mjs';
 import {
   normalizeAgentModelEfforts,
   normalizeReclaimTtlHours,
@@ -118,6 +122,141 @@ export function extractConversationId(args, extra) {
   return '';
 }
 
+const SNAPSHOT_MAX_MEMORY_CHANGED_FILES = 20;
+const SNAPSHOT_MAX_MEMORY_SUMMARY_CHARS = 260;
+
+function compareIsoDescServer(a, b) {
+  const ta = Date.parse(a || '') || 0;
+  const tb = Date.parse(b || '') || 0;
+  if (tb !== ta) return tb - ta;
+  return String(b || '').localeCompare(String(a || ''));
+}
+
+function maxIsoServer(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return compareIsoDescServer(a, b) <= 0 ? a : b;
+}
+
+function buildConversationMemoryFromSnapshot(
+  executedPlans,
+  getWorkerStates,
+  { limit = 5 } = {},
+) {
+  const entries = [];
+  for (const plan of Array.isArray(executedPlans) ? executedPlans : []) {
+    if (!plan || !plan.id) continue;
+    const states = getWorkerStates(plan.id) || [];
+    const stateByName = new Map();
+    for (const ws of states) {
+      if (ws?.workerName) stateByName.set(ws.workerName, ws);
+    }
+
+    const seenFiles = new Set();
+    const changedFiles = [];
+    for (const ws of states) {
+      const list = Array.isArray(ws?.changedFiles) ? ws.changedFiles : [];
+      for (const f of list) {
+        if (changedFiles.length >= SNAPSHOT_MAX_MEMORY_CHANGED_FILES) break;
+        const clean = String(f || '').trim();
+        if (clean && !seenFiles.has(clean)) {
+          seenFiles.add(clean);
+          changedFiles.push(clean);
+        }
+      }
+    }
+
+    let latestWorkerActivity = null;
+    for (const ws of states) {
+      latestWorkerActivity = maxIsoServer(
+        latestWorkerActivity,
+        ws?.updatedAt || ws?.finishedAt,
+      );
+    }
+    const entryUpdatedAt = maxIsoServer(
+      latestWorkerActivity,
+      plan.updatedAt || plan.createdAt || null,
+    );
+
+    const workers = [];
+    const handledNames = new Set();
+    const buildWorkerSummary = (name, planWorker, ws) => {
+      const status = String(
+        ws?.status ||
+          (plan.status === 'launched' ? 'pending' : plan.status || 'pending'),
+      ).trim();
+      const threadId = ws?.threadId ? String(ws.threadId).trim() : null;
+      const resumable = Boolean(
+        ws &&
+          threadId &&
+          !ws.sessionReclaimedAt &&
+          !ws.reclaimedAt &&
+          status !== 'running' &&
+          status !== 'stopping' &&
+          isWorkerWorkingDirResumable(ws, planWorker),
+      );
+      const lastTurn =
+        Array.isArray(ws?.turns) && ws.turns.length > 0
+          ? ws.turns[ws.turns.length - 1]
+          : null;
+      const isFailedTurn =
+        status === 'failed' ||
+        lastTurn?.status === 'failed' ||
+        lastTurn?.ok === false;
+      const rawSummary = isFailedTurn
+        ? lastTurn?.error ||
+          ws?.error ||
+          lastTurn?.lastMessagePreview ||
+          lastTurn?.response ||
+          ws?.lastMessage ||
+          ws?.currentActivity ||
+          ''
+        : ws?.lastMessage ||
+          lastTurn?.lastMessagePreview ||
+          lastTurn?.response ||
+          ws?.error ||
+          ws?.currentActivity ||
+          '';
+      return {
+        name,
+        role: String(planWorker?.role || ws?.role || 'coder').trim(),
+        model: String(ws?.model || planWorker?.model || '').trim(),
+        status,
+        threadId,
+        resumable,
+        lastSummary: compactInlineText(rawSummary, SNAPSHOT_MAX_MEMORY_SUMMARY_CHARS),
+      };
+    };
+
+    for (const pw of Array.isArray(plan.workers) ? plan.workers : []) {
+      const name = String(pw?.name || '').trim();
+      if (!name || handledNames.has(name)) continue;
+      handledNames.add(name);
+      workers.push(buildWorkerSummary(name, pw, stateByName.get(name) || null));
+    }
+    for (const ws of states) {
+      const name = String(ws?.workerName || '').trim();
+      if (!name || handledNames.has(name)) continue;
+      handledNames.add(name);
+      workers.push(buildWorkerSummary(name, null, ws));
+    }
+
+    entries.push({
+      planId: plan.id,
+      swarmTitle: String(plan.swarmTitle || 'Codex Swarm Task').trim(),
+      goal: String(plan.goal || '').trim(),
+      status: String(plan.status || 'awaiting_approval').trim(),
+      cwd: String(plan.cwd || '').trim(),
+      updatedAt: entryUpdatedAt,
+      changedFiles,
+      workers,
+    });
+  }
+
+  entries.sort((a, b) => compareIsoDescServer(a.updatedAt, b.updatedAt));
+  return entries.slice(0, limit);
+}
+
 function compactInlineText(text, maxLen = 140) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return '';
@@ -127,15 +266,23 @@ function compactInlineText(text, maxLen = 140) {
 
 function computeWorkerDurationMs(st) {
   if (!st) return null;
-  if (Number.isFinite(Number(st.lastDurationMs)) && Number(st.lastDurationMs) >= 0) {
+  if (st.status === 'running' || st.status === 'stopping') {
+    const activeStartRaw = st.turnStartedAt || st.startedAt || st.createdAt;
+    const activeStartMs = activeStartRaw ? Date.parse(activeStartRaw) : NaN;
+    if (!Number.isFinite(activeStartMs)) return null;
+    return Math.max(0, Date.now() - activeStartMs);
+  }
+  if (
+    st.lastDurationMs !== null &&
+    st.lastDurationMs !== undefined &&
+    Number.isFinite(Number(st.lastDurationMs)) &&
+    Number(st.lastDurationMs) >= 0
+  ) {
     return Math.round(Number(st.lastDurationMs));
   }
-  const startRaw = st.startedAt || st.createdAt;
+  const startRaw = st.turnStartedAt || st.startedAt || st.createdAt;
   const startMs = startRaw ? Date.parse(startRaw) : NaN;
   if (!Number.isFinite(startMs)) return null;
-  if (st.status === 'running' || st.status === 'stopping') {
-    return Math.max(0, Date.now() - startMs);
-  }
   const endRaw = st.finishedAt || st.updatedAt;
   const endMs = endRaw ? Date.parse(endRaw) : NaN;
   if (!Number.isFinite(endMs)) return null;
@@ -220,8 +367,9 @@ function uniqueWorkers(workers, catalog, settings, options = {}) {
   const seenWarnings = new Set();
   let fallbackNotice = null;
 
+  const workerOptions = { ...options, workerCount: workers.length };
   for (let i = 0; i < workers.length; i++) {
-    const res = resolveWorkerDraft(catalog, workers[i], i, settings, options);
+    const res = resolveWorkerDraft(catalog, workers[i], i, settings, workerOptions);
     if (!res.ok) {
       errors.push(...res.errors.map((e) => `Worker #${i + 1}: ${e}`));
       continue;
@@ -285,7 +433,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '2.7.0',
+    version: '2.7.1',
   });
 
   function readStrictEffectiveSettingsOrError(cid) {
@@ -433,8 +581,128 @@ export function createCodexSwarmServer({
     }
   }
 
-  function summarizeRecentPlan(p) {
-    const states = store.listWorkerStates(p.id);
+  const SNAPSHOT_FRESH_DRAFT_GRACE_MS = 15 * 60 * 1000;
+  const SNAPSHOT_UNLAUNCHED_DRAFT_STATUSES = new Set([
+    'awaiting_approval',
+    'approved',
+    'cancelled',
+    'revision_requested',
+  ]);
+
+  function computeSnapshotReclaimStats(
+    plans,
+    { protectedPlanIds = [], getWorkerStates = (id) => store.listWorkerStates(id) } = {},
+  ) {
+    const protectedSet = new Set(
+      (Array.isArray(protectedPlanIds) ? protectedPlanIds : []).filter(Boolean),
+    );
+    const nowMs =
+      typeof reclaimer.nowFn === 'function' ? reclaimer.nowFn() : Date.now();
+    let reclaimableSessions = 0;
+    let reclaimableWorktrees = 0;
+    let dirtyWorktrees = 0;
+    let reclaimablePlans = 0;
+
+    for (const plan of Array.isArray(plans) ? plans : []) {
+      if (!plan || !plan.id) continue;
+      const states = getWorkerStates(plan.id) || [];
+      const stateByName = new Map();
+      for (const st of states) {
+        if (st?.workerName) stateByName.set(st.workerName, st);
+      }
+      const rosterNames = (Array.isArray(plan.workers) ? plan.workers : [])
+        .map((w) => String(w?.name || '').trim())
+        .filter(Boolean);
+
+      let planHasActive = false;
+      let planHasDirty = false;
+      let planHasFinishedWorkers =
+        rosterNames.length > 0 ? true : states.length > 0;
+
+      if (plan.status === 'launched') {
+        for (const wName of rosterNames) {
+          if (!stateByName.has(wName)) {
+            planHasFinishedWorkers = false;
+            if (runner.isWorkerActive(plan.id, wName)) {
+              planHasActive = true;
+            }
+          }
+        }
+      }
+
+      for (const st of states) {
+        if (reclaimer.isWorkerActive(plan.id, st.workerName, st)) {
+          planHasActive = true;
+          continue;
+        }
+        if (
+          st.status === 'running' ||
+          st.status === 'pending' ||
+          st.status === 'stopping'
+        ) {
+          planHasFinishedWorkers = false;
+          continue;
+        }
+        if (st.threadId && isValidUuid(st.threadId) && !st.sessionReclaimedAt) {
+          reclaimableSessions++;
+        }
+        if (st.worktreePath && !st.worktreeReclaimedAt) {
+          const wt = inspectWorktreeState(st.worktreePath, {
+            repoRoot: st.repoRoot,
+            branch: st.branch,
+            worktreesRoot: store.worktreesDir,
+          });
+          if (wt.exists) {
+            if (wt.dirty) {
+              dirtyWorktrees++;
+              planHasDirty = true;
+            } else {
+              reclaimableWorktrees++;
+            }
+          }
+        }
+      }
+
+      const isUnlaunchedEmptyDraft =
+        SNAPSHOT_UNLAUNCHED_DRAFT_STATUSES.has(plan.status) &&
+        states.length === 0 &&
+        !isExecutedMemoryPlan(plan, states);
+      const createdMs = Date.parse(plan.createdAt || '') || 0;
+      const updatedMs = Date.parse(plan.updatedAt || '') || 0;
+      const draftLatestMs = Math.max(createdMs, updatedMs);
+      const isFreshActiveDraft =
+        (plan.status === 'awaiting_approval' || plan.status === 'approved') &&
+        draftLatestMs > 0 &&
+        nowMs - draftLatestMs < SNAPSHOT_FRESH_DRAFT_GRACE_MS;
+      const isStaleActiveDraft = isUnlaunchedEmptyDraft && !isFreshActiveDraft;
+
+      const planFinished =
+        !planHasActive &&
+        !planHasDirty &&
+        (plan.status === 'cancelled' ||
+          plan.status === 'revision_requested' ||
+          (plan.status === 'launched' && planHasFinishedWorkers) ||
+          isStaleActiveDraft);
+      if (planFinished && !protectedSet.has(plan.id)) {
+        reclaimablePlans++;
+      }
+    }
+
+    const persisted = store.getReclaimStatus();
+    return {
+      reclaimableSessions,
+      reclaimableWorktrees,
+      dirtyWorktrees,
+      reclaimablePlans,
+      isReclaiming: Boolean(reclaimer.isRunning),
+      lastReclaimAt: persisted.lastReclaimAt,
+      lastReclaimMode: persisted.lastReclaimMode,
+      lastSummary: persisted.lastSummary,
+    };
+  }
+
+  function summarizeRecentPlan(p, getWorkerStates = (id) => store.listWorkerStates(id)) {
+    const states = getWorkerStates(p.id);
     const stateByName = new Map(states.map((x) => [x.workerName, x]));
     const workers = Array.isArray(p.workers) ? p.workers : [];
     const executed = Boolean(isExecutedMemoryPlan(p, states));
@@ -524,48 +792,75 @@ export function createCodexSwarmServer({
       triggerBackgroundRefresh: !disableScheduler,
     });
 
-    const scoped = resolveScopedPlan({
-      planId: cleanPlanId,
-      conversationId: requestCid,
-    });
-    const effectiveCid = scoped.boundConversationId || requestCid || '';
+    // Single-request in-memory snapshot caches to prevent redundant disk reads and worktree scans
+    const workerStatesCache = new Map();
+    const getCachedWorkerStates = (id) => {
+      if (!id) return [];
+      if (!workerStatesCache.has(id)) {
+        workerStatesCache.set(id, store.listWorkerStates(id));
+      }
+      return workerStatesCache.get(id);
+    };
 
     if (normalizedSurface === 'aux_pane') {
+      const scoped = cleanPlanId
+        ? resolveScopedPlan({ planId: cleanPlanId, conversationId: requestCid })
+        : {
+            activePlan: null,
+            boundConversationId: requestCid || null,
+            requestedPlanMissing: false,
+          };
+      const effectiveCid = scoped.boundConversationId || requestCid || '';
+
       if (effectiveCid) {
         const eff = store.getEffectiveSettings(effectiveCid);
         const effectiveAgentPool = resolveAgentAllowedPool(catalog, eff.settings);
-        const executedPlans = store
-          .listPlansForConversation(effectiveCid, 20, { executedOnly: true })
-          .map(summarizeRecentPlan);
+        const allConvPlans = store.listPlansForConversation(effectiveCid, 0);
+        const executedRawPlans = allConvPlans.filter((p) =>
+          isExecutedMemoryPlan(p, getCachedWorkerStates(p.id)),
+        );
+        const executedPlans = executedRawPlans
+          .slice(0, 20)
+          .map((p) => summarizeRecentPlan(p, getCachedWorkerStates));
 
-        let activePlan = scoped.activePlan;
+        // U8: When no explicit planId is requested, ONLY fall back to the most recent
+        // truly executed plan; draft-only conversations (cancelled/revision_requested/
+        // awaiting_approval/unlaunched approved) return activePlan: null (clean empty state).
+        let activePlan = cleanPlanId
+          ? scoped.activePlan
+          : executedRawPlans[0] || null;
         if (
           !cleanPlanId &&
           activePlan &&
-          !['awaiting_approval', 'approved'].includes(activePlan.status) &&
-          !isExecutedMemoryPlan(activePlan, store.listWorkerStates(activePlan.id)) &&
-          executedPlans.length > 0
+          !isExecutedMemoryPlan(activePlan, getCachedWorkerStates(activePlan.id))
         ) {
-          activePlan = store.getPlan(executedPlans[0].id) || activePlan;
+          activePlan = executedRawPlans[0] || null;
         }
 
         const conversationPlans = [...executedPlans];
         if (
+          cleanPlanId &&
           activePlan &&
           (activePlan.status === 'awaiting_approval' ||
             activePlan.status === 'approved') &&
           !conversationPlans.some((p) => p.id === activePlan.id)
         ) {
-          conversationPlans.unshift(summarizeRecentPlan(activePlan));
+          conversationPlans.unshift(
+            summarizeRecentPlan(activePlan, getCachedWorkerStates),
+          );
         }
 
         const workerStates = activePlan
-          ? store.listWorkerStates(activePlan.id)
+          ? getCachedWorkerStates(activePlan.id)
           : [];
-        const rawMemory = store.getConversationMemory(effectiveCid, { limit: 5 });
-        const conversationMemory = Array.isArray(rawMemory) ? rawMemory : [];
-        const reclaimStats = reclaimer.getReclaimStats({
+        const conversationMemory = buildConversationMemoryFromSnapshot(
+          executedRawPlans,
+          getCachedWorkerStates,
+          { limit: 5 },
+        );
+        const reclaimStats = computeSnapshotReclaimStats(allConvPlans, {
           protectedPlanIds: activePlan ? [activePlan.id] : [],
+          getWorkerStates: getCachedWorkerStates,
         });
 
         return {
@@ -597,11 +892,15 @@ export function createCodexSwarmServer({
       const effectiveAgentPool = resolveAgentAllowedPool(catalog, globalSettings);
       if (cleanPlanId) {
         const workerStates = scoped.activePlan
-          ? store.listWorkerStates(scoped.activePlan.id)
+          ? getCachedWorkerStates(scoped.activePlan.id)
           : [];
-        const reclaimStats = reclaimer.getReclaimStats({
-          protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
-        });
+        const reclaimStats = computeSnapshotReclaimStats(
+          scoped.activePlan ? [scoped.activePlan] : [],
+          {
+            protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
+            getWorkerStates: getCachedWorkerStates,
+          },
+        );
         return {
           surface: 'aux_pane',
           boundConversationId: null,
@@ -618,7 +917,7 @@ export function createCodexSwarmServer({
           requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
           workerStates,
           conversationPlans: scoped.activePlan
-            ? [summarizeRecentPlan(scoped.activePlan)]
+            ? [summarizeRecentPlan(scoped.activePlan, getCachedWorkerStates)]
             : [],
           recentPlans: [],
           conversationMemory: [],
@@ -664,24 +963,52 @@ export function createCodexSwarmServer({
     }
 
     // Legacy surface-omitted behavior (preserves existing P1-9 cross-conversation tests when unbound)
+    const scoped = resolveScopedPlan({
+      planId: cleanPlanId,
+      conversationId: requestCid,
+    });
+    const effectiveCid = scoped.boundConversationId || requestCid || '';
     const eff = store.getEffectiveSettings(effectiveCid);
     const effectiveAgentPool = resolveAgentAllowedPool(catalog, eff.settings);
     const workerStates = scoped.activePlan
-      ? store.listWorkerStates(scoped.activePlan.id)
+      ? getCachedWorkerStates(scoped.activePlan.id)
+      : [];
+    const convRawPlans = effectiveCid
+      ? store.listPlansForConversation(effectiveCid, 0)
       : [];
     const conversationPlans = effectiveCid
-      ? store.listPlansForConversation(effectiveCid, 20).map(summarizeRecentPlan)
+      ? convRawPlans
+          .slice(0, 20)
+          .map((p) => summarizeRecentPlan(p, getCachedWorkerStates))
       : [];
     const recentPlans = requestCid
-      ? store.listPlansForConversation(requestCid, 10).map(summarizeRecentPlan)
-      : store.listPlans(10).map(summarizeRecentPlan);
-    const rawMemory = effectiveCid
-      ? store.getConversationMemory(effectiveCid, { limit: 5 })
+      ? (requestCid === effectiveCid
+          ? convRawPlans.slice(0, 10)
+          : store.listPlansForConversation(requestCid, 10)
+        ).map((p) => summarizeRecentPlan(p, getCachedWorkerStates))
+      : store
+          .listPlans(10)
+          .map((p) => summarizeRecentPlan(p, getCachedWorkerStates));
+    const executedConvRawPlans = effectiveCid
+      ? convRawPlans.filter((p) =>
+          isExecutedMemoryPlan(p, getCachedWorkerStates(p.id)),
+        )
       : [];
-    const conversationMemory = Array.isArray(rawMemory) ? rawMemory : [];
-    const reclaimStats = reclaimer.getReclaimStats({
-      protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
-    });
+    const conversationMemory = effectiveCid
+      ? buildConversationMemoryFromSnapshot(
+          executedConvRawPlans,
+          getCachedWorkerStates,
+          { limit: 5 },
+        )
+      : [];
+    const reclaimStats = effectiveCid
+      ? computeSnapshotReclaimStats(convRawPlans, {
+          protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
+          getWorkerStates: getCachedWorkerStates,
+        })
+      : reclaimer.getReclaimStats({
+          protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
+        });
 
     return {
       boundConversationId: scoped.boundConversationId,
@@ -846,6 +1173,9 @@ export function createCodexSwarmServer({
           `Active Mode = agent_auto: you MUST ONLY select Codex worker models from [${effectiveAllowed.slugs.join(', ')}]. Models tagged [fixed: <effort>] have server-locked effort; models tagged [auto] let you pick concrete effort by task difficulty.${effectiveRoleOverrides.length > 0 ? ' Matching roleOverrides take precedence over per-model effort locks.' : ''}`,
         );
       }
+      lines.push(
+        'Reasoning Effort Guide (when effort is auto): low/medium (quick lookup/docs/low complexity), high (standard coding/review), xhigh (complex multi-file coding/debugging/audit), max (hardest critical tasks — preferred ceiling for multi-worker swarms), ultra (maximum reasoning + automatic internal task delegation — best for a single critical worker or explicit user request; avoid enabling ultra across multiple parallel workers simultaneously).',
+      );
 
       if (conversationMemory.length > 0) {
         lines.push('');
@@ -1582,7 +1912,7 @@ export function createCodexSwarmServer({
       const nextStepNote =
         plan.status === 'awaiting_approval'
           ? '\n\nSTOP HERE AND END YOUR TURN NOW. Do NOT call `ask_question`, `codex_plan_approve`, `codex_swarm_run`, or any other tool. Wait for the user to click Approve or Reject directly on the inline roster card.'
-          : '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}` and surface the right-side workbench link `[Open Codex Swarm](sidecar://codex-swarm/codex_swarm_board/?auto_open=false)`.';
+          : '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}`, output a concise 1-line launch status with `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` in the SAME turn, and then wait via `codex_swarm_wait{planId}`.';
 
       return {
         content: [{ type: 'text', text: md + warningsNote + nextStepNote }],
@@ -1612,6 +1942,12 @@ export function createCodexSwarmServer({
         planId: z.string(),
         swarmTitle: z.string().optional(),
         approvalMode: z.enum(['confirm', 'auto']).optional(),
+        expectedUpdatedAt: z
+          .string()
+          .optional()
+          .describe(
+            'Optional optimistic revision guard matching plan.updatedAt; if provided while awaiting_approval and the plan changed remotely, rejects with PLAN_REVISION_CONFLICT without mutating.',
+          ),
         workers: z.array(workerInputSchema).min(1),
       },
     },
@@ -1649,6 +1985,32 @@ export function createCodexSwarmServer({
                   text: `Plan "${args.planId}" is already ${plan.status} and cannot be edited.`,
                 },
               ],
+            };
+          }
+
+          const expectedUpdatedAt =
+            args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== null
+              ? String(args.expectedUpdatedAt).trim()
+              : '';
+          if (
+            expectedUpdatedAt &&
+            String(plan.updatedAt || '') !== expectedUpdatedAt
+          ) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text: `PLAN_REVISION_CONFLICT: Plan "${args.planId}" was updated remotely (expected updatedAt=${expectedUpdatedAt}, current updatedAt=${plan.updatedAt}). Reload the latest roster before editing.`,
+                },
+              ],
+              structuredContent: {
+                errorCode: 'PLAN_REVISION_CONFLICT',
+                planId: plan.id,
+                expectedUpdatedAt,
+                currentUpdatedAt: plan.updatedAt,
+                plan,
+              },
             };
           }
 
@@ -1948,7 +2310,7 @@ export function createCodexSwarmServer({
           {
             type: 'text',
             text: formatWorkersSummaryText(
-              `Launched ${launched.workers.length} direct Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Call \`codex_swarm_wait{planId: "${launched.plan.id}"}\` to wait for completion.`,
+              `Launched ${launched.workers.length} direct Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Output a concise 1-line status update with \`[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)\` in this turn, then call \`codex_swarm_wait{planId: "${launched.plan.id}"}\` to wait for completion.`,
               launched.workers,
             ),
           },
