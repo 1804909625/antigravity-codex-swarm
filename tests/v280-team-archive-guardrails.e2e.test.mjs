@@ -313,9 +313,9 @@ test('4. v2.8.0 buildInitialWorkerPrompt injects role-scoped anti-noise / root-c
 });
 
 // =========================================================================
-// 5. Persistent Session Team + Plugin Entry Lifecycle + Non-Destructive Auto-Archive
+// 5. Persistent Session Team + Non-Destructive Auto-Archive
 // =========================================================================
-test('5. v2.8.0 Single persistent session team, pluginEntryActive expiry, and non-destructive auto-archive', async (t) => {
+test('5. v2.8.0 Single persistent session team and non-destructive auto-archive', async (t) => {
   const dataDir = makeTempDir('cswarm-v280-team-');
   const repoDir = makeTempDir('cswarm-v280-repo-');
   t.after(() => {
@@ -361,7 +361,7 @@ test('5. v2.8.0 Single persistent session team, pluginEntryActive expiry, and no
   assert.equal(t1.plan.teamName, 'Backend Auth Team');
   assert.equal(t1.plan.priorTeamWorkerCount, 0);
 
-  // Approve & launch Task 1 -> pluginEntryActive MUST be true while running
+  // Approve & launch Task 1 -> status is launched and removed pluginEntryActive field is absent
   await call('codex_plan_approve', {
     conversationId: cid,
     planId: t1.plan.id,
@@ -370,7 +370,8 @@ test('5. v2.8.0 Single persistent session team, pluginEntryActive expiry, and no
     launch: true,
   });
   const st1Running = await call('app_get_plan_status', { conversationId: cid, planId: t1.plan.id });
-  assert.equal(st1Running.pluginEntryActive, true, 'pluginEntryActive must be true while Task 1 is running');
+  assert.equal(st1Running.status, 'launched');
+  assert.equal(st1Running.pluginEntryActive, undefined, 'removed pluginEntryActive field must not be emitted');
 
   // Release Task 1 mock turns so runner settles cleanly before testing worktree archive
   releaseAllTurns();
@@ -408,9 +409,10 @@ test('5. v2.8.0 Single persistent session team, pluginEntryActive expiry, and no
     changedFiles: ['src/auth.mjs'],
   });
 
-  // Once Task 1 finishes -> pluginEntryActive MUST flip to false!
+  // Once Task 1 finishes -> status remains launched with no removed pluginEntryActive field
   const st1Done = await call('app_get_plan_status', { conversationId: cid, planId: t1.plan.id });
-  assert.equal(st1Done.pluginEntryActive, false, 'pluginEntryActive must expire once all Task 1 workers settle');
+  assert.equal(st1Done.status, 'launched');
+  assert.equal(st1Done.pluginEntryActive, undefined, 'removed pluginEntryActive field must remain absent');
 
   // Task 2 in the SAME conversation auto-detects add_workers mode on the persistent team!
   const t2 = await call('codex_plan_create', {
@@ -439,7 +441,7 @@ test('5. v2.8.0 Single persistent session team, pluginEntryActive expiry, and no
 
   // Dashboard on Task 2 exposes sessionTeam with Task 1 historicalWorkers
   const dash = await call('app_get_dashboard_state', { conversationId: cid, planId: t2.plan.id });
-  assert.equal(dash.pluginEntryActive, true);
+  assert.equal(dash.pluginEntryActive, undefined);
   assert.equal(dash.sessionTeam.teamName, 'Backend Auth Team');
   assert.equal(dash.sessionTeam.totalTasks, 2);
   assert.equal(dash.sessionTeam.historicalWorkers.length, 2);
@@ -484,9 +486,9 @@ test('5. v2.8.0 Single persistent session team, pluginEntryActive expiry, and no
 });
 
 // =========================================================================
-// 6. Browser UI E2E: Dual-Mode Approval Card + Active-Only Plugin Entry Expiry
+// 6. Browser UI E2E: Dual-Mode Approval Card (Create-Team vs Add-Workers, No Dead Entry Button or Idle Poll)
 // =========================================================================
-test('6. v2.8.0 Approval Card renders Create-Team vs Add-Workers modes and removes Open Panel button on expiry', async (t) => {
+test('6. v2.8.0 Approval Card renders Create-Team vs Add-Workers modes with no dead sidecar:// entry button or post-launch polling', async (t) => {
   const model = {
     slug: 'gpt-6.2-sol',
     displayName: 'GPT-6.2 Sol',
@@ -495,9 +497,52 @@ test('6. v2.8.0 Approval Card renders Create-Team vs Add-Workers modes and remov
   };
   const catalog = { allModels: [model], groups: [{ models: [model] }] };
 
-  // Part A: Add-Workers mode approval card with team context strip + 0px overflow at 320px
-  let pluginEntryActive = true;
-  const openLinks = [];
+  // Part A: Create-Team mode renders distinct CTA with no prior-team context strip
+  const createPlan = {
+    id: 'plan-v280-create',
+    status: 'awaiting_approval',
+    approvalMode: 'confirm',
+    cardMode: 'create_team',
+    teamId: 'team_new123',
+    teamName: '支付链路审计团队',
+    taskNumber: 1,
+    priorTeamWorkerCount: 0,
+    swarmTitle: '首次审计',
+    workers: [
+      { name: 'auditor', role: 'auditor', model: model.slug, modelDisplayName: model.displayName, reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'Audit payment flow' },
+    ],
+  };
+  const createCard = await openApp({
+    htmlPath: cardHtmlPath,
+    locale: 'zh-CN',
+    viewport: { width: 320, height: 760 },
+    hostCapabilities: { serverTools: {}, message: { text: {} } },
+    toolResult: { structuredContent: { plan: createPlan } },
+    onTool: async (name) => {
+      if (name === 'app_get_dashboard_state') {
+        return {
+          structuredContent: {
+            activePlan: structuredClone(createPlan),
+            settings: { locale: 'zh-CN' },
+            catalog,
+          },
+        };
+      }
+      if (name === 'app_get_plan_status') {
+        return { structuredContent: { id: createPlan.id, status: createPlan.status, locale: 'zh-CN' } };
+      }
+      return { structuredContent: { plan: structuredClone(createPlan) } };
+    },
+  });
+  await createCard.frame.locator('#btn-approve-launch').waitFor({ state: 'visible' });
+  assert.equal(await createCard.frame.locator('#card-team-context').count(), 0);
+  assert.match(await createCard.frame.locator('#btn-approve-launch').innerText(), /同意并创建团队/);
+  await createCard.close();
+  assert.deepEqual(createCard.errors, []);
+
+  // Part B: Add-Workers mode approval card with team context strip + 0px overflow at 320px + zero post-launch polling
+  let launched = false;
+  let postLaunchStatusPolls = 0;
   const addPlan = {
     id: 'plan-v280-add',
     status: 'awaiting_approval',
@@ -517,39 +562,32 @@ test('6. v2.8.0 Approval Card renders Create-Team vs Add-Workers modes and remov
     htmlPath: cardHtmlPath,
     locale: 'zh-CN',
     viewport: { width: 320, height: 760 },
-    hostCapabilities: { serverTools: {}, message: { text: {} }, openLinks: {} },
+    hostCapabilities: { serverTools: {}, message: { text: {} } },
     toolResult: { structuredContent: { plan: addPlan } },
-    onRequest: async (method, params) => {
-      if (method === 'ui/open-link') {
-        openLinks.push(params?.url);
-        return {};
-      }
-      return undefined;
-    },
     onTool: async (name) => {
       if (name === 'app_get_dashboard_state') {
         return {
           structuredContent: {
             activePlan: structuredClone(addPlan),
-            pluginEntryActive: addPlan.status === 'launched' ? pluginEntryActive : false,
             settings: { locale: 'zh-CN' },
             catalog,
           },
         };
       }
       if (name === 'app_get_plan_status') {
+        if (launched) postLaunchStatusPolls++;
         return {
           structuredContent: {
             id: addPlan.id,
             status: addPlan.status,
             locale: 'zh-CN',
-            pluginEntryActive: addPlan.status === 'launched' ? pluginEntryActive : false,
           },
         };
       }
       if (name === 'codex_plan_approve') {
         addPlan.status = 'launched';
-        return { structuredContent: { plan: structuredClone(addPlan), pluginEntryActive: true } };
+        launched = true;
+        return { structuredContent: { plan: structuredClone(addPlan) } };
       }
       return { structuredContent: { plan: structuredClone(addPlan) } };
     },
@@ -569,22 +607,22 @@ test('6. v2.8.0 Approval Card renders Create-Team vs Add-Workers modes and remov
   );
   assert.ok(overflow320 <= 1, `add_workers approval card overflow at 320px: ${overflow320}`);
 
-  // Approve -> active-only Open Panel button MUST appear immediately
+  // Approve -> settles immediately with NO dead #btn-open-plugin-entry button and ZERO post-launch status polling!
   await card.frame.locator('#btn-approve-launch').click();
-  await card.frame.locator('#btn-open-plugin-entry').waitFor({ state: 'visible' });
-  const beforeClicks = openLinks.length;
-  await card.frame.locator('#btn-open-plugin-entry').click();
-  for (let i = 0; i < 40 && openLinks.length <= beforeClicks; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  assert.ok(
-    openLinks.slice(beforeClicks).includes('sidecar://codex-swarm/codex_swarm_board/'),
-    'clicking #btn-open-plugin-entry must call ui/open-link for Sidecar panel',
+  await card.frame.locator('#btn-approve-launch').waitFor({ state: 'detached', timeout: 4000 });
+  const settledHeader = await card.frame.locator('.card-header').innerText();
+  assert.ok(settledHeader.includes('已加入团队'), `expected settled add_workers header, got: ${settledHeader}`);
+  assert.equal(
+    await card.frame.locator('#btn-open-plugin-entry').count(),
+    0,
+    'unsupported sidecar:// #btn-open-plugin-entry must not render in approval card',
   );
-
-  // Task settles -> app_get_plan_status returns pluginEntryActive: false -> button MUST disappear!
-  pluginEntryActive = false;
-  await card.frame.locator('#btn-open-plugin-entry').waitFor({ state: 'detached', timeout: 6000 });
+  await new Promise((r) => setTimeout(r, 3000));
+  assert.equal(
+    postLaunchStatusPolls,
+    0,
+    'settled approval card must not fire idle post-launch app_get_plan_status polls',
+  );
 });
 
 // =========================================================================
@@ -898,14 +936,13 @@ test('9. v2.8.0 B1+B2+B7: retry clears archivedAt/memoryState, failed session de
   });
   assert.equal(nextPlan.plan.cardMode, 'add_workers');
   assert.equal(nextPlan.plan.teamName, 'B127 Team');
-  // B8: auto-approved codex_plan_create returns pluginEntryActive: true
-  assert.equal(nextPlan.pluginEntryActive, true, 'B8: auto-approved plan create must report pluginEntryActive: true');
+  assert.equal(nextPlan.pluginEntryActive, undefined, 'codex_plan_create must not emit removed pluginEntryActive field');
 });
 
 // =========================================================================
-// 10. B6 + B8: Hook ignores unapproved awaiting_approval & orders by createdAt; approval-card background refresh updates pluginEntryActive
+// 10. B6 + C3: Hook ignores unapproved awaiting_approval & orders by createdAt; settled add_workers card keeps team title with no dead entry button
 // =========================================================================
-test('10. v2.8.0 B6+B8: PreToolUse ignores unapproved drafts & sorts by createdAt; approval-card refresh reacts to pluginEntryActive change and keeps add_workers team title', async (t) => {
+test('10. v2.8.0 B6+C3: PreToolUse ignores unapproved drafts & sorts by createdAt; settled add_workers card keeps team title with no dead entry button or idle polling', async (t) => {
   const dataDir = makeTempDir('cswarm-v280-b68-');
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const store = new CodexSwarmStore(dataDir);
@@ -959,8 +996,8 @@ test('10. v2.8.0 B6+B8: PreToolUse ignores unapproved drafts & sorts by createdA
   assert.ok(deny.reason.includes('Original Team One'), `B6: teamName must stay Original Team One, got: ${deny.reason}`);
   assert.ok(deny.reason.includes(`latest planId=${p2.id}`), `B6: latestPlanId must stay Task 2 (${p2.id}), got: ${deny.reason}`);
 
-  // B8 + C3 UI: approval-card background refresh detects pluginEntryActive true -> false & retains add_workers team info
-  let entryActive = true;
+  // C3 UI: settled add_workers approval-card retains team info, omits dead #btn-open-plugin-entry, and runs zero idle polls
+  let statusPolls = 0;
   const model = {
     slug: 'gpt-6.2-sol',
     displayName: 'GPT-6.2 Sol',
@@ -968,7 +1005,7 @@ test('10. v2.8.0 B6+B8: PreToolUse ignores unapproved drafts & sorts by createdA
     defaultReasoningLevel: 'high',
   };
   const addLaunchedPlan = {
-    id: 'plan-v280-b8',
+    id: 'plan-v280-c3',
     status: 'launched',
     approvalMode: 'confirm',
     cardMode: 'add_workers',
@@ -984,26 +1021,25 @@ test('10. v2.8.0 B6+B8: PreToolUse ignores unapproved drafts & sorts by createdA
   const card = await openApp({
     htmlPath: cardHtmlPath,
     locale: 'zh-CN',
-    toolResult: { structuredContent: { plan: addLaunchedPlan, pluginEntryActive: true } },
+    toolResult: { structuredContent: { plan: addLaunchedPlan } },
     onTool: async (name) => {
       if (name === 'app_get_dashboard_state') {
         return {
           structuredContent: {
             activePlan: structuredClone(addLaunchedPlan),
-            pluginEntryActive: entryActive,
             settings: { locale: 'zh-CN' },
             catalog: { allModels: [model], groups: [{ models: [model] }] },
           },
         };
       }
       if (name === 'app_get_plan_status') {
+        statusPolls++;
         return {
           structuredContent: {
             id: addLaunchedPlan.id,
             status: addLaunchedPlan.status,
             updatedAt: addLaunchedPlan.updatedAt,
             locale: 'zh-CN',
-            pluginEntryActive: entryActive,
           },
         };
       }
@@ -1014,15 +1050,17 @@ test('10. v2.8.0 B6+B8: PreToolUse ignores unapproved drafts & sorts by createdA
     await card.close();
     assert.deepEqual(card.errors, []);
   });
-  await card.frame.locator('#btn-open-plugin-entry').waitFor({ state: 'visible' });
+  await card.frame.locator('.card-header').waitFor({ state: 'visible' });
   const cardHeaderTxt = await card.frame.locator('.card-header').innerText();
   assert.ok(cardHeaderTxt.includes('已加入团队'), `C3: settled add_workers card should retain team header, got: ${cardHeaderTxt}`);
   assert.ok(cardHeaderTxt.includes('核心常驻团'), `C3: settled add_workers card should show teamName, got: ${cardHeaderTxt}`);
+  assert.equal(await card.frame.locator('#btn-open-plugin-entry').count(), 0, 'settled card must not render #btn-open-plugin-entry');
 
-  // Flip pluginEntryActive -> false with IDENTICAL status/updatedAt/locale -> background refresh (visibilitychange) MUST hide button!
-  entryActive = false;
+  // Even after visibilitychange refresh on a settled card, no idle status poll fires and no dead button appears
   await card.frame.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-  await card.frame.locator('#btn-open-plugin-entry').waitFor({ state: 'detached', timeout: 4000 });
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.equal(await card.frame.locator('#btn-open-plugin-entry').count(), 0);
+  assert.equal(statusPolls, 0, 'settled approval card must never poll app_get_plan_status');
 });
 
 // =========================================================================

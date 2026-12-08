@@ -422,32 +422,6 @@ function cancelPendingPollsAndRefreshes() {
   }
 }
 
-function isPluginEntryActive(plan) {
-  if (!plan || isPinnedPlanUnavailable()) return false;
-  const runnable =
-    plan.status === 'launched' ||
-    plan.status === 'auto_approved' ||
-    (plan.status === 'approved' && plan.approvalMode === 'auto');
-  return Boolean(runnable && state.dashboard?.pluginEntryActive === true);
-}
-
-function openPluginSidecarPanel() {
-  try {
-    if (typeof app.openLink === 'function') {
-      Promise.resolve(
-        app.openLink({ url: 'sidecar://codex-swarm/codex_swarm_board/' }),
-      ).catch(() => {});
-    }
-  } catch {
-    // Host does not support ui/open-link; degrade silently
-  }
-}
-
-function renderPluginEntryButtonHtml(plan, loc) {
-  if (!isPluginEntryActive(plan)) return '';
-  return `<button type="button" id="btn-open-plugin-entry" class="dala-ghost-pill dala-trans btn-open-plugin-entry" title="${escapeHtml(t(loc, 'cardOpenPluginPanelTitle'))}">${escapeHtml(t(loc, 'cardOpenPluginPanelBtn'))}</button>`;
-}
-
 function scheduleStatusPoll() {
   if (state.pollTimer) {
     clearTimeout(state.pollTimer);
@@ -455,24 +429,20 @@ function scheduleStatusPoll() {
   }
   if (isPinnedPlanUnavailable()) return;
   const plan = getMatchedPlan();
-  if (!plan || state.submitting) return;
-  // Lightweight 600ms status check while awaiting_approval; 2500ms while active task keeps plugin entry visible.
-  if (plan.status === 'awaiting_approval') {
+  // Lightweight 600ms status check ONLY while awaiting_approval; stops immediately once settled
+  if (plan && plan.status === 'awaiting_approval' && !state.submitting) {
     state.pollTimer = setTimeout(() => pollPlanStatus(), 600);
-  } else if (isPluginEntryActive(plan)) {
-    state.pollTimer = setTimeout(() => pollPlanStatus(), 2500);
   }
 }
 
 async function pollPlanStatus() {
   state.pollTimer = null;
   const plan = getMatchedPlan();
-  const isAwaiting = Boolean(plan && plan.status === 'awaiting_approval');
-  const isTrackingActiveEntry = Boolean(plan && !isAwaiting && isPluginEntryActive(plan));
   if (
     !state.planId ||
     isPinnedPlanUnavailable() ||
-    (!isAwaiting && !isTrackingActiveEntry) ||
+    !plan ||
+    plan.status !== 'awaiting_approval' ||
     state.submitting
   ) {
     return;
@@ -484,36 +454,15 @@ async function pollPlanStatus() {
       name: 'app_get_plan_status',
       arguments: { planId: state.planId },
     });
-    const latestPlan = getMatchedPlan();
     if (
       myPollId !== pollRequestId ||
       state.submitting ||
       isPinnedPlanUnavailable() ||
-      !latestPlan
+      getMatchedPlan()?.status !== 'awaiting_approval'
     ) {
       return;
     }
     const sc = res?.structuredContent;
-    if (isTrackingActiveEntry) {
-      if (
-        sc &&
-        (sc.pluginEntryActive === false ||
-          sc.status === null ||
-          sc.missing === true ||
-          sc.requestedPlanMissing === true)
-      ) {
-        if (state.dashboard) state.dashboard.pluginEntryActive = false;
-        updateCardFooterNotifyDom();
-        return;
-      }
-      if (myPollId === pollRequestId) {
-        scheduleStatusPoll();
-      }
-      return;
-    }
-    if (latestPlan.status !== 'awaiting_approval') {
-      return;
-    }
     if (
       sc &&
       (sc.status === null ||
@@ -598,7 +547,6 @@ async function refresh(planId = state.planId, isBackground = false, opts = {}) {
     const prevEffectiveLocale = getLocale();
     const prevUnavailable = state.planUnavailable;
     const prevUpdatedAt = state.renderedUpdatedAt;
-    const prevPluginEntryActive = Boolean(state.dashboard?.pluginEntryActive);
 
     const nextDashLocale = sc.settings?.locale ? normalizeLocale(sc.settings.locale) : null;
     if (nextDashLocale && state.lastDashboardLocale && nextDashLocale !== state.lastDashboardLocale) {
@@ -614,8 +562,6 @@ async function refresh(planId = state.planId, isBackground = false, opts = {}) {
     const revisionChanged = Boolean(
       !unavailable && nextUpdatedAt && prevUpdatedAt && nextUpdatedAt !== prevUpdatedAt,
     );
-    const pluginEntryChanged =
-      prevPluginEntryActive !== Boolean(sc.pluginEntryActive);
     const nextEffectiveLocale = state.localeOverride
       ? normalizeLocale(state.localeOverride)
       : nextDashLocale || state.hostLocale || normalizeLocale(null);
@@ -628,13 +574,7 @@ async function refresh(planId = state.planId, isBackground = false, opts = {}) {
       (state.rejectOpen ||
         (activeEl && ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl.tagName)));
 
-    if (
-      isBackground &&
-      !statusChanged &&
-      !localeChanged &&
-      !revisionChanged &&
-      !pluginEntryChanged
-    ) {
+    if (isBackground && !statusChanged && !localeChanged && !revisionChanged) {
       scheduleStatusPoll();
       return true;
     }
@@ -791,21 +731,16 @@ function buildSettledFooterAndSub(plan, loc) {
     };
   }
   if (plan.status === 'launched' || isAutoApproved) {
-    const entryBtnHtml = renderPluginEntryButtonHtml(plan, loc);
     const labelKey = isAutoApproved ? 'readonlyFooterAuto' : 'readonlyFooterLaunched';
-    const actionsHtml =
-      state.pendingNotifyMessage && state.notifyState === 'failed'
-        ? `${entryBtnHtml}<button type="button" id="btn-retry-notify" class="dala-warn-pill dala-trans btn-retry-notify">${escapeHtml(t(loc, 'cardRetryNotifyBtn'))}</button>`
-        : entryBtnHtml;
     const footerHtml =
       state.pendingNotifyMessage && state.notifyState === 'failed'
         ? `
           <div class="card-footer-bar">
             <span class="sync-note error">${escapeHtml(t(loc, labelKey))}</span>
-            <div class="card-footer-actions">${actionsHtml}</div>
+            <button type="button" id="btn-retry-notify" class="dala-warn-pill dala-trans btn-retry-notify">${escapeHtml(t(loc, 'cardRetryNotifyBtn'))}</button>
           </div>
         `
-        : `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, labelKey))}</span>${actionsHtml ? `<div class="card-footer-actions">${actionsHtml}</div>` : ''}</div>`;
+        : `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, labelKey))}</span></div>`;
     return { headerSub: null, footerHtml };
   }
   if (plan.status === 'approved' && !isAutoApproved) {
@@ -858,9 +793,6 @@ function updateCardFooterNotifyDom() {
   });
   document.getElementById('btn-retry-launch')?.addEventListener('click', () => {
     handleRetryLaunch();
-  });
-  document.getElementById('btn-open-plugin-entry')?.addEventListener('click', () => {
-    openPluginSidecarPanel();
   });
 }
 
@@ -950,11 +882,7 @@ async function handleRetryLaunch() {
     }
     if (isStaleBind()) return;
     cancelPendingPollsAndRefreshes();
-    if (state.dashboard) {
-      state.dashboard.activePlan = updatedPlan;
-      state.dashboard.pluginEntryActive =
-        res?.structuredContent?.pluginEntryActive ?? true;
-    }
+    if (state.dashboard) state.dashboard.activePlan = updatedPlan;
     state.renderedUpdatedAt = updatedPlan.updatedAt || state.renderedUpdatedAt;
     state.submitting = null;
     state.actionError = '';
@@ -976,7 +904,6 @@ async function handleRetryLaunch() {
     if (isStaleBind()) return;
     state.notifyState = delivered ? 'sent' : 'failed';
     updateCardFooterNotifyDom();
-    scheduleStatusPoll();
   } catch (err) {
     if (isStaleBind()) return;
     state.submitting = null;
@@ -1133,11 +1060,7 @@ async function handleApproveAndLaunch() {
     }
 
     cancelPendingPollsAndRefreshes();
-    if (state.dashboard) {
-      state.dashboard.activePlan = updatedPlan;
-      state.dashboard.pluginEntryActive =
-        res?.structuredContent?.pluginEntryActive ?? true;
-    }
+    if (state.dashboard) state.dashboard.activePlan = updatedPlan;
     state.renderedUpdatedAt = updatedPlan.updatedAt || state.renderedUpdatedAt;
     state.dirty = false;
     state.rejectOpen = false;
@@ -1165,7 +1088,6 @@ async function handleApproveAndLaunch() {
     if (isStaleBind()) return;
     state.notifyState = delivered ? 'sent' : 'failed';
     updateCardFooterNotifyDom();
-    scheduleStatusPoll();
   } catch (err) {
     if (isStaleBind()) return;
     state.submitting = null;
@@ -1580,8 +1502,7 @@ function render() {
         : '';
     headerSub = `${t(loc, 'cardSubAuto', { title: plan.swarmTitle })}${teamSuffix}`;
     badgeText = t(loc, 'badgeAutoApproved');
-    const entryBtnHtml = renderPluginEntryButtonHtml(plan, loc);
-    footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterAuto'))}</span>${entryBtnHtml ? `<div class="card-footer-actions">${entryBtnHtml}</div>` : ''}</div>`;
+    footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterAuto'))}</span></div>`;
   } else if (plan.status === 'launched') {
     tone = 'ok';
     headerTitle = isAddWorkers
@@ -1593,19 +1514,15 @@ function render() {
         : '';
     headerSub = `${t(loc, 'cardSubLaunched', { title: plan.swarmTitle })}${teamSuffix}`;
     badgeText = t(loc, 'badgeLaunched');
-    const entryBtnHtml = renderPluginEntryButtonHtml(plan, loc);
     if (state.pendingNotifyMessage && state.notifyState === 'failed') {
       footerHtml = `
         <div class="card-footer-bar">
           <span class="sync-note error">${escapeHtml(t(loc, 'readonlyFooterLaunched'))}</span>
-          <div class="card-footer-actions">
-            ${entryBtnHtml}
-            <button type="button" id="btn-retry-notify" class="dala-warn-pill dala-trans btn-retry-notify">${escapeHtml(t(loc, 'cardRetryNotifyBtn'))}</button>
-          </div>
+          <button type="button" id="btn-retry-notify" class="dala-warn-pill dala-trans btn-retry-notify">${escapeHtml(t(loc, 'cardRetryNotifyBtn'))}</button>
         </div>
       `;
     } else {
-      footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterLaunched'))}</span>${entryBtnHtml ? `<div class="card-footer-actions">${entryBtnHtml}</div>` : ''}</div>`;
+      footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterLaunched'))}</span></div>`;
     }
   } else if (plan.status === 'approved') {
     tone = 'ok';
@@ -1807,9 +1724,6 @@ function render() {
     });
     document.getElementById('btn-retry-launch')?.addEventListener('click', () => {
       handleRetryLaunch();
-    });
-    document.getElementById('btn-open-plugin-entry')?.addEventListener('click', () => {
-      openPluginSidecarPanel();
     });
   }
 }

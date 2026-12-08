@@ -775,47 +775,6 @@ export function createCodexSwarmServer({
     'interrupted',
   ]);
 
-  function computePluginEntryActive({ activePlan, workerStates, executedRawPlans = [] }) {
-    if (!activePlan || !activePlan.id) return false;
-    const isRunnableStatus =
-      activePlan.status === 'launched' ||
-      activePlan.status === 'auto_approved' ||
-      (activePlan.status === 'approved' && activePlan.approvalMode === 'auto');
-    if (!isRunnableStatus) return false;
-
-    const activeCreatedMs = Date.parse(activePlan.createdAt || '') || 0;
-    const supersededByNewerTask = (Array.isArray(executedRawPlans) ? executedRawPlans : []).some(
-      (p) => {
-        if (!p || !p.id || p.id === activePlan.id) return false;
-        const pMs = Date.parse(p.createdAt || '') || 0;
-        if (pMs > activeCreatedMs) return true;
-        if (pMs === activeCreatedMs && String(p.id).localeCompare(String(activePlan.id)) > 0) {
-          return true;
-        }
-        return false;
-      },
-    );
-    if (supersededByNewerTask) return false;
-
-    const roster = Array.isArray(activePlan.workers) ? activePlan.workers : [];
-    const states = Array.isArray(workerStates) ? workerStates : [];
-    if (roster.length === 0 && states.length === 0) return false;
-
-    const stateByName = new Map(states.map((s) => [s?.workerName, s]));
-    for (const w of roster) {
-      const ws = stateByName.get(w?.name);
-      if (!ws || !TERMINAL_STATUS_SET.has(ws.status)) {
-        return true;
-      }
-    }
-    for (const ws of states) {
-      if (ws && !TERMINAL_STATUS_SET.has(ws.status)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   function buildSessionTeamSummary({
     effectiveCid,
     activePlan,
@@ -1032,11 +991,6 @@ export function createCodexSwarmServer({
           getWorkerStates: getCachedWorkerStates,
           scope: 'conversation',
         });
-        const pluginEntryActive = computePluginEntryActive({
-          activePlan,
-          workerStates,
-          executedRawPlans,
-        });
         const sessionTeam = buildSessionTeamSummary({
           effectiveCid,
           activePlan,
@@ -1061,7 +1015,6 @@ export function createCodexSwarmServer({
           agentAllowedWhitelistFallback: Boolean(effectiveAgentPool.whitelistFallback),
           agentAllowedStaleSlugs: effectiveAgentPool.staleSlugs || [],
           activePlan,
-          pluginEntryActive,
           sessionTeam,
           autoWakeStatus: buildAutoWakeSummary(activePlan),
           requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
@@ -1097,11 +1050,6 @@ export function createCodexSwarmServer({
           scope: 'plan',
           scopedPlanId: scoped.activePlan?.id || null,
         };
-        const pluginEntryActive = computePluginEntryActive({
-          activePlan: scoped.activePlan,
-          workerStates,
-          executedRawPlans: scoped.activePlan ? [scoped.activePlan] : [],
-        });
         return {
           surface: 'aux_pane',
           boundConversationId: null,
@@ -1117,7 +1065,6 @@ export function createCodexSwarmServer({
           agentAllowedWhitelistFallback: Boolean(effectiveAgentPool.whitelistFallback),
           agentAllowedStaleSlugs: effectiveAgentPool.staleSlugs || [],
           activePlan: scoped.activePlan,
-          pluginEntryActive,
           sessionTeam: null,
           autoWakeStatus: buildAutoWakeSummary(scoped.activePlan),
           requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
@@ -1223,11 +1170,6 @@ export function createCodexSwarmServer({
           protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
         });
 
-    const pluginEntryActive = computePluginEntryActive({
-      activePlan: scoped.activePlan,
-      workerStates,
-      executedRawPlans: executedConvRawPlans,
-    });
     const legacyTurnNumberById = new Map(
       [...executedConvRawPlans]
         .sort((a, b) => {
@@ -1259,7 +1201,6 @@ export function createCodexSwarmServer({
       agentAllowedWhitelistFallback: Boolean(effectiveAgentPool.whitelistFallback),
       agentAllowedStaleSlugs: effectiveAgentPool.staleSlugs || [],
       activePlan: scoped.activePlan,
-      pluginEntryActive,
       sessionTeam,
       autoWakeStatus: buildAutoWakeSummary(scoped.activePlan),
       requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
@@ -2165,17 +2106,11 @@ export function createCodexSwarmServer({
             ? '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}`, output a concise 1-line launch status with `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` in the SAME turn, and follow the `autoWakeAvailable` result from `codex_swarm_run` (end turn if `true`, otherwise wait via `codex_swarm_wait{planId}`).'
             : '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}`, output a concise 1-line launch status with `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` in the SAME turn, and then wait via `codex_swarm_wait{planId}`.';
 
-      const pluginEntryActive = computePluginEntryActive({
-        activePlan: plan,
-        workerStates: [],
-        executedRawPlans: [],
-      });
       return {
         content: [{ type: 'text', text: md + warningsNote + nextStepNote }],
         structuredContent: {
           plan,
           conversationId: plan.conversationId || null,
-          pluginEntryActive,
           ...(resolved.warnings && resolved.warnings.length > 0
             ? {
                 warnings: resolved.warnings,
@@ -2556,18 +2491,6 @@ export function createCodexSwarmServer({
           : autoWakeAvailable
             ? `Approved & launched ${launched.workers.length} Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Sidecar auto-wake is ACTIVE — output a concise 1-line status with \`[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)\` and END YOUR TURN IMMEDIATELY (zero polling; Sidecar will automatically wake this conversation on any worker state change and when all workers settle).`
             : `Approved & launched ${launched.workers.length} Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Sidecar auto-wake is unavailable${armErrSuffix}; fall back to \`codex_swarm_wait{planId: "${launched.plan.id}"}\` to collect results.`;
-        const executedForEntry = launched.plan.conversationId
-          ? store.listPlansForConversation(launched.plan.conversationId, 0, {
-              executedOnly: true,
-            })
-          : [];
-        const pluginEntryActive =
-          !settledNow &&
-          computePluginEntryActive({
-            activePlan: launched.plan,
-            workerStates: store.listWorkerStates(launched.plan.id),
-            executedRawPlans: executedForEntry,
-          });
         return {
           content: [
             {
@@ -2579,7 +2502,6 @@ export function createCodexSwarmServer({
             ...launched,
             autoWakeAvailable,
             settled: settledNow,
-            pluginEntryActive,
             ...(armError ? { autoWakeError: armError } : {}),
           },
         };
@@ -3523,20 +3445,10 @@ export function createCodexSwarmServer({
             approvedBy: null,
             updatedAt: null,
             locale,
-            pluginEntryActive: false,
             requestedPlanMissing: Boolean(requestedPlanMissing),
           },
         };
       }
-      const effectiveCid = plan.conversationId || cid || null;
-      const executedRawPlans = effectiveCid
-        ? store.listPlansForConversation(effectiveCid, 0, { executedOnly: true })
-        : [];
-      const pluginEntryActive = computePluginEntryActive({
-        activePlan: plan,
-        workerStates: store.listWorkerStates(plan.id),
-        executedRawPlans,
-      });
       const statusData = {
         id: plan.id,
         status: plan.status,
@@ -3544,7 +3456,6 @@ export function createCodexSwarmServer({
         approvedBy: plan.approvedBy || null,
         updatedAt: plan.updatedAt || null,
         locale,
-        pluginEntryActive,
         requestedPlanMissing: false,
       };
       return {

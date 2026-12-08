@@ -508,8 +508,6 @@ export const DICTIONARIES = {
       '当前会话常驻团队「{teamName}」（已有 {priorCount} 名往期成员，默认保留历史并新增本次子代理）',
     cardApproveCreateBtn: '✓ 同意并创建团队',
     cardApproveAddBtn: '✓ 同意并加入执行',
-    cardOpenPluginPanelBtn: '打开插件页 ↗',
-    cardOpenPluginPanelTitle: '打开右侧 Codex Swarm 实时监控面板（仅本次任务执行中可见）',
     workerNonResumableArchived: '❄️ 已归档（冻结保留历史）',
     histSectionTitle: '往期任务与已归档子代理 ({count})',
     histSectionTitleOtherTasks: '其他任务与已归档子代理 ({count})',
@@ -1047,9 +1045,6 @@ export const DICTIONARIES = {
       'Session team "{teamName}" ({priorCount} prior member(s) kept in history; adding fresh workers for this task)',
     cardApproveCreateBtn: '✓ Approve & Create Team',
     cardApproveAddBtn: '✓ Approve & Add Workers',
-    cardOpenPluginPanelBtn: 'Open Panel ↗',
-    cardOpenPluginPanelTitle:
-      'Open Codex Swarm live monitor panel (available while this task is running)',
     workerNonResumableArchived: '❄️ Archived (frozen read-only history)',
     histSectionTitle: 'Previous Tasks & Archived Subagents ({count})',
     histSectionTitleOtherTasks: 'Other Tasks & Archived Subagents ({count})',

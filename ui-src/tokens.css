@@ -4381,7 +4381,7 @@ body[data-theme="light"] .roster-select {
   color: var(--saffron);
 }
 
-/* v2.8.0 Dual-Mode Approval Card Context Strip & Active Plugin Entry */
+/* v2.8.0 Dual-Mode Approval Card Context Strip */
 .team-context-strip {
   display: flex;
   flex-wrap: wrap;
@@ -4414,19 +4414,6 @@ body[data-theme="light"] .roster-select {
   min-width: 0;
   overflow-wrap: anywhere;
   word-break: break-word;
-}
-.btn-open-plugin-entry {
-  padding: 4px 11px;
-  font-size: 11.5px;
-  color: var(--iris-text);
-  border-color: var(--iris-border);
-  background: var(--iris-soft);
-  white-space: nowrap;
-}
-.btn-open-plugin-entry:hover {
-  background: var(--iris);
-  color: var(--btn-primary-fg);
-  border-color: var(--iris);
 }
 
 /* v2.8.0 Default-Collapsed Historical & Archived Workers Disclosure */
