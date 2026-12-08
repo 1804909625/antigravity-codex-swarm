@@ -176,6 +176,9 @@ export function buildArchivedWorkerStatePatch(currentState, nowIso) {
   const patch = {
     archivedAt: currentState?.archivedAt || nowIso,
     memoryState: 'archived',
+    ...(!currentState?.finishedAt && currentState?.updatedAt
+      ? { finishedAt: currentState.updatedAt }
+      : {}),
   };
   if (Array.isArray(currentState?.recentEvents) && currentState.recentEvents.length > 0) {
     patch.recentEvents = currentState.recentEvents.slice(-12).map((ev) => {
@@ -187,6 +190,7 @@ export function buildArchivedWorkerStatePatch(currentState, nowIso) {
       }
       if (typeof next.fullText === 'string' && next.fullText.length > 240) {
         next.fullText = compactArchivedText(next.fullText, 240);
+        next.textTruncated = true;
       }
       return next;
     });
@@ -306,11 +310,16 @@ export class CodexResourceReclaimer {
       Date.parse(plan?.revisedAt || '') || 0,
     );
     for (const ws of Array.isArray(states) ? states : []) {
-      const wsMs = Math.max(
-        Date.parse(ws?.finishedAt || '') || 0,
-        Date.parse(ws?.updatedAt || '') || 0,
-        Date.parse(ws?.createdAt || '') || 0,
-      );
+      const finishedMs = Date.parse(ws?.finishedAt || '') || 0;
+      const updatedMs = Date.parse(ws?.updatedAt || '') || 0;
+      const createdMs = Date.parse(ws?.createdAt || '') || 0;
+      // For finished workers with an authoritative finishedAt, maintenance writes
+      // (sessionReclaimedAt / worktreeReclaimedAt / archivedAt) bump updatedAt
+      // and must NOT extend TTL expiration.
+      const wsMs =
+        isWorkerFinished(ws) && finishedMs > 0
+          ? Math.max(finishedMs, createdMs)
+          : Math.max(finishedMs, updatedMs, createdMs);
       if (wsMs > latestMs) {
         latestMs = wsMs;
       }
@@ -961,6 +970,11 @@ export class CodexResourceReclaimer {
                 }
 
                 let currentState = fresh;
+                const preservedFinishedAt = fresh.finishedAt || fresh.updatedAt || null;
+                const preserveFinishedPatch =
+                  !fresh.finishedAt && preservedFinishedAt
+                    ? { finishedAt: preservedFinishedAt }
+                    : {};
 
                 // Step A: Reclaim registered Codex session UUIDs (strictly serial, under worker lock)
                 if (
@@ -978,6 +992,7 @@ export class CodexResourceReclaimer {
                         )
                       : null;
                     currentState = this.store.upsertWorkerState(plan.id, workerName, {
+                      ...preserveFinishedPatch,
                       sessionReclaimedAt: lockNowIso,
                       ...(remainingRetired !== null
                         ? { retiredThreadIds: remainingRetired }
@@ -1122,7 +1137,10 @@ export class CodexResourceReclaimer {
                   currentState = this.store.upsertWorkerState(
                     plan.id,
                     workerName,
-                    buildArchivedWorkerStatePatch(currentState, lockNowIso),
+                    {
+                      ...buildArchivedWorkerStatePatch(currentState, lockNowIso),
+                      ...preserveFinishedPatch,
+                    },
                   );
                   summary.archivedWorkers++;
                 }

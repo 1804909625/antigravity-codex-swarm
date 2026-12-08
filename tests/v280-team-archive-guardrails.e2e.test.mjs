@@ -14,6 +14,10 @@ import { CodexSwarmStore } from '../src/store.mjs';
 import { createCodexSwarmServer } from '../src/server.mjs';
 import { buildInitialWorkerPrompt } from '../src/codex-runner.mjs';
 import {
+  CodexResourceReclaimer,
+  buildArchivedWorkerStatePatch,
+} from '../src/reclaimer.mjs';
+import {
   evaluatePreToolUseGuard,
   buildPostCompactionReminder,
 } from '../hooks/sync-approval.mjs';
@@ -296,6 +300,16 @@ test('4. v2.8.0 buildInitialWorkerPrompt injects role-scoped anti-noise / root-c
   assert.ok(coderPrompt.includes('Implementation & Verification Discipline'));
   assert.ok(coderPrompt.includes('Minimal root-cause scope'));
   assert.equal(coderPrompt.includes('Zero-finding excellence'), false);
+
+  for (const role of ['researcher', 'explorer']) {
+    const resPrompt = buildInitialWorkerPrompt(
+      { swarmTitle: 'Code Survey', goal: 'Map module', cwd: '/repo' },
+      { name: `${role}-1`, role, sandbox: 'read-only', workspace: 'inherit', task: 'Inspect store.mjs' },
+    );
+    assert.ok(resPrompt.includes('Research & Signal Discipline'), `${role} must receive research guardrails`);
+    assert.ok(resPrompt.includes('Fact-based reporting'), `${role} must enforce file:line factual reporting`);
+    assert.ok(resPrompt.includes('Avoid contrived noise'), `${role} must suppress contrived edge-case noise`);
+  }
 });
 
 // =========================================================================
@@ -1177,4 +1191,89 @@ test('11. v2.8.0 B3+B4+B5+B9+C1: UI handles active other-task worker, archived c
   await frame.locator('#rc-btn-safe').click();
   await frame.locator('#rc-do-safe').click();
   await frame.getByRole('status').filter({ hasText: '已冻结 2 个子代理' }).waitFor({ state: 'visible', timeout: 4000 });
+});
+
+// =========================================================================
+// 12. P2 TTL-No-Extension on Step B2 Archive Write + fullText textTruncated Flag
+// =========================================================================
+test('12. v2.8.0 buildArchivedWorkerStatePatch sets textTruncated and Step B2 archive write never extends expired plan TTL', async (t) => {
+  const dataDir = makeTempDir('cswarm-v280-ttl-trunc-');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  // 1) buildArchivedWorkerStatePatch marks BOTH outputTruncated & textTruncated on >240 char compaction
+  const nowIso = '2026-12-08T12:00:00.000Z';
+  const legacyUpdatedIso = '2026-12-01T00:00:00.000Z';
+  const patch = buildArchivedWorkerStatePatch(
+    {
+      status: 'completed',
+      updatedAt: legacyUpdatedIso,
+      recentEvents: [
+        { kind: 'cmd', output: 'O'.repeat(400), fullText: 'F'.repeat(400) },
+        { kind: 'msg', fullText: 'short text' },
+      ],
+    },
+    nowIso,
+  );
+  assert.equal(patch.recentEvents[0].outputTruncated, true);
+  assert.equal(patch.recentEvents[0].textTruncated, true, 'compacting fullText > 240 chars must set textTruncated: true');
+  assert.equal(patch.recentEvents[1].textTruncated, undefined, 'short fullText must not set textTruncated');
+  assert.equal(patch.finishedAt, legacyUpdatedIso, 'legacy worker missing finishedAt must preserve prior updatedAt');
+
+  // 2) Manual prune (archiveOnly: false, forceAllFinished: false) on an expired unarchived plan
+  //    MUST delete the plan in the SAME sweep (Step B2 updatedAt refresh must NOT extend TTL!)
+  const store = new CodexSwarmStore(dataDir);
+  store.updateSettings({ reclaimTtlHours: 24 });
+  const clockMs = Date.parse('2026-12-08T12:00:00.000Z');
+  const oldIso = '2026-12-01T00:00:00.000Z';
+
+  const makeExpiredPlan = (cid, wName, withFinishedAt) => {
+    const plan = store.createPlan({
+      conversationId: cid,
+      swarmTitle: `Expired ${wName}`,
+      goal: 'Expired past TTL',
+      cwd: dataDir,
+      approvalMode: 'auto',
+      modelSelectionMode: 'global_fixed',
+      workers: [{ name: wName, role: 'auditor', model: 'gpt-6.2-sol', reasoningEffort: 'high', workspace: 'inherit', task: 'Audit' }],
+    });
+    const pJson = JSON.parse(fs.readFileSync(store.planPath(plan.id), 'utf8'));
+    pJson.status = 'launched';
+    pJson.createdAt = oldIso;
+    pJson.updatedAt = oldIso;
+    pJson.approvedAt = oldIso;
+    pJson.launchedAt = oldIso;
+    fs.writeFileSync(store.planPath(plan.id), JSON.stringify(pJson, null, 2));
+
+    const ws = store.upsertWorkerState(plan.id, wName, {
+      status: 'completed',
+      threadId: crypto.randomUUID(),
+      ...(withFinishedAt ? { finishedAt: oldIso } : {}),
+    });
+    const wsPath = store.workerStatePath(plan.id, wName);
+    const wsJson = JSON.parse(fs.readFileSync(wsPath, 'utf8'));
+    wsJson.createdAt = oldIso;
+    wsJson.updatedAt = oldIso;
+    wsJson.finishedAt = withFinishedAt ? oldIso : null;
+    fs.writeFileSync(wsPath, JSON.stringify(wsJson, null, 2));
+    return { plan, ws };
+  };
+
+  const { plan: planWithFinished } = makeExpiredPlan('conv-ttl-1', 'w-fin', true);
+  const { plan: planLegacyNoFinished } = makeExpiredPlan('conv-ttl-2', 'w-legacy', false);
+
+  const reclaimer = new CodexResourceReclaimer({
+    store,
+    deleteSessionFn: () => ({ ok: true, deleted: true }),
+    nowFn: () => clockMs,
+  });
+
+  const res = await reclaimer.reclaim({
+    mode: 'manual',
+    forceAllFinished: false,
+    archiveOnly: false,
+  });
+  assert.equal(res.summary.skippedNotExpired, 0, 'Step B2 archive write must not mark expired plans as not-expired');
+  assert.equal(res.summary.reclaimedPlans, 2, 'Both expired unarchived plans must be deleted on the first sweep');
+  assert.equal(store.getPlan(planWithFinished.id), null);
+  assert.equal(store.getPlan(planLegacyNoFinished.id), null);
 });

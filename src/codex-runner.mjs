@@ -896,6 +896,7 @@ export function cleanupWorkerWorktree({
 
 const AUDIT_TEST_ROLES = new Set(['tester', 'reviewer', 'auditor', 'verifier']);
 const AUTHOR_ROLES = new Set(['coder', 'refactor', 'debugger', 'architect']);
+const RESEARCH_ROLES = new Set(['researcher', 'explorer']);
 
 function buildRoleQualityGuardrails(role) {
   const norm = String(role || 'coder').trim().toLowerCase();
@@ -913,6 +914,13 @@ function buildRoleQualityGuardrails(role) {
       '## Implementation & Verification Discipline (Mandatory)',
       '- **Minimal root-cause scope**: Stay strictly within assigned owned paths and requirements. Do not refactor unrelated code or add unrequested fallback queues, timers, or extra layers.',
       '- **Evidence before claiming done**: Run targeted verification/tests for every change and report exact commands and observed results (never claim passing without running).',
+    ];
+  }
+  if (RESEARCH_ROLES.has(norm)) {
+    return [
+      '## Research & Signal Discipline (Mandatory)',
+      '- **Fact-based reporting**: Cite exact `file:line` evidence for every finding or behavior you report, and distinguish verified facts from hypotheses.',
+      '- **Avoid contrived noise**: Do NOT invent theoretical edge cases, obscure artificial host/filesystem scenarios, or pad reports with speculative issues when the target code behaves cleanly under real usage.',
     ];
   }
   return [];
