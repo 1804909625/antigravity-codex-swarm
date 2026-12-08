@@ -72,7 +72,7 @@ test('cancelling force-clean revokes the hidden confirmation, including keyboard
 });
 
 for (const [kind, expectedArgs] of [
-  ['safe', { forceAllFinished: true, forceDirtyWorktrees: false, protectPlanId: 'protected' }],
+  ['safe', { forceAllFinished: true, forceDirtyWorktrees: false, archiveOnly: true, protectPlanId: 'protected' }],
   ['dirty', {
     dirtyWorktreesOnly: true,
     forceDirtyWorktrees: true,

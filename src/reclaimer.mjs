@@ -152,6 +152,59 @@ function isWorkerFinished(st) {
   );
 }
 
+function isWorkerArchivedState(st) {
+  if (!st || typeof st !== 'object') return false;
+  return Boolean(
+    st.archivedAt ||
+      st.memoryState === 'archived' ||
+      st.sessionReclaimedAt,
+  );
+}
+
+function compactArchivedText(val, maxChars = 240) {
+  const s = String(val ?? '');
+  if (s.length <= maxChars) return s;
+  return `${s.slice(0, maxChars)}… [archived]`;
+}
+
+/**
+ * Freeze a finished worker into a lightweight read-only historical snapshot:
+ * trims heavy command outputs & turn event logs so memory/disk stay tiny while
+ * permanently preserving summary, changedFiles, usage, duration, model & error.
+ */
+export function buildArchivedWorkerStatePatch(currentState, nowIso) {
+  const patch = {
+    archivedAt: currentState?.archivedAt || nowIso,
+    memoryState: 'archived',
+  };
+  if (Array.isArray(currentState?.recentEvents) && currentState.recentEvents.length > 0) {
+    patch.recentEvents = currentState.recentEvents.slice(-12).map((ev) => {
+      if (!ev || typeof ev !== 'object') return ev;
+      const next = { ...ev };
+      if (typeof next.output === 'string' && next.output.length > 240) {
+        next.output = compactArchivedText(next.output, 240);
+        next.outputTruncated = true;
+      }
+      if (typeof next.fullText === 'string' && next.fullText.length > 240) {
+        next.fullText = compactArchivedText(next.fullText, 240);
+      }
+      return next;
+    });
+  }
+  if (Array.isArray(currentState?.turns) && currentState.turns.length > 0) {
+    patch.turns = currentState.turns.map((turn) => {
+      if (!turn || typeof turn !== 'object') return turn;
+      const next = { ...turn };
+      if (Array.isArray(next.events) && next.events.length > 0) {
+        next.events = [];
+        next.eventsArchived = true;
+      }
+      return next;
+    });
+  }
+  return patch;
+}
+
 export class CodexResourceReclaimer {
   /**
    * @param {object} opts
@@ -354,6 +407,8 @@ export class CodexResourceReclaimer {
     let reclaimableWorktrees = 0;
     let dirtyWorktrees = 0;
     let reclaimablePlans = 0;
+    let archivedWorkers = 0;
+    let idleArchivableWorkers = 0;
     const dirtyWorktreeDetails = [];
     const MAX_DIRTY_DETAILS = 20;
 
@@ -416,6 +471,11 @@ export class CodexResourceReclaimer {
         if (!isWorkerFinished(st)) {
           planHasFinishedWorkers = false;
           continue;
+        }
+        if (isWorkerArchivedState(st)) {
+          archivedWorkers++;
+        } else {
+          idleArchivableWorkers++;
         }
         const unreclaimedSessions = getUnreclaimedSessionIds(st);
         if (unreclaimedSessions.length > 0) {
@@ -482,6 +542,8 @@ export class CodexResourceReclaimer {
       reclaimableWorktrees,
       dirtyWorktrees,
       reclaimablePlans,
+      archivedWorkers,
+      idleArchivableWorkers,
       dirtyWorktreeDetails,
       dirtyWorktreeDetailsTruncated: Math.max(
         0,
@@ -537,6 +599,7 @@ export class CodexResourceReclaimer {
     forceDirtyWorktrees = false,
     dirtyWorktreesOnly = false,
     confirmedDirtyTargets = null,
+    archiveOnly = null,
     planId = null,
     planIds = null,
     scopedPlanIds = null,
@@ -577,6 +640,7 @@ export class CodexResourceReclaimer {
       alreadyGoneSessions: 0,
       reclaimedWorktrees: 0,
       reclaimedPlans: 0,
+      archivedWorkers: 0,
       skippedRunning: 0,
       skippedNotExpired: 0,
       skippedDirtyWorktrees: 0,
@@ -603,6 +667,11 @@ export class CodexResourceReclaimer {
     }
 
     const isAutoMode = mode === 'startup' || mode === 'periodic';
+    const effectiveArchiveOnly =
+      archiveOnly === null || archiveOnly === undefined
+        ? isAutoMode
+        : Boolean(archiveOnly);
+    summary.archiveOnly = effectiveArchiveOnly;
     if (isAutoMode && !settings.autoReclaimEnabled) {
       return {
         skipped: true,
@@ -1045,6 +1114,18 @@ export class CodexResourceReclaimer {
                     }
                   }
                 }
+
+                // Step B2: Freeze finished worker into low-memory archived snapshot (preserves history forever)
+                const alreadyArchived = Boolean(currentState.archivedAt);
+                const hasPendingSession = getUnreclaimedSessionIds(currentState).length > 0;
+                if (!alreadyArchived && !hasPendingSession) {
+                  currentState = this.store.upsertWorkerState(
+                    plan.id,
+                    workerName,
+                    buildArchivedWorkerStatePatch(currentState, lockNowIso),
+                  );
+                  summary.archivedWorkers++;
+                }
               },
               WORKER_RECLAIM_LOCK_OPTIONS,
             );
@@ -1064,6 +1145,11 @@ export class CodexResourceReclaimer {
         }
 
         if (isDirtyOnlyMode || planHasReadError) {
+          continue;
+        }
+        // v2.8.0 Non-destructive auto-archive NEVER deletes plans with real worker history;
+        // only 0-worker abandoned ghost launches or expired empty drafts may converge.
+        if (effectiveArchiveOnly && states.length > 0) {
           continue;
         }
 
@@ -1119,6 +1205,9 @@ export class CodexResourceReclaimer {
                     const freshPlan = this.store.getPlan(plan.id);
                     if (!freshPlan) return;
                     const freshStates = this.store.listWorkerStates(plan.id);
+                    if (effectiveArchiveOnly && freshStates.length > 0) {
+                      return;
+                    }
                     const freshStateByName = new Map();
                     for (const ws of freshStates) {
                       if (ws?.workerName) {
@@ -1270,11 +1359,152 @@ export class CodexResourceReclaimer {
       return {
         skipped: false,
         mode,
+        archiveOnly: effectiveArchiveOnly,
         reclaimedAt: persistedAt,
         summary,
       };
     } finally {
       this.isRunning = false;
     }
+  }
+
+  /**
+   * Non-destructively freeze/archive a single inactive finished worker:
+   * releases its Codex session & clean worktree while permanently preserving history.
+   */
+  archiveWorker({ planId, workerName, forceDirtyWorktrees = false } = {}) {
+    const pid = String(planId || '').trim();
+    const wName = String(workerName || '').trim();
+    if (!pid || !wName) {
+      const err = new Error('INVALID_ARCHIVE_TARGET: planId and workerName are required.');
+      err.code = 'INVALID_ARCHIVE_TARGET';
+      throw err;
+    }
+    const plan = this.store.getPlan(pid);
+    if (!plan) {
+      const err = new Error(`Plan "${pid}" not found.`);
+      err.code = 'PLAN_NOT_FOUND';
+      throw err;
+    }
+
+    let repoToPrune = null;
+    const outcome = this.store.withWorkerLeaseLock(
+      pid,
+      wName,
+      () => {
+        const fresh = this.store.getWorkerState(pid, wName);
+        if (!fresh) {
+          const err = new Error(`Worker "${wName}" not found in plan "${pid}".`);
+          err.code = 'WORKER_NOT_FOUND';
+          throw err;
+        }
+        if (
+          fresh.status === 'running' ||
+          fresh.status === 'stopping' ||
+          this.isWorkerActive(pid, wName, fresh)
+        ) {
+          const err = new Error(`WORKER_ACTIVE: Cannot archive running worker "${wName}".`);
+          err.code = 'WORKER_ACTIVE';
+          throw err;
+        }
+        if (!isWorkerFinished(fresh)) {
+          const err = new Error(`WORKER_NOT_FINISHED: Worker "${wName}" is ${fresh.status} and cannot be archived yet.`);
+          err.code = 'WORKER_NOT_FINISHED';
+          throw err;
+        }
+
+        const nowIso = new Date(this.nowFn()).toISOString();
+        let currentState = fresh;
+        let releasedSession = false;
+        let removedWorktree = false;
+        let skippedDirtyWorktree = false;
+        const errors = [];
+
+        // 1. Release registered Codex session UUIDs
+        const sessionIds = getUnreclaimedSessionIds(currentState);
+        for (const sid of sessionIds) {
+          const delRes = this.deleteSessionFn(sid);
+          if (delRes?.ok) {
+            releasedSession = true;
+            const patch = {
+              reclaimError: null,
+              reclaimAttempts: Number(currentState.reclaimAttempts || 0) + 1,
+            };
+            if (String(currentState.threadId || '').trim() === sid) {
+              patch.sessionReclaimedAt = nowIso;
+            }
+            if (Array.isArray(currentState.retiredThreadIds)) {
+              patch.retiredThreadIds = currentState.retiredThreadIds.filter(
+                (id) => String(id || '').trim() !== sid,
+              );
+            }
+            currentState = this.store.upsertWorkerState(pid, wName, patch);
+          } else {
+            errors.push(delRes?.error || `Failed to release session ${sid}`);
+          }
+        }
+
+        // 2. Clean merged/clean worktree (strictly protect dirty/unmerged worktrees)
+        if (currentState.worktreePath && !currentState.worktreeReclaimedAt) {
+          const wt = inspectWorktreeState(currentState.worktreePath, {
+            repoRoot: currentState.repoRoot,
+            branch: currentState.branch,
+            worktreesRoot: this.store.worktreesDir,
+          });
+          if (!wt.exists) {
+            repoToPrune = currentState.repoRoot || null;
+            currentState = this.store.upsertWorkerState(pid, wName, {
+              worktreePath: null,
+              worktreeCleaned: true,
+              worktreeReclaimedAt: nowIso,
+            });
+          } else if ((wt.dirty || wt.state === 'unknown') && !forceDirtyWorktrees) {
+            skippedDirtyWorktree = true;
+          } else {
+            const cleanRes = cleanupWorkerWorktree({
+              repoRoot: currentState.repoRoot,
+              worktreePath: currentState.worktreePath,
+              branch: currentState.branch,
+              worktreesRoot: this.store.worktreesDir,
+              force: Boolean(forceDirtyWorktrees),
+            });
+            repoToPrune = currentState.repoRoot || null;
+            if (cleanRes.worktreeRemoved) {
+              removedWorktree = true;
+              currentState = this.store.upsertWorkerState(pid, wName, {
+                worktreePath: null,
+                worktreeCleaned: true,
+                worktreeReclaimedAt: nowIso,
+                reclaimError: null,
+              });
+            } else {
+              errors.push(cleanRes.errors.join('; ') || 'Failed to remove worktree');
+            }
+          }
+        }
+
+        // 3. Freeze & compact into permanent read-only historical snapshot
+        const frozenPatch = buildArchivedWorkerStatePatch(currentState, nowIso);
+        currentState = this.store.upsertWorkerState(pid, wName, frozenPatch);
+
+        return {
+          archived: true,
+          planId: pid,
+          workerName: wName,
+          archivedAt: currentState.archivedAt,
+          releasedSession,
+          removedWorktree,
+          skippedDirtyWorktree,
+          errors,
+          workerState: currentState,
+        };
+      },
+      WORKER_RECLAIM_LOCK_OPTIONS,
+    );
+
+    if (repoToPrune) {
+      pruneRepoWorktrees(repoToPrune);
+    }
+    return outcome;
   }
 }

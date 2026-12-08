@@ -40,6 +40,7 @@ export const UI_ALLOWED_TOOLS = new Set([
   'app_refresh_codex_status',
   'app_get_plan_status',
   'app_retry_auto_wake',
+  'app_archive_worker',
   'codex_swarm_run',
   'codex_set_settings',
   'codex_reclaim_resources',
@@ -1344,7 +1345,7 @@ export async function createCodexSwarmSidecarBridge({
       pid: process.pid,
       autoWakeEnabled: autoWakeActive,
       stopped,
-      version: '2.7.7',
+      version: '2.8.0',
       nowMs: typeof nowFn === 'function' ? nowFn() : Date.now(),
     });
   };
@@ -1375,7 +1376,7 @@ export async function createCodexSwarmSidecarBridge({
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const mcpClient = new Client(
-    { name: 'codex-swarm-sidecar-bridge', version: '2.7.7' },
+    { name: 'codex-swarm-sidecar-bridge', version: '2.8.0' },
     { capabilities: {} },
   );
 

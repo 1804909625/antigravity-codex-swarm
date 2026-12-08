@@ -774,7 +774,7 @@ test('v2.7.1 Backend B8/Reclaimer P2/B9 sync-plugin/P2 models, hooks >100KB, 180
   const srcFixture = path.join(dir, 'sync-src');
   const dstFixture = path.join(dir, 'sync-dst');
   const buildMinimalPluginSource = (base) => {
-    for (const d of ['src', 'hooks', 'skills', 'sidecars', 'ui-src', 'ui']) {
+    for (const d of ['src', 'hooks', 'rules', 'skills', 'sidecars', 'ui-src', 'ui']) {
       fs.mkdirSync(path.join(base, d), { recursive: true });
     }
     fs.writeFileSync(path.join(base, 'package.json'), '{"name":"mini","version":"2.7.1"}\n');
@@ -786,6 +786,7 @@ test('v2.7.1 Backend B8/Reclaimer P2/B9 sync-plugin/P2 models, hooks >100KB, 180
     fs.writeFileSync(path.join(base, 'src', 'keep.mjs'), 'export const ok = 1;\n');
     fs.writeFileSync(path.join(base, 'src', 'obsolete.mjs'), 'export const old = 1;\n');
     fs.writeFileSync(path.join(base, 'hooks', 'h.mjs'), 'export const h = 1;\n');
+    fs.writeFileSync(path.join(base, 'rules', 'r.md'), '# r\n');
     fs.writeFileSync(path.join(base, 'skills', 's.md'), '# s\n');
     fs.writeFileSync(path.join(base, 'sidecars', 'm.mjs'), 'export const m = 1;\n');
     fs.writeFileSync(path.join(base, 'ui-src', 'u.js'), 'export const u = 1;\n');

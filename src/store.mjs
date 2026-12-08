@@ -161,6 +161,14 @@ export function inspectWorkerResumability(ws, planWorker = null) {
       policyBlocked,
     };
   }
+  if (ws.archivedAt || ws.memoryState === 'archived') {
+    return {
+      resumable: false,
+      reason: 'archived',
+      workingDirResumable,
+      policyBlocked,
+    };
+  }
   if (ws.sessionReclaimedAt || ws.reclaimedAt) {
     return {
       resumable: false,
@@ -2081,6 +2089,58 @@ export class CodexSwarmStore {
     return withFileLock(`${filePath}.lock`, fn, lockOptions);
   }
 
+  getConversationTeamInfo(conversationId) {
+    const cid = normalizeConversationId(conversationId);
+    if (!cid) {
+      return {
+        hasTeam: false,
+        teamId: null,
+        teamName: null,
+        taskCount: 0,
+        priorTeamWorkerCount: 0,
+      };
+    }
+    const allPlans = this.#listPlansForConversationInternal(cid, {
+      strict: false,
+    });
+    const teamPlans = allPlans.filter((p) => {
+      if (!p || !p.id) return false;
+      if (p.status === 'approved') return true;
+      return isExecutedMemoryPlan(p, this.listWorkerStates(p.id));
+    });
+    if (teamPlans.length === 0) {
+      return {
+        hasTeam: false,
+        teamId: `team_${cid.slice(0, 10)}`,
+        teamName: null,
+        taskCount: 0,
+        priorTeamWorkerCount: 0,
+      };
+    }
+    const sortedAsc = [...teamPlans].sort((a, b) => {
+      const ta = Date.parse(a.createdAt || a.updatedAt || '') || 0;
+      const tb = Date.parse(b.createdAt || b.updatedAt || '') || 0;
+      if (ta !== tb) return ta - tb;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+    const firstPlan = sortedAsc[0];
+    let priorTeamWorkerCount = 0;
+    for (const p of sortedAsc) {
+      const rosterCount = Array.isArray(p.workers) ? p.workers.length : 0;
+      const stateCount = this.listWorkerStates(p.id).length;
+      priorTeamWorkerCount += Math.max(rosterCount, stateCount);
+    }
+    return {
+      hasTeam: true,
+      teamId: firstPlan.teamId || `team_${cid.slice(0, 10)}`,
+      teamName:
+        String(firstPlan.teamName || firstPlan.swarmTitle || '').trim() ||
+        'Codex Swarm Team',
+      taskCount: sortedAsc.length,
+      priorTeamWorkerCount,
+    };
+  }
+
   createPlan({
     swarmTitle,
     goal,
@@ -2096,10 +2156,29 @@ export class CodexSwarmStore {
     const selMode =
       modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
     const cid = normalizeConversationId(conversationId);
+    const titleStr = String(swarmTitle || 'Codex Swarm Task').trim();
+    const teamInfo = cid
+      ? this.getConversationTeamInfo(cid)
+      : {
+          hasTeam: false,
+          teamId: `team_${id.slice(-8)}`,
+          teamName: null,
+          taskCount: 0,
+          priorTeamWorkerCount: 0,
+        };
+    const teamId = teamInfo.teamId || `team_${(cid || id).slice(0, 10)}`;
+    const teamName = teamInfo.hasTeam ? teamInfo.teamName : titleStr;
+    const cardMode = teamInfo.hasTeam ? 'add_workers' : 'create_team';
+    const taskNumber = teamInfo.hasTeam ? teamInfo.taskCount + 1 : 1;
     const plan = {
       id,
       conversationId: cid,
-      swarmTitle: String(swarmTitle || 'Codex Swarm Task').trim(),
+      teamId,
+      teamName,
+      cardMode,
+      taskNumber,
+      priorTeamWorkerCount: teamInfo.priorTeamWorkerCount || 0,
+      swarmTitle: titleStr,
       goal: String(goal || '').trim(),
       cwd: String(cwd || '').trim(),
       approvalMode: mode,
@@ -2311,7 +2390,7 @@ export class CodexSwarmStore {
     pid = process.pid,
     autoWakeEnabled = true,
     stopped = false,
-    version = '2.7.7',
+    version = '2.8.0',
     nowMs = Date.now(),
   } = {}) {
     const nowIso = new Date(nowMs).toISOString();
@@ -2320,7 +2399,7 @@ export class CodexSwarmStore {
       instanceId: String(instanceId || '').trim() || null,
       autoWakeEnabled: Boolean(autoWakeEnabled && !stopped),
       stopped: Boolean(stopped),
-      version: String(version || '2.7.7'),
+      version: String(version || '2.8.0'),
       updatedAt: nowIso,
     };
     try {
@@ -3619,7 +3698,9 @@ export class CodexSwarmStore {
             (merged.sessionReclaimedAt || null) ||
           (prev?.reclaimedAt || null) !== (merged.reclaimedAt || null) ||
           (prev?.worktreeReclaimedAt || null) !==
-            (merged.worktreeReclaimedAt || null);
+            (merged.worktreeReclaimedAt || null) ||
+          (prev?.archivedAt || null) !== (merged.archivedAt || null) ||
+          (prev?.memoryState || null) !== (merged.memoryState || null);
         const prevFiles = Array.isArray(prev?.changedFiles)
           ? prev.changedFiles
           : [];

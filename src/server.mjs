@@ -435,7 +435,7 @@ export function createCodexSwarmServer({
 
   const server = new McpServer({
     name: 'codex-swarm',
-    version: '2.7.7',
+    version: '2.8.0',
   });
 
   function isWorkerSummariesSettled(planObj, workerSummaries) {
@@ -768,6 +768,156 @@ export function createCodexSwarmServer({
     });
   }
 
+  const TERMINAL_STATUS_SET = new Set([
+    'completed',
+    'failed',
+    'cancelled',
+    'interrupted',
+  ]);
+
+  function computePluginEntryActive({ activePlan, workerStates, executedRawPlans = [] }) {
+    if (!activePlan || !activePlan.id) return false;
+    const isRunnableStatus =
+      activePlan.status === 'launched' ||
+      activePlan.status === 'auto_approved' ||
+      (activePlan.status === 'approved' && activePlan.approvalMode === 'auto');
+    if (!isRunnableStatus) return false;
+
+    const activeCreatedMs = Date.parse(activePlan.createdAt || '') || 0;
+    const supersededByNewerTask = (Array.isArray(executedRawPlans) ? executedRawPlans : []).some(
+      (p) => {
+        if (!p || !p.id || p.id === activePlan.id) return false;
+        const pMs = Date.parse(p.createdAt || '') || 0;
+        if (pMs > activeCreatedMs) return true;
+        if (pMs === activeCreatedMs && String(p.id).localeCompare(String(activePlan.id)) > 0) {
+          return true;
+        }
+        return false;
+      },
+    );
+    if (supersededByNewerTask) return false;
+
+    const roster = Array.isArray(activePlan.workers) ? activePlan.workers : [];
+    const states = Array.isArray(workerStates) ? workerStates : [];
+    if (roster.length === 0 && states.length === 0) return false;
+
+    const stateByName = new Map(states.map((s) => [s?.workerName, s]));
+    for (const w of roster) {
+      const ws = stateByName.get(w?.name);
+      if (!ws || !TERMINAL_STATUS_SET.has(ws.status)) {
+        return true;
+      }
+    }
+    for (const ws of states) {
+      if (ws && !TERMINAL_STATUS_SET.has(ws.status)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function buildSessionTeamSummary({
+    effectiveCid,
+    activePlan,
+    executedRawPlans = [],
+    turnNumberById = new Map(),
+    getCachedWorkerStates,
+  }) {
+    if (!effectiveCid) return null;
+    const allExecuted = Array.isArray(executedRawPlans) ? executedRawPlans : [];
+    const primaryList = allExecuted.length > 0 ? allExecuted : activePlan ? [activePlan] : [];
+    if (primaryList.length === 0) return null;
+
+    const creationSorted = [...primaryList].sort((a, b) => {
+      const ta = Date.parse(a.createdAt || a.updatedAt || '') || 0;
+      const tb = Date.parse(b.createdAt || b.updatedAt || '') || 0;
+      if (ta !== tb) return ta - tb;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+    const firstPlan = creationSorted[0];
+    const teamId = firstPlan.teamId || activePlan?.teamId || `team_${effectiveCid.slice(0, 10)}`;
+    const teamName = String(
+      firstPlan.teamName || activePlan?.teamName || firstPlan.swarmTitle || activePlan?.swarmTitle || 'Codex Swarm',
+    ).trim();
+
+    const historicalWorkers = [];
+    let archivedWorkersCount = 0;
+    let idleHistoricalWorkersCount = 0;
+
+    for (const p of allExecuted) {
+      if (!p || !p.id || (activePlan && p.id === activePlan.id)) continue;
+      const states = getCachedWorkerStates(p.id) || [];
+      const stateByName = new Map(states.map((s) => [s?.workerName, s]));
+      const roster = Array.isArray(p.workers) ? p.workers : [];
+      const seenNames = new Set();
+      const orderedNames = [];
+      for (const w of roster) {
+        if (w?.name && !seenNames.has(w.name)) {
+          seenNames.add(w.name);
+          orderedNames.push(w.name);
+        }
+      }
+      for (const s of states) {
+        if (s?.workerName && !seenNames.has(s.workerName)) {
+          seenNames.add(s.workerName);
+          orderedNames.push(s.workerName);
+        }
+      }
+      const taskNumber = turnNumberById.get(p.id) || p.taskNumber || 1;
+      for (const wName of orderedNames) {
+        const wSpec = roster.find((w) => w?.name === wName) || {};
+        const ws = stateByName.get(wName) || null;
+        const archived = Boolean(
+          ws?.archivedAt || ws?.memoryState === 'archived' || ws?.sessionReclaimedAt,
+        );
+        if (archived) archivedWorkersCount++;
+        else idleHistoricalWorkersCount++;
+
+        const rawSummary = String(ws?.lastMessage || ws?.error || ws?.currentActivity || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        historicalWorkers.push({
+          planId: p.id,
+          taskNumber,
+          taskTitle: p.swarmTitle || p.goal || p.id,
+          workerName: wName,
+          role: wSpec.role || ws?.role || 'coder',
+          model: ws?.model || wSpec.model || '',
+          modelDisplayName: ws?.modelDisplayName || wSpec.modelDisplayName || ws?.model || wSpec.model || '',
+          reasoningEffort: ws?.reasoningEffort || wSpec.reasoningEffort || '',
+          sandbox: ws?.sandbox || wSpec.sandbox || 'workspace-write',
+          workspace: ws?.workspace || wSpec.workspace || 'share',
+          status: ws?.status || 'completed',
+          archived,
+          archivedAt: ws?.archivedAt || ws?.sessionReclaimedAt || null,
+          finishedAt: ws?.finishedAt || ws?.updatedAt || p.updatedAt || null,
+          lastDurationMs: ws?.lastDurationMs ?? null,
+          totalUsage: ws?.totalUsage || null,
+          changedFiles: Array.isArray(ws?.changedFiles) ? ws.changedFiles : [],
+          summary: rawSummary.length > 600 ? `${rawSummary.slice(0, 599)}…` : rawSummary,
+          worktreePath: ws?.worktreePath || null,
+          branch: ws?.branch || null,
+          threadId: ws?.threadId || null,
+        });
+      }
+    }
+
+    const currentTaskNumber = activePlan
+      ? turnNumberById.get(activePlan.id) || activePlan.taskNumber || allExecuted.length || 1
+      : allExecuted.length || 1;
+
+    return {
+      teamId,
+      teamName,
+      currentPlanId: activePlan?.id || null,
+      currentTaskNumber,
+      totalTasks: allExecuted.length || (activePlan ? 1 : 0),
+      historicalWorkers,
+      archivedWorkersCount,
+      idleHistoricalWorkersCount,
+    };
+  }
+
   function buildDashboardState({ planId, conversationId, surface } = {}) {
     const normalizedSurface = surface === 'aux_pane' ? 'aux_pane' : null;
     const requestCid = normalizeConversationId(conversationId);
@@ -870,6 +1020,18 @@ export function createCodexSwarmServer({
           getWorkerStates: getCachedWorkerStates,
           scope: 'conversation',
         });
+        const pluginEntryActive = computePluginEntryActive({
+          activePlan,
+          workerStates,
+          executedRawPlans,
+        });
+        const sessionTeam = buildSessionTeamSummary({
+          effectiveCid,
+          activePlan,
+          executedRawPlans,
+          turnNumberById,
+          getCachedWorkerStates,
+        });
 
         return {
           surface: 'aux_pane',
@@ -887,6 +1049,8 @@ export function createCodexSwarmServer({
           agentAllowedWhitelistFallback: Boolean(effectiveAgentPool.whitelistFallback),
           agentAllowedStaleSlugs: effectiveAgentPool.staleSlugs || [],
           activePlan,
+          pluginEntryActive,
+          sessionTeam,
           autoWakeStatus: buildAutoWakeSummary(activePlan),
           requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
           workerStates,
@@ -921,6 +1085,11 @@ export function createCodexSwarmServer({
           scope: 'plan',
           scopedPlanId: scoped.activePlan?.id || null,
         };
+        const pluginEntryActive = computePluginEntryActive({
+          activePlan: scoped.activePlan,
+          workerStates,
+          executedRawPlans: scoped.activePlan ? [scoped.activePlan] : [],
+        });
         return {
           surface: 'aux_pane',
           boundConversationId: null,
@@ -936,6 +1105,8 @@ export function createCodexSwarmServer({
           agentAllowedWhitelistFallback: Boolean(effectiveAgentPool.whitelistFallback),
           agentAllowedStaleSlugs: effectiveAgentPool.staleSlugs || [],
           activePlan: scoped.activePlan,
+          pluginEntryActive,
+          sessionTeam: null,
           autoWakeStatus: buildAutoWakeSummary(scoped.activePlan),
           requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
           workerStates,
@@ -1040,6 +1211,28 @@ export function createCodexSwarmServer({
           protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
         });
 
+    const pluginEntryActive = computePluginEntryActive({
+      activePlan: scoped.activePlan,
+      workerStates,
+      executedRawPlans: executedConvRawPlans,
+    });
+    const legacyTurnNumberById = new Map(
+      [...executedConvRawPlans]
+        .sort((a, b) => {
+          const ta = Date.parse(a.createdAt || a.updatedAt || '') || 0;
+          const tb = Date.parse(b.createdAt || b.updatedAt || '') || 0;
+          return ta !== tb ? ta - tb : String(a.id || '').localeCompare(String(b.id || ''));
+        })
+        .map((p, idx) => [p.id, idx + 1]),
+    );
+    const sessionTeam = buildSessionTeamSummary({
+      effectiveCid,
+      activePlan: scoped.activePlan,
+      executedRawPlans: executedConvRawPlans,
+      turnNumberById: legacyTurnNumberById,
+      getCachedWorkerStates,
+    });
+
     return {
       boundConversationId: scoped.boundConversationId,
       unboundSession: false,
@@ -1054,6 +1247,8 @@ export function createCodexSwarmServer({
       agentAllowedWhitelistFallback: Boolean(effectiveAgentPool.whitelistFallback),
       agentAllowedStaleSlugs: effectiveAgentPool.staleSlugs || [],
       activePlan: scoped.activePlan,
+      pluginEntryActive,
+      sessionTeam,
       autoWakeStatus: buildAutoWakeSummary(scoped.activePlan),
       requestedPlanMissing: Boolean(scoped.requestedPlanMissing),
       workerStates,
@@ -2904,6 +3099,10 @@ export function createCodexSwarmServer({
           .boolean()
           .optional()
           .describe('When true, only clean dirty worktrees of finished workers without deleting unrelated finished sessions or plan history'),
+        archiveOnly: z
+          .boolean()
+          .optional()
+          .describe('When true, freeze/archive inactive finished workers (releasing Codex sessions and clean worktrees while permanently preserving worker and plan history)'),
         planId: z
           .string()
           .optional()
@@ -3056,6 +3255,10 @@ export function createCodexSwarmServer({
           forceAllFinished: Boolean(args.forceAllFinished),
           forceDirtyWorktrees: Boolean(args.forceDirtyWorktrees),
           dirtyWorktreesOnly: Boolean(args.dirtyWorktreesOnly),
+          archiveOnly:
+            args.archiveOnly !== undefined && args.archiveOnly !== null
+              ? Boolean(args.archiveOnly)
+              : false,
           confirmedDirtyTargets: Array.isArray(args.confirmedDirtyTargets)
             ? args.confirmedDirtyTargets
             : null,
@@ -3111,6 +3314,7 @@ export function createCodexSwarmServer({
         `worktrees=${s.reclaimedWorktrees}`,
         `plans=${s.reclaimedPlans}`,
       ];
+      if (s.archivedWorkers > 0) parts.push(`archived=${s.archivedWorkers}`);
       if (s.skippedDirtyWorktrees > 0) parts.push(`skippedDirty=${s.skippedDirtyWorktrees}`);
       if (s.skippedRunning > 0) parts.push(`skippedRunning=${s.skippedRunning}`);
       if (s.failedSessions + s.failedWorktrees > 0) {
@@ -3126,6 +3330,78 @@ export function createCodexSwarmServer({
         ],
         structuredContent: { ...result, reclaimStats },
       };
+    },
+  );
+
+  // 11c. App-only single-worker freeze/archive (releases session + clean worktree, preserves history forever)
+  server.registerTool(
+    'app_archive_worker',
+    {
+      title: 'Archive Finished Codex Worker',
+      description:
+        'Non-destructively freeze/archive an inactive finished worker: releases Codex session memory and clean worktree while permanently preserving its historical summary and stats.',
+      inputSchema: {
+        conversationId: z.string().optional(),
+        planId: z.string(),
+        workerName: z.string(),
+        forceDirtyWorktrees: z.boolean().optional(),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args = {}, extra) => {
+      const cid = extractConversationId(args, extra);
+      const pid = String(args.planId || '').trim();
+      const wName = String(args.workerName || '').trim();
+      if (!pid || !wName) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'INVALID_ARCHIVE_TARGET: planId and workerName are required.' }],
+          structuredContent: { errorCode: 'INVALID_ARCHIVE_TARGET' },
+        };
+      }
+      if (cid) {
+        const scoped = resolveScopedPlan({ planId: pid, conversationId: cid });
+        if (!scoped.activePlan) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `Plan "${pid}" not found.` }],
+            structuredContent: { errorCode: 'PLAN_NOT_FOUND' },
+          };
+        }
+      }
+      try {
+        const result = reclaimer.archiveWorker({
+          planId: pid,
+          workerName: wName,
+          forceDirtyWorktrees: Boolean(args.forceDirtyWorktrees),
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Archived worker "${wName}" (history preserved, memory released).`,
+            },
+          ],
+          structuredContent: {
+            archived: true,
+            planId: result.planId,
+            workerName: result.workerName,
+            archivedAt: result.archivedAt,
+            releasedSession: result.releasedSession,
+            removedWorktree: result.removedWorktree,
+            skippedDirtyWorktree: result.skippedDirtyWorktree,
+            errors: result.errors,
+          },
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || String(err) }],
+          ...(err?.code ? { structuredContent: { errorCode: err.code } } : {}),
+        };
+      }
     },
   );
 
@@ -3191,10 +3467,20 @@ export function createCodexSwarmServer({
             approvedBy: null,
             updatedAt: null,
             locale,
+            pluginEntryActive: false,
             requestedPlanMissing: Boolean(requestedPlanMissing),
           },
         };
       }
+      const effectiveCid = plan.conversationId || cid || null;
+      const executedRawPlans = effectiveCid
+        ? store.listPlansForConversation(effectiveCid, 0, { executedOnly: true })
+        : [];
+      const pluginEntryActive = computePluginEntryActive({
+        activePlan: plan,
+        workerStates: store.listWorkerStates(plan.id),
+        executedRawPlans,
+      });
       const statusData = {
         id: plan.id,
         status: plan.status,
@@ -3202,6 +3488,7 @@ export function createCodexSwarmServer({
         approvedBy: plan.approvedBy || null,
         updatedAt: plan.updatedAt || null,
         locale,
+        pluginEntryActive,
         requestedPlanMissing: false,
       };
       return {

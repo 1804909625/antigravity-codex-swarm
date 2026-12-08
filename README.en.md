@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | **English (Current)**
 
-> A minimal, direct-connect **Google Antigravity** multi-agent plugin (`v2.7.7`) powered directly by OpenAI's official open-source **`@openai/codex-sdk`** (driving the platform-native Rust `codex` binary with **zero native Swarm bridge and zero Gemini relay shell**). Features a **zero-click auto-bound right-side `aux_pane` Conversation Workbench powered by a built-in plugin Sidecar (short-lived `/api/rev` live sync, zero-polling per-worker state-change auto-wake, 4-view live dashboard, full Codex execution timeline, quota monitor & Settings center)**, **per-conversation independent memory and policy overrides**, a **zero-timeout inline approval & revision card (`✓ Approve & Launch` / `Reject (with revision notes)`)**, **strict fail-closed Git worktree isolation**, **live Codex account & quota monitoring**, and an **archive-first (`7d` default retention, collapsed Advanced drawer in Settings) worktree & session cleanup system**.
+> A minimal, direct-connect **Google Antigravity** multi-agent plugin (`v2.8.0`) powered directly by OpenAI's official open-source **`@openai/codex-sdk`** (driving the platform-native Rust `codex` binary with **zero native Swarm bridge and zero Gemini relay shell**). Features a **zero-click auto-bound right-side `aux_pane` Conversation Workbench powered by a built-in plugin Sidecar (short-lived `/api/rev` live sync, zero-polling per-worker state-change auto-wake, 4-view live dashboard, full Codex execution timeline, quota monitor & Settings center)**, **per-conversation independent memory and policy overrides**, a **zero-timeout inline approval & revision card (`✓ Approve & Launch` / `Reject (with revision notes)`)**, **strict fail-closed Git worktree isolation**, **live Codex account & quota monitoring**, and an **archive-first (`7d` default retention, collapsed Advanced drawer in Settings) worktree & session cleanup system**.
 
 ---
 
@@ -119,7 +119,7 @@ node scripts/sync-plugin.mjs --dry-run
 node scripts/sync-plugin.mjs
 if ($LASTEXITCODE -ne 0) { throw "sync-plugin failed" }
 
-# 4. Verify installed version (both should print 2.7.7)
+# 4. Verify installed version (both should print 2.8.0)
 $dst = "$env:USERPROFILE\.gemini\config\plugins\codex-swarm"
 (Get-Content (Join-Path $dst 'plugin.json')  -Raw | ConvertFrom-Json).version
 (Get-Content (Join-Path $dst 'package.json') -Raw | ConvertFrom-Json).version
@@ -159,7 +159,7 @@ node scripts/sync-plugin.mjs --target ~/.gemini/config/plugins/codex-swarm
 
 ```text
 antigravity-codex-swarm/
-├── plugin.json                            # Antigravity plugin manifest (v2.7.7)
+├── plugin.json                            # Antigravity plugin manifest (v2.8.0)
 ├── mcp_config.json                        # stdio MCP server configuration (9 eager core tools)
 ├── hooks.json                             # SessionStart / PreInvocation / PostToolUse active-conversation hook
 ├── hooks/sync-approval.mjs                # Records last-active-conversation.json + full reverse-stream approval sync

@@ -35,7 +35,7 @@ import {
   normalizePlanStatus,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm', version: '2.7.7' }, {});
+const app = new App({ name: 'Codex Swarm', version: '2.8.0' }, {});
 
 const FEED_FILTER_ALL = '__all__';
 function isFeedFilterAll(filterVal = state.boardFilter) {
@@ -72,6 +72,10 @@ const state = {
   expandedStepKeys: new Set(),
   expandedRawRows: new Set(),
   expandedMembers: new Set(),
+  overviewHistoryOpen: false,
+  membersHistoryOpen: false,
+  expandedHistoricalKeys: new Set(),
+  archivingWorkers: new Set(),
   feedStickToBottom: true,
   feedViewKey: '',
   isProgrammaticFeedScroll: false,
@@ -1508,12 +1512,15 @@ function clearTransientMonitorContext({
   if (clearConversation) {
     state.contextLoaded = false;
     state.loadError = '';
+    state.overviewHistoryOpen = false;
+    state.membersHistoryOpen = false;
   }
   if (clearReclaim) {
     state.reclaimPending = null;
     revokeReclaimConfirmationDom();
   }
   state.expandedMembers.clear();
+  state.expandedHistoricalKeys.clear();
   state.expandedStepKeys.clear();
   state.feedStickToBottom = true;
   state.feedViewKey = '';
@@ -1532,6 +1539,7 @@ function clearTransientMonitorContext({
             conversationPlans: [],
             recentPlans: [],
             conversationMemory: [],
+            sessionTeam: null,
             settingsOverride: {},
             overrideActive: false,
             overriddenKeys: [],
@@ -1828,6 +1836,8 @@ function mountShellOnce() {
               <div class="section-eyebrow" id="lbl-overview-team"></div>
               <div id="overview-team" class="team-grid"></div>
             </div>
+
+            <div id="overview-history-section" class="section-block history-disclosure-section" hidden></div>
           </section>
 
           <!-- TAB 2: LIVE FEED / NATIVE CONVERSATION WINDOW -->
@@ -2017,6 +2027,7 @@ function mountShellOnce() {
                 <div class="reclaim-stats-row">
                   <span class="reclaim-stat-pill" id="rc-sess"></span>
                   <span class="reclaim-stat-pill" id="rc-wt"></span>
+                  <span class="reclaim-stat-pill" id="rc-archived" hidden></span>
                   <span class="reclaim-stat-pill is-dirty" id="rc-dirty" hidden></span>
                 </div>
 
@@ -2135,6 +2146,7 @@ function mountShellOnce() {
   dom.overviewThreads = document.getElementById('overview-threads');
   dom.lblOverviewTeam = document.getElementById('lbl-overview-team');
   dom.overviewTeam = document.getElementById('overview-team');
+  dom.overviewHistorySection = document.getElementById('overview-history-section');
 
   dom.paneFeed = document.getElementById('pane-feed');
   dom.boardFilters = document.getElementById('board-filters');
@@ -2215,6 +2227,7 @@ function mountShellOnce() {
   dom.rcLast = document.getElementById('rc-last');
   dom.rcSess = document.getElementById('rc-sess');
   dom.rcWt = document.getElementById('rc-wt');
+  dom.rcArchived = document.getElementById('rc-archived');
   dom.rcDirty = document.getElementById('rc-dirty');
   dom.lblRcAuto = document.getElementById('lbl-rc-auto');
   dom.btnRcAutoOn = document.getElementById('btn-rc-auto-on');
@@ -2453,6 +2466,33 @@ function bindEventsOnce() {
       if (plan?.id && wName) retryFailedWorkerAction(plan.id, wName);
       return;
     }
+    const toggleHistPanelBtn = e.target.closest('button[data-toggle-hist-panel]');
+    if (toggleHistPanelBtn) {
+      e.stopPropagation();
+      if (toggleHistPanelBtn.dataset.toggleHistPanel === 'overview') {
+        state.overviewHistoryOpen = !state.overviewHistoryOpen;
+        const plan = state.dashboard?.activePlan;
+        if (plan) patchOverviewSubView(plan, state.dashboard?.workerStates || []);
+      }
+      return;
+    }
+    const archiveBtn = e.target.closest('button[data-archive-worker]');
+    if (archiveBtn) {
+      e.stopPropagation();
+      const pId = archiveBtn.dataset.archivePlan;
+      const wName = archiveBtn.dataset.archiveWorker;
+      if (pId && wName) archiveWorkerAction(pId, wName);
+      return;
+    }
+    const histRow = e.target.closest('[data-toggle-hist-worker]');
+    if (histRow?.dataset?.toggleHistWorker) {
+      const k = histRow.dataset.toggleHistWorker;
+      if (state.expandedHistoricalKeys.has(k)) state.expandedHistoricalKeys.delete(k);
+      else state.expandedHistoricalKeys.add(k);
+      const plan = state.dashboard?.activePlan;
+      if (plan) patchOverviewSubView(plan, state.dashboard?.workerStates || []);
+      return;
+    }
     const followupBtn = e.target.closest('button[data-followup-worker]');
     if (followupBtn) {
       e.stopPropagation();
@@ -2466,6 +2506,17 @@ function bindEventsOnce() {
   });
   dom.paneOverview.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target.closest('button')) return;
+    const histRow = e.target.closest('[data-toggle-hist-worker]');
+    if (histRow?.dataset?.toggleHistWorker && e.target === histRow) {
+      e.preventDefault();
+      const k = histRow.dataset.toggleHistWorker;
+      if (state.expandedHistoricalKeys.has(k)) state.expandedHistoricalKeys.delete(k);
+      else state.expandedHistoricalKeys.add(k);
+      const plan = state.dashboard?.activePlan;
+      if (plan) patchOverviewSubView(plan, state.dashboard?.workerStates || []);
+      return;
+    }
     const target = e.target.closest('[data-jump-worker]');
     if (target?.dataset?.jumpWorker && e.target === target) {
       e.preventDefault();
@@ -2706,6 +2757,31 @@ function bindEventsOnce() {
     }
   };
   dom.paneMembers.addEventListener('click', (e) => {
+    const toggleHistPanelBtn = e.target.closest('button[data-toggle-hist-panel]');
+    if (toggleHistPanelBtn) {
+      e.stopPropagation();
+      if (toggleHistPanelBtn.dataset.toggleHistPanel === 'members') {
+        state.membersHistoryOpen = !state.membersHistoryOpen;
+        patchMembersSubView();
+      }
+      return;
+    }
+    const archiveBtn = e.target.closest('button[data-archive-worker]');
+    if (archiveBtn) {
+      e.stopPropagation();
+      const pId = archiveBtn.dataset.archivePlan;
+      const wName = archiveBtn.dataset.archiveWorker;
+      if (pId && wName) archiveWorkerAction(pId, wName);
+      return;
+    }
+    const histRow = e.target.closest('[data-toggle-hist-worker]');
+    if (histRow?.dataset?.toggleHistWorker) {
+      const k = histRow.dataset.toggleHistWorker;
+      if (state.expandedHistoricalKeys.has(k)) state.expandedHistoricalKeys.delete(k);
+      else state.expandedHistoricalKeys.add(k);
+      patchMembersSubView();
+      return;
+    }
     const stopCardBtn = e.target.closest('button[data-stop-worker-card]');
     if (stopCardBtn) {
       e.stopPropagation();
@@ -2777,6 +2853,15 @@ function bindEventsOnce() {
   dom.paneMembers.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     if (e.target.closest('button')) return;
+    const histRow = e.target.closest('[data-toggle-hist-worker]');
+    if (histRow?.dataset?.toggleHistWorker && e.target === histRow) {
+      e.preventDefault();
+      const k = histRow.dataset.toggleHistWorker;
+      if (state.expandedHistoricalKeys.has(k)) state.expandedHistoricalKeys.delete(k);
+      else state.expandedHistoricalKeys.add(k);
+      patchMembersSubView();
+      return;
+    }
     const head = e.target.closest('[data-toggle-member]');
     if (head && e.target === head) {
       e.preventDefault();
@@ -3235,6 +3320,9 @@ function resolveUiWorkerResumability(plan, worker, st) {
   if (!threadId) {
     return { resumable: false, reason: 'no_thread', policyBlocked };
   }
+  if (st.archivedAt || st.memoryState === 'archived' || st.resumableReason === 'archived') {
+    return { resumable: false, reason: 'archived', policyBlocked };
+  }
   if (st.sessionReclaimedAt || st.reclaimedAt || st.resumableReason === 'session_reclaimed') {
     return { resumable: false, reason: 'session_reclaimed', policyBlocked };
   }
@@ -3261,6 +3349,9 @@ function resolveUiWorkerResumability(plan, worker, st) {
 }
 
 function formatNonResumableReasonPill(reason, loc) {
+  if (reason === 'archived') {
+    return { text: t(loc, 'workerNonResumableArchived'), cls: 'is-muted' };
+  }
   if (reason === 'session_reclaimed') {
     return { text: t(loc, 'workerNonResumableReclaimed'), cls: 'is-warn' };
   }
@@ -3679,8 +3770,10 @@ function patchHomeHeader() {
     return;
   }
 
-  dom.homeTitle.textContent = plan.swarmTitle || t(loc, 'brandTitle');
-  dom.homeTitle.title = plan.swarmTitle || '';
+  const persistentTeamTitle =
+    state.dashboard?.sessionTeam?.teamName || plan.teamName || plan.swarmTitle || t(loc, 'brandTitle');
+  dom.homeTitle.textContent = persistentTeamTitle;
+  dom.homeTitle.title = persistentTeamTitle;
 
   const metrics = collectPlanMetrics(plan, workerStates);
   const summaryStatus = planSummaryStatus(plan, metrics);
@@ -3890,6 +3983,96 @@ function patchMonitorViews() {
   requestAnimationFrame(syncTabIndicator);
 }
 
+function renderHistoricalWorkersDisclosureHtml(panelKey, historicalWorkers, loc) {
+  if (!Array.isArray(historicalWorkers) || historicalWorkers.length === 0) return '';
+  const isOpen = panelKey === 'members' ? Boolean(state.membersHistoryOpen) : Boolean(state.overviewHistoryOpen);
+  const archivedCount = historicalWorkers.filter((hw) => hw.archived).length;
+  const idleCount = historicalWorkers.length - archivedCount;
+  const btnId = panelKey === 'members' ? 'btn-toggle-members-history' : 'btn-toggle-overview-history';
+  const accId = panelKey === 'members' ? 'members-history-acc' : 'overview-history-acc';
+
+  const rowsHtml = historicalWorkers
+    .map((hw) => {
+      const key = `${hw.planId}:${hw.workerName}`;
+      const detailOpen = state.expandedHistoricalKeys.has(key);
+      const isArchiving = state.archivingWorkers.has(key);
+      const av = getWorkerAvatar(hw.workerName, []);
+      const badgeCls = hw.archived ? 'chip is-archived' : 'history-meta-pill';
+      const badgeTxt = hw.archived ? t(loc, 'histBadgeArchived') : t(loc, 'histBadgeIdle');
+      const files = Array.isArray(hw.changedFiles) ? hw.changedFiles : [];
+      const durTxt = hw.lastDurationMs ? formatDurationMs(hw.lastDurationMs) : '';
+      const archiveBtnHtml = !hw.archived
+        ? `<button type="button" class="dala-ghost-pill dala-trans hist-archive-btn" data-archive-plan="${escapeHtml(hw.planId)}" data-archive-worker="${escapeHtml(hw.workerName)}" ${isArchiving ? 'disabled' : ''} title="${escapeHtml(t(loc, 'histArchiveBtnTitle'))}">${escapeHtml(isArchiving ? t(loc, 'histArchivingBtn') : t(loc, 'histArchiveBtn'))}</button>`
+        : '';
+
+      return `
+        <div class="hist-worker-card${hw.archived ? ' is-archived' : ''}" data-hist-worker="${escapeHtml(key)}" data-archived="${hw.archived ? 'true' : 'false'}">
+          <div class="hist-worker-row dala-trans" data-toggle-hist-worker="${escapeHtml(key)}" role="button" tabindex="0" aria-expanded="${detailOpen ? 'true' : 'false'}">
+            <div class="hist-worker-left">
+              <span class="caret-rot${detailOpen ? ' is-open' : ''}">›</span>
+              ${renderAvatarBadge(av, 28, hw.status || 'completed', hw.archived ? 'st-archived' : '')}
+              <div class="hist-worker-info">
+                <div class="hist-worker-head">
+                  <span class="mono" style="font-size:12px;font-weight:500;color:var(--fg);">@${escapeHtml(hw.workerName)}</span>
+                  <span class="history-meta-pill">${escapeHtml(t(loc, 'histTaskBadge', { taskNumber: hw.taskNumber || 1 }))}</span>
+                </div>
+                <div class="tiny truncate">${escapeHtml(hw.modelDisplayName || hw.model || '')}${hw.reasoningEffort ? ` · ${escapeHtml(hw.reasoningEffort)}` : ''}${durTxt ? ` · ${escapeHtml(durTxt)}` : ''}</div>
+              </div>
+            </div>
+            <div class="hist-worker-right">
+              <span class="${badgeCls}">${escapeHtml(badgeTxt)}</span>
+              ${archiveBtnHtml}
+            </div>
+          </div>
+          ${
+            detailOpen
+              ? `
+                <div class="hist-worker-detail">
+                  <div>${escapeHtml(hw.summary || t(loc, 'histNoSummary'))}</div>
+                  ${
+                    files.length > 0
+                      ? `<div class="tiny mono">${escapeHtml(t(loc, 'histFilesCount', { count: files.length }))}: ${escapeHtml(files.slice(0, 6).join(', '))}${files.length > 6 ? '…' : ''}</div>`
+                      : ''
+                  }
+                </div>
+              `
+              : ''
+          }
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="dala-surface history-disclosure-card${isOpen ? ' is-open' : ''}">
+      <button
+        type="button"
+        id="${btnId}"
+        class="history-disclosure-btn dala-trans"
+        data-toggle-hist-panel="${panelKey}"
+        aria-expanded="${isOpen ? 'true' : 'false'}"
+        aria-controls="${accId}"
+      >
+        <div class="history-disclosure-left">
+          <span class="caret-rot${isOpen ? ' is-open' : ''}" aria-hidden="true">›</span>
+          <span class="history-disclosure-title">${escapeHtml(t(loc, 'histSectionTitle', { count: historicalWorkers.length }))}</span>
+        </div>
+        <div class="history-disclosure-meta">
+          ${archivedCount > 0 ? `<span class="history-meta-pill">${escapeHtml(t(loc, 'histCountArchived', { count: archivedCount }))}</span>` : ''}
+          ${idleCount > 0 ? `<span class="history-meta-pill">${escapeHtml(t(loc, 'histCountIdle', { count: idleCount }))}</span>` : ''}
+        </div>
+      </button>
+      <div id="${accId}" class="acc-wrap${isOpen ? ' is-open' : ''}" aria-hidden="${isOpen ? 'false' : 'true'}"${isOpen ? '' : ' inert'}>
+        <div class="acc-inner">
+          <div class="history-workers-list">
+            ${rowsHtml}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 // =========================================================================
 // TAB 1: OVERVIEW
 // =========================================================================
@@ -3897,12 +4080,29 @@ function patchOverviewSubView(plan, workerStates) {
   const loc = getLocale();
   const workers = plan.workers || [];
   const m = collectPlanMetrics(plan, workerStates);
+  const sessionTeam = state.dashboard?.sessionTeam || null;
+  const historicalWorkers = Array.isArray(sessionTeam?.historicalWorkers)
+    ? sessionTeam.historicalWorkers
+    : [];
 
   dom.overviewGoalText.textContent = plan.goal || plan.swarmTitle || t(loc, 'goalCardEmpty');
 
   const activeRunning = Math.max(0, m.running - m.stopping);
   const summaryStatus = planSummaryStatus(plan, m);
   const metaParts = [];
+  if (
+    sessionTeam &&
+    sessionTeam.totalTasks > 1 &&
+    plan.swarmTitle &&
+    plan.swarmTitle !== sessionTeam.teamName
+  ) {
+    metaParts.push(
+      t(loc, 'overviewCurrentTaskBadge', {
+        taskNumber: sessionTeam.currentTaskNumber || plan.taskNumber || 1,
+        title: plan.swarmTitle,
+      }),
+    );
+  }
   if (m.completed) metaParts.push(`${m.completed} ${t(loc, 'statusCompleted')}`);
   if (activeRunning) metaParts.push(`${activeRunning} ${t(loc, 'statusRunning')}`);
   if (m.stopping) metaParts.push(`${m.stopping} ${t(loc, 'statusStopping')}`);
@@ -4049,6 +4249,27 @@ function patchOverviewSubView(plan, workerStates) {
       return `${w.name}:${eff}:${rInfo.resumable ? '1' : '0'}:${rInfo.reason || ''}:${retrying}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${st?.turns?.length || 0}:${fastTextHash(st?.currentActivity || '')}:${fastTextHash(st?.lastMessage || '')}`;
     })
     .join('|')}`;
+
+  if (dom.overviewHistorySection) {
+    if (historicalWorkers.length === 0) {
+      dom.overviewHistorySection.hidden = true;
+      dom.overviewHistorySection.dataset.sig = '';
+      dom.overviewHistorySection.innerHTML = '';
+    } else {
+      const histSig = `${loc}|${state.overviewHistoryOpen ? '1' : '0'}|${[...state.expandedHistoricalKeys].join(',')}|${[...state.archivingWorkers].join(',')}|${historicalWorkers
+        .map((hw) => `${hw.planId}:${hw.workerName}:${hw.archived ? '1' : '0'}:${hw.status || ''}:${fastTextHash(hw.summary || '')}`)
+        .join('|')}`;
+      dom.overviewHistorySection.hidden = false;
+      if (dom.overviewHistorySection.dataset.sig !== histSig) {
+        dom.overviewHistorySection.dataset.sig = histSig;
+        dom.overviewHistorySection.innerHTML = renderHistoricalWorkersDisclosureHtml(
+          'overview',
+          historicalWorkers,
+          loc,
+        );
+      }
+    }
+  }
 
   if (dom.paneOverview.dataset.sig === ovSig) return;
   dom.paneOverview.dataset.sig = ovSig;
@@ -5149,8 +5370,14 @@ function patchMembersSubView() {
   const plan = state.dashboard.activePlan;
   const workerStates = state.dashboard.workerStates || [];
   const workers = plan.workers || [];
+  const historicalWorkers = Array.isArray(state.dashboard?.sessionTeam?.historicalWorkers)
+    ? state.dashboard.sessionTeam.historicalWorkers
+    : [];
 
-  const sig = `${loc}|${plan.id}|${state.stopSingleArmed || ''}|${[...state.retryingWorkers].join(',')}|${[...state.expandedMembers].join(',')}|${workers
+  const histSigPart = historicalWorkers
+    .map((hw) => `${hw.planId}:${hw.workerName}:${hw.archived ? '1' : '0'}:${hw.status || ''}`)
+    .join(',');
+  const sig = `${loc}|${plan.id}|${state.stopSingleArmed || ''}|${state.membersHistoryOpen ? '1' : '0'}|${[...state.expandedHistoricalKeys].join(',')}|${[...state.archivingWorkers].join(',')}|${histSigPart}|${[...state.retryingWorkers].join(',')}|${[...state.expandedMembers].join(',')}|${workers
     .map((w) => {
       const st = workerStates.find((x) => x.workerName === w.name);
       const eff = getWorkerEffectiveStatus(plan, st);
@@ -5285,7 +5512,10 @@ function patchMembersSubView() {
         </div>
       `;
     })
-    .join('');
+    .join('') +
+    (historicalWorkers.length > 0
+      ? `<div id="members-history-section" class="history-disclosure-section">${renderHistoricalWorkersDisclosureHtml('members', historicalWorkers, loc)}</div>`
+      : '');
 }
 
 // =========================================================================
@@ -5461,6 +5691,18 @@ function patchGraphSubView(forceRelayout = false) {
   const plan = state.dashboard.activePlan;
   const workerStates = state.dashboard.workerStates || [];
   const workers = plan.workers || [];
+  const histCount = Array.isArray(state.dashboard?.sessionTeam?.historicalWorkers)
+    ? state.dashboard.sessionTeam.historicalWorkers.length
+    : 0;
+  if (dom.lblGraphLegend) {
+    const nextLegend =
+      histCount > 0
+        ? `${t(loc, 'graphLegend')}${t(loc, 'graphLegendCurrentOnlySuffix', { count: histCount })}`
+        : t(loc, 'graphLegend');
+    if (dom.lblGraphLegend.textContent !== nextLegend) {
+      dom.lblGraphLegend.textContent = nextLegend;
+    }
+  }
 
   const rect = dom.graphStage.getBoundingClientRect();
   const W = Math.max(260, Math.round(rect.width || graphPhysics.stageW || 640));
@@ -6556,6 +6798,14 @@ function patchReclaimSettings() {
     count: stats.reclaimableWorktrees || 0,
   });
 
+  if (dom.rcArchived) {
+    const archivedCount = stats.archivedWorkers || 0;
+    dom.rcArchived.hidden = archivedCount === 0;
+    if (archivedCount > 0) {
+      dom.rcArchived.textContent = t(loc, 'reclaimStatArchived', { count: archivedCount });
+    }
+  }
+
   const dirtyCount = stats.dirtyWorktrees || 0;
   dom.rcDirty.hidden = dirtyCount === 0;
   if (dirtyCount > 0) {
@@ -6833,6 +7083,7 @@ async function runProactiveReclaim(
       : {
           forceAllFinished: true,
           forceDirtyWorktrees: false,
+          archiveOnly: true,
         };
     if (effectiveScope === 'global') {
       args.scope = 'global';
@@ -6913,6 +7164,41 @@ async function runProactiveReclaim(
   } finally {
     state.reclaiming = false;
     patchReclaimSettings();
+  }
+}
+
+async function archiveWorkerAction(planId, workerName) {
+  if (!planId || !workerName || state.switchingContext) return;
+  const key = `${planId}:${workerName}`;
+  if (state.archivingWorkers.has(key)) return;
+  const expectedGen = contextGen;
+  const expectedCid = state.boundConversationId;
+  state.archivingWorkers.add(key);
+  patchMonitorViews();
+  try {
+    const res = await callTool('app_archive_worker', { planId, workerName });
+    if (expectedGen !== contextGen || expectedCid !== state.boundConversationId) return;
+    if (res?.isError) {
+      throw new Error(res.content?.[0]?.text || 'Archive failed');
+    }
+    const sc = res?.structuredContent || {};
+    const loc = getLocale();
+    if (sc.skippedDirtyWorktree) {
+      showToast(t(loc, 'toastWorkerArchiveDirty', { name: workerName }), 'warn');
+    } else {
+      showToast(t(loc, 'toastWorkerArchived', { name: workerName }), 'success');
+    }
+    await loadState(true);
+  } catch (err) {
+    if (expectedGen === contextGen && expectedCid === state.boundConversationId) {
+      showToast(
+        t(getLocale(), 'toastWorkerArchiveFailed', { error: err?.message || err }),
+        'error',
+      );
+    }
+  } finally {
+    state.archivingWorkers.delete(key);
+    patchMonitorViews();
   }
 }
 

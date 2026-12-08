@@ -2765,11 +2765,11 @@ test('24. D5c+D29: dashboard reclaim modal aligns scope & confirmedDirtyTargets,
   await p.locator('#rc-btn-safe').click();
   await p.locator('#rc-confirm-box').waitFor({ state: 'visible' });
   const safeTxt1 = await p.locator('#rc-confirm-box').innerText();
-  assert.ok(safeTxt1.includes('4 reclaimable history plan'), `D29: safe confirm must mention reclaimablePlans, got: ${safeTxt1}`);
+  assert.ok(safeTxt1.includes('4 task(s)'), `D29: safe confirm must mention reclaimablePlans count, got: ${safeTxt1}`);
 
   reclaimablePlansCount = 7;
   revValue = 3;
-  await p.locator('#rc-confirm-box').filter({ hasText: '7 reclaimable history plan' }).waitFor({ timeout: 5000 });
+  await p.locator('#rc-confirm-box').filter({ hasText: '7 task(s)' }).waitFor({ timeout: 5000 });
 
   await p.locator('#rc-do-safe').click();
   await p.locator('.toast-pill').filter({ hasText: /skipped 2 running/i }).waitFor({ state: 'visible', timeout: 4000 });

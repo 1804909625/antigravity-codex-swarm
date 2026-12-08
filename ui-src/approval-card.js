@@ -13,7 +13,7 @@ import {
   renderRosterEditorRows,
 } from './shared.js';
 
-const app = new App({ name: 'Codex Swarm Approval', version: '2.7.7' }, {});
+const app = new App({ name: 'Codex Swarm Approval', version: '2.8.0' }, {});
 
 const state = {
   planId: null,
@@ -422,6 +422,32 @@ function cancelPendingPollsAndRefreshes() {
   }
 }
 
+function isPluginEntryActive(plan) {
+  if (!plan || isPinnedPlanUnavailable()) return false;
+  const runnable =
+    plan.status === 'launched' ||
+    plan.status === 'auto_approved' ||
+    (plan.status === 'approved' && plan.approvalMode === 'auto');
+  return Boolean(runnable && state.dashboard?.pluginEntryActive === true);
+}
+
+function openPluginSidecarPanel() {
+  try {
+    if (typeof app.openLink === 'function') {
+      Promise.resolve(
+        app.openLink({ url: 'sidecar://codex-swarm/codex_swarm_board/' }),
+      ).catch(() => {});
+    }
+  } catch {
+    // Host does not support ui/open-link; degrade silently
+  }
+}
+
+function renderPluginEntryButtonHtml(plan, loc) {
+  if (!isPluginEntryActive(plan)) return '';
+  return `<button type="button" id="btn-open-plugin-entry" class="dala-ghost-pill dala-trans btn-open-plugin-entry" title="${escapeHtml(t(loc, 'cardOpenPluginPanelTitle'))}">${escapeHtml(t(loc, 'cardOpenPluginPanelBtn'))}</button>`;
+}
+
 function scheduleStatusPoll() {
   if (state.pollTimer) {
     clearTimeout(state.pollTimer);
@@ -429,20 +455,24 @@ function scheduleStatusPoll() {
   }
   if (isPinnedPlanUnavailable()) return;
   const plan = getMatchedPlan();
-  // Lightweight 600ms status check ONLY while awaiting_approval; stops immediately once settled
-  if (plan && plan.status === 'awaiting_approval' && !state.submitting) {
+  if (!plan || state.submitting) return;
+  // Lightweight 600ms status check while awaiting_approval; 2500ms while active task keeps plugin entry visible.
+  if (plan.status === 'awaiting_approval') {
     state.pollTimer = setTimeout(() => pollPlanStatus(), 600);
+  } else if (isPluginEntryActive(plan)) {
+    state.pollTimer = setTimeout(() => pollPlanStatus(), 2500);
   }
 }
 
 async function pollPlanStatus() {
   state.pollTimer = null;
   const plan = getMatchedPlan();
+  const isAwaiting = Boolean(plan && plan.status === 'awaiting_approval');
+  const isTrackingActiveEntry = Boolean(plan && !isAwaiting && isPluginEntryActive(plan));
   if (
     !state.planId ||
     isPinnedPlanUnavailable() ||
-    !plan ||
-    plan.status !== 'awaiting_approval' ||
+    (!isAwaiting && !isTrackingActiveEntry) ||
     state.submitting
   ) {
     return;
@@ -454,15 +484,36 @@ async function pollPlanStatus() {
       name: 'app_get_plan_status',
       arguments: { planId: state.planId },
     });
+    const latestPlan = getMatchedPlan();
     if (
       myPollId !== pollRequestId ||
       state.submitting ||
       isPinnedPlanUnavailable() ||
-      getMatchedPlan()?.status !== 'awaiting_approval'
+      !latestPlan
     ) {
       return;
     }
     const sc = res?.structuredContent;
+    if (isTrackingActiveEntry) {
+      if (
+        sc &&
+        (sc.pluginEntryActive === false ||
+          sc.status === null ||
+          sc.missing === true ||
+          sc.requestedPlanMissing === true)
+      ) {
+        if (state.dashboard) state.dashboard.pluginEntryActive = false;
+        updateCardFooterNotifyDom();
+        return;
+      }
+      if (myPollId === pollRequestId) {
+        scheduleStatusPoll();
+      }
+      return;
+    }
+    if (latestPlan.status !== 'awaiting_approval') {
+      return;
+    }
     if (
       sc &&
       (sc.status === null ||
@@ -730,16 +781,22 @@ function buildSettledFooterAndSub(plan, loc) {
       footerHtml: `<div class="card-footer-bar"><span class="sync-note">${escapeHtml(t(loc, 'readonlyFooterRevision'))}</span>${resendBtnHtml}</div>`,
     };
   }
-  if (plan.status === 'launched') {
+  if (plan.status === 'launched' || isAutoApproved) {
+    const entryBtnHtml = renderPluginEntryButtonHtml(plan, loc);
+    const labelKey = isAutoApproved ? 'readonlyFooterAuto' : 'readonlyFooterLaunched';
+    const actionsHtml =
+      state.pendingNotifyMessage && state.notifyState === 'failed'
+        ? `${entryBtnHtml}<button type="button" id="btn-retry-notify" class="dala-warn-pill dala-trans btn-retry-notify">${escapeHtml(t(loc, 'cardRetryNotifyBtn'))}</button>`
+        : entryBtnHtml;
     const footerHtml =
       state.pendingNotifyMessage && state.notifyState === 'failed'
         ? `
           <div class="card-footer-bar">
-            <span class="sync-note error">${escapeHtml(t(loc, 'readonlyFooterLaunched'))}</span>
-            <button type="button" id="btn-retry-notify" class="dala-warn-pill dala-trans btn-retry-notify">${escapeHtml(t(loc, 'cardRetryNotifyBtn'))}</button>
+            <span class="sync-note error">${escapeHtml(t(loc, labelKey))}</span>
+            <div class="card-footer-actions">${actionsHtml}</div>
           </div>
         `
-        : `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterLaunched'))}</span></div>`;
+        : `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, labelKey))}</span>${actionsHtml ? `<div class="card-footer-actions">${actionsHtml}</div>` : ''}</div>`;
     return { headerSub: null, footerHtml };
   }
   if (plan.status === 'approved' && !isAutoApproved) {
@@ -792,6 +849,9 @@ function updateCardFooterNotifyDom() {
   });
   document.getElementById('btn-retry-launch')?.addEventListener('click', () => {
     handleRetryLaunch();
+  });
+  document.getElementById('btn-open-plugin-entry')?.addEventListener('click', () => {
+    openPluginSidecarPanel();
   });
 }
 
@@ -881,7 +941,11 @@ async function handleRetryLaunch() {
     }
     if (isStaleBind()) return;
     cancelPendingPollsAndRefreshes();
-    if (state.dashboard) state.dashboard.activePlan = updatedPlan;
+    if (state.dashboard) {
+      state.dashboard.activePlan = updatedPlan;
+      state.dashboard.pluginEntryActive =
+        res?.structuredContent?.pluginEntryActive ?? true;
+    }
     state.renderedUpdatedAt = updatedPlan.updatedAt || state.renderedUpdatedAt;
     state.submitting = null;
     state.actionError = '';
@@ -903,6 +967,7 @@ async function handleRetryLaunch() {
     if (isStaleBind()) return;
     state.notifyState = delivered ? 'sent' : 'failed';
     updateCardFooterNotifyDom();
+    scheduleStatusPoll();
   } catch (err) {
     if (isStaleBind()) return;
     state.submitting = null;
@@ -1059,7 +1124,11 @@ async function handleApproveAndLaunch() {
     }
 
     cancelPendingPollsAndRefreshes();
-    if (state.dashboard) state.dashboard.activePlan = updatedPlan;
+    if (state.dashboard) {
+      state.dashboard.activePlan = updatedPlan;
+      state.dashboard.pluginEntryActive =
+        res?.structuredContent?.pluginEntryActive ?? true;
+    }
     state.renderedUpdatedAt = updatedPlan.updatedAt || state.renderedUpdatedAt;
     state.dirty = false;
     state.rejectOpen = false;
@@ -1087,6 +1156,7 @@ async function handleApproveAndLaunch() {
     if (isStaleBind()) return;
     state.notifyState = delivered ? 'sent' : 'failed';
     updateCardFooterNotifyDom();
+    scheduleStatusPoll();
   } catch (err) {
     if (isStaleBind()) return;
     state.submitting = null;
@@ -1423,10 +1493,39 @@ function render() {
       plan.approvalMode === 'auto' &&
       (plan.status === 'approved' || plan.status === 'launched'));
 
-  let tone = 'warn';
-  let headerTitle = tPlural(loc, 'cardHeaderAwaiting', count);
-  let headerSub = t(loc, 'cardSubAwaiting', { title: plan.swarmTitle });
-  let badgeText = t(loc, 'badgeAwaiting');
+  const isAddWorkers = plan.cardMode === 'add_workers';
+  const isCreateTeam = plan.cardMode === 'create_team';
+  const teamContextHtml =
+    editable && isAddWorkers && plan.teamName
+      ? `
+        <div class="team-context-strip" id="card-team-context">
+          <span class="team-context-pill">${escapeHtml(t(loc, 'cardTeamContextPill', { taskNumber: plan.taskNumber || 2 }))}</span>
+          <span class="team-context-text">${escapeHtml(
+            t(loc, 'cardTeamContextDesc', {
+              teamName: plan.teamName,
+              priorCount: Number(plan.priorTeamWorkerCount) || 0,
+            }),
+          )}</span>
+        </div>
+      `
+      : '';
+
+  let tone = isAddWorkers ? 'accent' : 'warn';
+  let headerTitle = isAddWorkers
+    ? tPlural(loc, 'cardHeaderAddWorkers', count)
+    : isCreateTeam
+      ? tPlural(loc, 'cardHeaderCreateTeam', count)
+      : tPlural(loc, 'cardHeaderAwaiting', count);
+  let headerSub = isAddWorkers
+    ? t(loc, 'cardSubAddWorkers', { title: plan.swarmTitle })
+    : isCreateTeam
+      ? t(loc, 'cardSubCreateTeam', { title: plan.swarmTitle })
+      : t(loc, 'cardSubAwaiting', { title: plan.swarmTitle });
+  let badgeText = isAddWorkers
+    ? t(loc, 'badgeAddWorkers')
+    : isCreateTeam
+      ? t(loc, 'badgeCreateTeam')
+      : t(loc, 'badgeAwaiting');
   let footerHtml = '';
 
   if (isRevision) {
@@ -1466,21 +1565,26 @@ function render() {
     headerTitle = tPlural(loc, 'cardHeaderAuto', count);
     headerSub = t(loc, 'cardSubAuto', { title: plan.swarmTitle });
     badgeText = t(loc, 'badgeAutoApproved');
-    footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterAuto'))}</span></div>`;
+    const entryBtnHtml = renderPluginEntryButtonHtml(plan, loc);
+    footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterAuto'))}</span>${entryBtnHtml ? `<div class="card-footer-actions">${entryBtnHtml}</div>` : ''}</div>`;
   } else if (plan.status === 'launched') {
     tone = 'ok';
     headerTitle = tPlural(loc, 'cardHeaderLaunched', count);
     headerSub = t(loc, 'cardSubLaunched', { title: plan.swarmTitle });
     badgeText = t(loc, 'badgeLaunched');
+    const entryBtnHtml = renderPluginEntryButtonHtml(plan, loc);
     if (state.pendingNotifyMessage && state.notifyState === 'failed') {
       footerHtml = `
         <div class="card-footer-bar">
           <span class="sync-note error">${escapeHtml(t(loc, 'readonlyFooterLaunched'))}</span>
-          <button type="button" id="btn-retry-notify" class="dala-warn-pill dala-trans btn-retry-notify">${escapeHtml(t(loc, 'cardRetryNotifyBtn'))}</button>
+          <div class="card-footer-actions">
+            ${entryBtnHtml}
+            <button type="button" id="btn-retry-notify" class="dala-warn-pill dala-trans btn-retry-notify">${escapeHtml(t(loc, 'cardRetryNotifyBtn'))}</button>
+          </div>
         </div>
       `;
     } else {
-      footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterLaunched'))}</span></div>`;
+      footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterLaunched'))}</span>${entryBtnHtml ? `<div class="card-footer-actions">${entryBtnHtml}</div>` : ''}</div>`;
     }
   } else if (plan.status === 'approved') {
     tone = 'ok';
@@ -1515,7 +1619,15 @@ function render() {
         <div class="card-footer-actions">
           <button type="button" class="dala-danger-pill dala-trans" style="padding:6px 14px;" id="btn-reject-toggle" ${busy ? 'disabled' : ''}>${escapeHtml(t(loc, 'cardRejectBtn'))}</button>
           <button type="button" class="dala-pill-cta dala-trans" style="padding:6px 16px;" id="btn-approve-launch" ${busy ? 'disabled' : ''}>
-            ${escapeHtml(state.submitting === 'approve' ? t(loc, 'cardApprovingBtn') : t(loc, 'cardApproveBtn'))}
+            ${escapeHtml(
+              state.submitting === 'approve'
+                ? t(loc, 'cardApprovingBtn')
+                : isAddWorkers
+                  ? t(loc, 'cardApproveAddBtn')
+                  : isCreateTeam
+                    ? t(loc, 'cardApproveCreateBtn')
+                    : t(loc, 'cardApproveBtn'),
+            )}
           </button>
         </div>
       </div>
@@ -1561,7 +1673,7 @@ function render() {
 
   root.innerHTML = `
     <div class="inline-shell">
-      <div class="inline-dialog ${editable ? '' : 'readonly'}${isCollapsed ? ' is-collapsed' : ''}" data-collapsed="${isCollapsed ? 'true' : 'false'}" role="region" aria-label="${escapeHtml(headerTitle)}">
+      <div class="inline-dialog ${editable ? '' : 'readonly'}${isCollapsed ? ' is-collapsed' : ''}" data-card-mode="${escapeHtml(plan.cardMode || 'create_team')}" data-collapsed="${isCollapsed ? 'true' : 'false'}" role="region" aria-label="${escapeHtml(headerTitle)}">
         <div class="card-header">
           <div class="card-title-wrap">
             ${renderQueenBeeLogo(26)}
@@ -1575,6 +1687,7 @@ function render() {
             ${toggleBtnHtml}
           </div>
         </div>
+        ${teamContextHtml}
         ${bodySectionHtml}
         ${
           isRevision && revisionNote
@@ -1673,6 +1786,9 @@ function render() {
     });
     document.getElementById('btn-retry-launch')?.addEventListener('click', () => {
       handleRetryLaunch();
+    });
+    document.getElementById('btn-open-plugin-entry')?.addEventListener('click', () => {
+      openPluginSidecarPanel();
     });
   }
 }

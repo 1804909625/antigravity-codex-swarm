@@ -1,4 +1,4 @@
-/* Codex Swarm v2.7.7 — Dala Constellation ("constellation floating on black velvet") */
+/* Codex Swarm v2.8.0 — Dala Constellation ("constellation floating on black velvet") */
 :root {
   color-scheme: dark;
 
@@ -493,6 +493,20 @@ body[data-theme="light"] ::-webkit-scrollbar-thumb:hover { background: rgba(15, 
 /* Pending: muted dashed border + slow idle breath */
 .av-shell.st-pending { border: 1px dashed var(--border-2); opacity: 0.78; }
 .av-shell.st-pending .bee-rig { animation: beeRestBreath 4s ease-in-out infinite; }
+
+/* Archived: frozen frosted ring, completely motionless to indicate zero active memory */
+.av-shell.st-archived {
+  border: 1.5px dashed var(--border-2);
+  opacity: 0.62;
+  filter: saturate(0.45);
+}
+.av-shell.st-archived .bee-rig,
+.av-shell.st-archived .bee-w1,
+.av-shell.st-archived .bee-w2,
+.av-shell.st-archived .bee-wf-r,
+.av-shell.st-archived .bee-ant {
+  animation: none !important;
+}
 
 .av-shell.st-coordinator { border: 1.5px solid var(--graph-hub-border); }
 
@@ -4365,4 +4379,185 @@ body[data-theme="light"] .roster-select {
   font-size: 11px;
   line-height: 1.45;
   color: var(--saffron);
+}
+
+/* v2.8.0 Dual-Mode Approval Card Context Strip & Active Plugin Entry */
+.team-context-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 16px;
+  background: var(--iris-soft);
+  border-bottom: 1px solid var(--iris-border);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--fg);
+  min-width: 0;
+  max-width: 100%;
+}
+.team-context-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--iris-border);
+  background: var(--surface);
+  color: var(--iris-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.team-context-text {
+  color: var(--fg-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.btn-open-plugin-entry {
+  padding: 4px 11px;
+  font-size: 11.5px;
+  color: var(--iris-text);
+  border-color: var(--iris-border);
+  background: var(--iris-soft);
+  white-space: nowrap;
+}
+.btn-open-plugin-entry:hover {
+  background: var(--iris);
+  color: var(--btn-primary-fg);
+  border-color: var(--iris);
+}
+
+/* v2.8.0 Default-Collapsed Historical & Archived Workers Disclosure */
+.history-disclosure-card {
+  overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
+}
+.history-disclosure-btn {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  padding: 11px 14px;
+  background: transparent;
+  border: none;
+  color: var(--fg);
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  min-width: 0;
+}
+.history-disclosure-btn:hover {
+  background: var(--surface-2);
+}
+.history-disclosure-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+.history-disclosure-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.history-disclosure-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.history-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border-1);
+  background: var(--surface-2);
+  color: var(--fg-3);
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+.history-workers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 12px 12px;
+  border-top: 1px solid var(--border-1);
+  min-width: 0;
+}
+.hist-worker-card {
+  border: 1px solid var(--border-1);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  overflow: hidden;
+  min-width: 0;
+}
+.hist-worker-card.is-archived {
+  background: var(--well);
+}
+.hist-worker-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  padding: 9px 12px;
+  cursor: pointer;
+  min-width: 0;
+}
+.hist-worker-row:hover {
+  background: var(--surface-2);
+}
+.hist-worker-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+.hist-worker-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.hist-worker-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.hist-worker-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.hist-worker-detail {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border-1);
+  background: var(--control-well);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--fg-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.hist-archive-btn {
+  padding: 3px 9px;
+  font-size: 11px;
 }

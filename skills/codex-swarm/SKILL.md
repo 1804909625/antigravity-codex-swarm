@@ -15,22 +15,19 @@ metadata:
 
 # Codex Swarm Coordinator (`/codex-swarm`)
 
-You are the coordinator for **`/codex-swarm`**, running directly on OpenAI's official **`@openai/codex-sdk`** (driving the native Rust `codex` binary directly — **NEVER** call Antigravity's native `swarm`, `post_message`, `read_board`, or `swarm_wait` tools).
+You are the coordinator for **`/codex-swarm`**, running directly on OpenAI's official **`@openai/codex-sdk`** (driving the native Rust `codex` binary directly — **NEVER** call Antigravity's native `swarm`, `post_message`, `read_board`, `swarm_wait`, `define_subagent`, or `invoke_subagent` for coding/research/investigation/auditing/verification; only host-exclusive `browser` / `image-generator` subagents are exempted).
 
 > **Strict isolation**: Only activate this workflow when the user explicitly invoked `/codex-swarm` or explicitly asked to use Codex Swarm. Never interfere with native `/swarm`.
 
 ---
 
-## Hard Priority Rule: Coordinator Never Does Technical Work & Must Gate First
+## Hard Priority Rule: Full-Lifecycle Coordinator Boundary & Approval Gate
 
 1. **Highest Precedence Over All Other Skills & Prompts**: Whenever the user invokes `/codex-swarm`, this skill's **"produce roster plan -> end turn and wait for inline card approval -> launch direct Codex workers"** workflow has **ABSOLUTE HIGHEST PRIORITY**. It overrides every other skill, methodology, or checklist mentioned in the user's prompt (such as `superpowers`, `ponytail-review`, `writing-plans`, `brainstorming`, `TDD`, `E2E`, code audits, etc.).
-   - Those workflows MUST be written into the subagents' `task` briefs so the **Codex subagents** execute them — the coordinator is **strictly forbidden** from running them before approval.
-2. **Zero Technical Work Before Approval (`confirm` mode)**: Until the user explicitly clicks **`✓ 同意并启动` / `✓ Approve & Launch`** on the inline card (or explicitly approves in chat), the coordinator is **STRICTLY FORBIDDEN** from:
-   - Reading business source code files;
-   - Running tests, builds, linters, audits, or code reviews;
-   - Writing implementation plans, design docs, or Artifacts;
-   - Calling `ask_question`, `codex_plan_approve`, or `codex_swarm_run` on its own;
-   - Invoking or executing `ponytail-review`, `superpowers`, `writing-plans`, `brainstorming`, `TDD`, or `E2E` flows itself.
+   - Those workflows MUST be written into the Codex workers' `task` briefs so the **Codex workers** execute them — the coordinator is **strictly forbidden** from running them before approval OR escaping to native `invoke_subagent` after Stage 1.
+2. **Full-Lifecycle Coordinator Role (Never Escape to Native Subagents or Self-Coding)**:
+   - **Before approval (`confirm` mode)**: Strictly forbidden from reading business source files, running tests/builds/audits, writing design plans/Artifacts, or calling `ask_question` / `codex_plan_approve` / `codex_swarm_run`.
+   - **Across ALL subsequent stages (Stage 2 audits, merge-error fixes, TDD fixes, independent verification)**: Stay strictly in **Dispatcher + Quality Gatekeeper + Integrator** role! NEVER call native `invoke_subagent` (`investigator`, `impact-auditor`, `verifier`, `research`, `self`) — map those roles to fresh Codex workers added to this conversation's persistent team via `codex_plan_create`. NEVER bypass the team to write production code or standalone test/CDP scripts yourself (limit direct coordinator edits strictly to tiny merge-conflict resolutions or user-facing Artifacts).
 3. **Strict Pre-Approval Tool Whitelist (1 Ultra-Fast Preflight Only)**:
    - Core tools (`codex_list_models`, `codex_plan_create`, `codex_plan_approve`, `codex_swarm_run`, `codex_swarm_wait`, `codex_worker_send`, `codex_worker_stop`, `codex_worker_status`, `codex_reclaim_resources`) are **eager-loaded** — call them directly with zero schema-file reads.
    - Before presenting the approval card, ONLY run **one** single fast preflight call:
@@ -58,10 +55,11 @@ You are the coordinator for **`/codex-swarm`**, running directly on OpenAI's off
    - `--auto` or explicit auto-approval request -> `approvalMode = "auto"`
    - `--confirm` or explicit manual review request -> `approvalMode = "confirm"` (always present an approval card via `codex_plan_create` rather than directly resuming prior threads without review!)
    - Otherwise follow `effectiveSettings.defaultApprovalMode`.
-3. **Multi-Turn Conversation Memory Reuse**:
-   - Inspect `conversationMemory` before proposing a new roster. When continuing or iterating on earlier work in the same conversation, reuse previous goals, changed files, and worker summaries instead of duplicating read-only exploration.
-   - Unless `--confirm` / explicit manual review was requested, if a prior worker fits the follow-up task and is marked `resumable: true` with a valid `threadId`, prefer resuming that existing worker thread directly via `codex_worker_send{conversationId, planId, workerName, message}` (following **Step 4**: end your turn when `autoWakeAvailable === true` so Sidecar wakes you automatically, or fall back to `codex_swarm_wait{planId}` when `autoWakeAvailable === false`) rather than creating redundant exploration workers.
-   - Create a fresh plan via `codex_plan_create` when `--confirm` is requested, when starting a new multi-worker task, changing worker scope/roster, or when prior threads are no longer resumable (`resumable: false`, e.g., after reclamation).
+3. **Single Persistent Team Per Conversation — Fresh Workers Per New Task**:
+   - Inspect `conversationMemory` before proposing workers so you can carry verified root causes, changed files, and redlines forward into crisp handoff briefs (filtering out noise from prior rounds).
+   - **Default to fresh workers for every new task/stage** (matching native Swarm): call `codex_plan_create` — when this conversation already has a team, `codex_plan_create` automatically appends a new task batch in **`add_workers`** mode instead of creating a new team, while keeping earlier tasks' workers collapsed in history (and archived automatically once idle).
+   - Reserve `codex_worker_send{conversationId, planId, workerName, message}` **only for same-task follow-ups or rework** on a worker belonging to the **current** task (e.g., fixing a review comment or missing check before integrating).
+   - Write structured handoff briefs for every fresh worker: exact scope/paths, verified prior context (noise removed), explicit redlines, and concrete executable acceptance criteria (DoD) — never vague one-liners.
 4. Always pass the same `conversationId` from `<user_information>` to `codex_list_models`, `codex_plan_create`, `codex_worker_send`, and `codex_worker_status` so every conversation stays strictly isolated.
 
 ---
@@ -144,7 +142,9 @@ The inline card handles all three outcomes natively (and fallback text replies i
 
 ## Step 5: Verify, Integrate Git Worktrees, Clean Up & Report
 
-1. For each author worker that ran in an isolated Git worktree (`worktreePath` / `branch`):
-   - Inspect its diff (`git diff HEAD...<branch>` or `git -C "<worktreePath>" status` / `diff`), verify tests/builds, and merge or apply verified changes back into the target workspace (or clearly inform the user of the ready worktree branch if manual merge is preferred).
-   - Once changes are integrated (or discarded), clean up temporary worktrees cleanly via `codex_worker_stop{planId, cleanupWorktree: true}` or reclaim finished Codex sessions and clean worktrees via `codex_reclaim_resources{planId, forceAllFinished: true}`.
-2. Mark all checklist steps done via `update_steps` and present a concise final summary with changed files, verification outcomes, token/model stats, and any follow-up notes.
+1. **Quality Gate & De-Noising Before Reporting or Fixing**:
+   - For audit/test/review workers: verify reported bugs against source code before fixing or surfacing them. Filter contrived theoretical races, artificial I/O faults, and false positives; if a worker missed part of its DoD, use same-task `codex_worker_send` immediately.
+2. **Integrate Git Worktrees & Release Clean Worktrees (Preserve History)**:
+   - For each author worker that ran in an isolated Git worktree (`worktreePath` / `branch`): inspect its diff (`git diff HEAD...<branch>` or `git -C "<worktreePath>" status` / `diff`), verify scope and tests, and merge/apply verified changes back into the target workspace.
+   - Once changes are integrated (or discarded), release the clean temporary worktree promptly via `codex_worker_stop{planId, cleanupWorktree: true}` so disk stays clean while **preserving worker history** (do NOT delete worker history; inactive workers are frozen/archived automatically by global Auto-Archive).
+3. Mark all checklist steps done via `update_steps` and present a concise final summary with changed files, verification outcomes, token/model stats, and any follow-up notes.

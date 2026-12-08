@@ -1884,8 +1884,10 @@ test('16. L3: README documents os.tmpdir() staging accurately and version 2.7.7 
   const pkgJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   const sidecarJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'sidecars/codex_swarm_board/sidecar.json'), 'utf8'));
 
-  assert.equal(pluginJson.version, '2.7.7');
-  assert.equal(pkgJson.version, '2.7.7');
-  assert.ok(mcpJson.mcpServers.codex_swarm.args.includes('--plugin-version=2.7.7'));
-  assert.ok(sidecarJson.description.includes('v2.7.7'));
+  const expectedVer = pkgJson.version;
+  assert.ok(/^\d+\.\d+\.\d+$/.test(expectedVer), `expected valid semver, got ${expectedVer}`);
+  assert.equal(pluginJson.version, expectedVer);
+  assert.equal(pkgJson.version, expectedVer);
+  assert.ok(mcpJson.mcpServers.codex_swarm.args.includes(`--plugin-version=${expectedVer}`));
+  assert.ok(sidecarJson.description.includes(`v${expectedVer}`));
 });

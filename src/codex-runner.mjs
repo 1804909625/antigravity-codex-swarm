@@ -894,10 +894,35 @@ export function cleanupWorkerWorktree({
   return result;
 }
 
+const AUDIT_TEST_ROLES = new Set(['tester', 'reviewer', 'auditor', 'verifier']);
+const AUTHOR_ROLES = new Set(['coder', 'refactor', 'debugger', 'architect']);
+
+function buildRoleQualityGuardrails(role) {
+  const norm = String(role || 'coder').trim().toLowerCase();
+  if (AUDIT_TEST_ROLES.has(norm)) {
+    return [
+      '## Quality & Signal Discipline (Mandatory)',
+      '- **Zero-finding excellence**: If no real reproducible defect exists in scope, reporting 0 defects with PASS is the highest-quality result. Never lower the bar or invent issues to pad findings.',
+      '- **Real-path evidence gate**: Every reported defect MUST cite exact `file:line`, concrete user/public-API trigger steps under normal/default conditions, and observed wrong behavior vs expected.',
+      '- **Avoid contrived noise**: Unless the Instructions explicitly ask for adversarial/chaos/fault-injection testing, do NOT report contrived theoretical races, artificial disk EIO/manual JSON tampering, unreachable internal-only invalid inputs, or pure style preferences.',
+      '- **Concise prioritization**: Rank strictly by real user impact (P0/P1/P2) and keep the report focused and verifiable.',
+    ];
+  }
+  if (AUTHOR_ROLES.has(norm)) {
+    return [
+      '## Implementation & Verification Discipline (Mandatory)',
+      '- **Minimal root-cause scope**: Stay strictly within assigned owned paths and requirements. Do not refactor unrelated code or add unrequested fallback queues, timers, or extra layers.',
+      '- **Evidence before claiming done**: Run targeted verification/tests for every change and report exact commands and observed results (never claim passing without running).',
+    ];
+  }
+  return [];
+}
+
 export function buildInitialWorkerPrompt(plan, worker, workspaceInfo) {
+  const roleGuardrails = buildRoleQualityGuardrails(worker.role);
   const lines = [
     `# Task for Worker: ${worker.name}`,
-    `- Swarm: ${plan.swarmTitle}`,
+    `- Team / Task: ${plan.teamName ? `${plan.teamName} — ` : ''}${plan.swarmTitle}`,
     `- Goal: ${plan.goal}`,
     `- Role: ${worker.role || 'coder'}`,
     `- Sandbox: ${worker.sandbox || 'workspace-write'}`,
@@ -910,9 +935,10 @@ export function buildInitialWorkerPrompt(plan, worker, workspaceInfo) {
     '',
     '## Instructions',
     worker.task || '',
+    ...(roleGuardrails.length > 0 ? ['', ...roleGuardrails] : []),
     '',
     '## Output Requirements',
-    'Provide a concise summary covering concrete changes made, files touched, verification commands/results, and any remaining risks or blockers.',
+    'Provide a concise summary covering concrete changes made (or verified findings), files touched, verification commands/results, and any remaining risks or blockers.',
   ];
   return lines.filter((l) => l !== null && l !== undefined).join('\n');
 }

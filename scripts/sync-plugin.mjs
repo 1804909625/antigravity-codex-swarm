@@ -40,6 +40,7 @@ export const OPTIONAL_SYNC_FILES = [
 export const SYNC_DIRS = [
   'src',
   'hooks',
+  'rules',
   'skills',
   'sidecars',
   'ui-src',

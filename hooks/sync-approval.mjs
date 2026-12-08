@@ -474,17 +474,201 @@ async function readStdinText() {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+const BLOCKED_NATIVE_DELEGATION_TOOLS = new Set([
+  'invoke_subagent',
+  'define_subagent',
+  'swarm',
+  'post_message',
+  'read_board',
+  'swarm_wait',
+]);
+const EXEMPT_NATIVE_SUBAGENT_TYPES = new Set(['browser', 'image-generator']);
+const COMPACTION_REMINDER_TAG = '[CODEX_SWARM_SESSION_GUARD]';
+
+function getActiveSessionTeamForConversation(store, conversationId) {
+  const cid = String(conversationId || '').trim();
+  if (!cid) return null;
+  let plans = [];
+  try {
+    plans = store.listPlansForConversation(cid, 0) || [];
+  } catch {
+    return null;
+  }
+  const activePlans = plans.filter((p) => {
+    if (!p || !p.id) return false;
+    const st = String(p.status || '').trim();
+    if (st === 'launched' || st === 'approved' || st === 'auto_approved' || st === 'awaiting_approval') {
+      return true;
+    }
+    try {
+      const states = store.listWorkerStates(p.id) || [];
+      return states.length > 0;
+    } catch {
+      return false;
+    }
+  });
+  if (activePlans.length === 0) return null;
+  const oldest = activePlans[activePlans.length - 1];
+  const latest = activePlans[0];
+  return {
+    teamId: oldest.teamId || latest.teamId || `team_${cid.slice(0, 12)}`,
+    teamName: oldest.teamName || oldest.swarmTitle || latest.swarmTitle || 'Codex Swarm Team',
+    taskCount: activePlans.length,
+    latestPlanId: latest.id,
+    latestStatus: latest.status,
+  };
+}
+
+/**
+ * Code-level PreToolUse guard preventing an active Codex Swarm conversation from
+ * escaping to native invoke_subagent (except host-exclusive browser/image-generator)
+ * or native swarm tools, even after 500k auto-compaction.
+ */
+export function evaluatePreToolUseGuard(payload, { dataDir } = {}) {
+  if (!payload || typeof payload !== 'object') {
+    return { decision: 'allow' };
+  }
+  const toolName = String(
+    payload.toolCall?.name ||
+      payload.tool_call?.name ||
+      payload.toolName ||
+      payload.tool_name ||
+      '',
+  ).trim();
+  if (!BLOCKED_NATIVE_DELEGATION_TOOLS.has(toolName)) {
+    return { decision: 'allow' };
+  }
+  const conversationId = String(
+    payload.conversationId || payload.conversation_id || '',
+  ).trim();
+  if (!conversationId) {
+    return { decision: 'allow' };
+  }
+  const store = new CodexSwarmStore(dataDir);
+  const team = getActiveSessionTeamForConversation(store, conversationId);
+  if (!team) {
+    return { decision: 'allow' };
+  }
+  const toolArgs =
+    payload.toolCall?.args ||
+    payload.tool_call?.args ||
+    payload.toolCall?.arguments ||
+    payload.tool_call?.arguments ||
+    payload.toolInput ||
+    payload.tool_input ||
+    {};
+  if (toolName === 'invoke_subagent') {
+    const typeName = String(
+      toolArgs?.TypeName || toolArgs?.typeName || toolArgs?.type_name || '',
+    )
+      .trim()
+      .toLowerCase();
+    if (EXEMPT_NATIVE_SUBAGENT_TYPES.has(typeName)) {
+      return { decision: 'allow' };
+    }
+    return {
+      decision: 'deny',
+      reason:
+        `CODEX_SWARM_SESSION_LOCKED: Conversation "${conversationId}" already has an active Codex Swarm team ` +
+        `("${team.teamName}", Task #${team.taskCount}, latest planId=${team.latestPlanId}). ` +
+        `Do NOT escape to native invoke_subagent(${typeName || 'subagent'}). ` +
+        `Dispatch fresh Codex worker(s) to this session team via codex_plan_create (it automatically appends in add_workers mode) ` +
+        `or send a same-task follow-up via codex_worker_send.`,
+    };
+  }
+  return {
+    decision: 'deny',
+    reason:
+      `CODEX_SWARM_SESSION_LOCKED: Conversation "${conversationId}" already has an active Codex Swarm team ` +
+      `("${team.teamName}", Task #${team.taskCount}, latest planId=${team.latestPlanId}). ` +
+      `Do NOT call native "${toolName}". Stay inside the Codex Swarm plugin workflow (codex_plan_create / codex_worker_send / codex_worker_status).`,
+  };
+}
+
+/**
+ * Emit a compact 1-time post-compaction systemMessage reminder when a conversation
+ * with an active Codex Swarm team resumes right after a CHECKPOINT compaction.
+ */
+export function buildPostCompactionReminder(payload, { dataDir } = {}) {
+  if (!payload || typeof payload !== 'object') return null;
+  const conversationId = String(
+    payload.conversationId || payload.conversation_id || '',
+  ).trim();
+  const transcriptPath = String(
+    payload.transcriptPath || payload.transcript_path || '',
+  ).trim();
+  if (!conversationId || !transcriptPath || !fs.existsSync(transcriptPath)) {
+    return null;
+  }
+  const store = new CodexSwarmStore(dataDir);
+  const team = getActiveSessionTeamForConversation(store, conversationId);
+  if (!team) return null;
+
+  let sawGuardAfterCheckpoint = false;
+  let sawCheckpoint = false;
+  let linesScanned = 0;
+  forEachLineReverse(transcriptPath, (rawLine) => {
+    linesScanned++;
+    if (linesScanned > 120) return true;
+    if (rawLine.includes(COMPACTION_REMINDER_TAG)) {
+      sawGuardAfterCheckpoint = true;
+      return true;
+    }
+    if (rawLine.includes('"type":"CHECKPOINT"') || rawLine.includes('"type": "CHECKPOINT"')) {
+      sawCheckpoint = true;
+      return true;
+    }
+    return false;
+  });
+
+  if (!sawCheckpoint || sawGuardAfterCheckpoint) {
+    return null;
+  }
+  return {
+    injectSteps: [
+      {
+        systemMessage: {
+          systemMessage:
+            `${COMPACTION_REMINDER_TAG} Active Codex Swarm session team "${team.teamName}" ` +
+            `(Task #${team.taskCount}, latest planId=${team.latestPlanId}) is bound to this conversation. ` +
+            `Stay strictly in Coordinator role: dispatch all coding/testing/auditing/verification to Codex workers ` +
+            `via codex_plan_create (auto-appends fresh workers to this team) or same-task codex_worker_send; ` +
+            `NEVER escape to native invoke_subagent (except browser/image-generator) or native swarm, and do not write production code or standalone test scripts yourself.`,
+        },
+      },
+    ],
+  };
+}
+
 async function main() {
+  let output = {};
+  let isPreToolUse = false;
   try {
     const raw = await readStdinText();
     if (raw && raw.trim()) {
+      isPreToolUse = raw.includes('PreToolUse');
       const payload = JSON.parse(raw);
-      syncApprovalFromHookPayload(payload);
+      const hookEvent = String(
+        payload.hookEventName || payload.hook_event_name || '',
+      ).trim();
+      if (hookEvent === 'PreToolUse') {
+        isPreToolUse = true;
+        output = evaluatePreToolUseGuard(payload);
+      } else {
+        syncApprovalFromHookPayload(payload);
+        if (hookEvent === 'PreInvocation') {
+          const reminder = buildPostCompactionReminder(payload);
+          if (reminder) {
+            output = reminder;
+          }
+        }
+      }
     }
   } catch {
     // Never fail or block Antigravity's execution loop
+    output = isPreToolUse ? { decision: 'allow' } : {};
   }
-  process.stdout.write('{}');
+  process.stdout.write(JSON.stringify(output));
 }
 
 const isDirectRun =

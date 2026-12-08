@@ -5,7 +5,7 @@ import { resolveNativeCodexBinary } from './codex-runner.mjs';
 import { getDefaultCodexHome } from './models.mjs';
 
 const DEFAULT_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
-const LIVE_RPC_TIMEOUT_MS = 5000;
+const LIVE_RPC_TIMEOUT_MS = 15_000; // Windows codex app-server cold-start + proxy TLS routinely takes 5–7s
 
 function readJsonSafe(filePath, fallback = null) {
   try {
@@ -603,11 +603,16 @@ export function queryLiveCodexAppServer({
     let accountError = null;
     let gotRateLimits = false;
     let gotAccount = false;
+    let accountGraceTimer = null;
 
     const finish = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (accountGraceTimer) {
+        clearTimeout(accountGraceTimer);
+        accountGraceTimer = null;
+      }
       try {
         child.kill();
       } catch {
@@ -617,6 +622,25 @@ export function queryLiveCodexAppServer({
     };
 
     const timer = setTimeout(() => {
+      if (rateLimitsRes || accountRes) {
+        finish({
+          ok: true,
+          rateLimits: rateLimitsRes,
+          account: accountRes,
+          rateLimitsError: rateLimitsRes
+            ? null
+            : rateLimitsError || 'account/rateLimits/read timed out',
+          accountError: rateLimitsRes
+            ? null
+            : accountRes
+              ? null
+              : accountError || 'account/read timed out',
+          error: rateLimitsRes
+            ? null
+            : rateLimitsError || 'account/rateLimits/read timed out',
+        });
+        return;
+      }
       finish({ ok: false, error: 'codex app-server timed out' });
     }, timeoutMs);
     if (typeof timer.unref === 'function') timer.unref();
@@ -683,6 +707,21 @@ export function queryLiveCodexAppServer({
             rateLimitsRes = msg.result ?? null;
             if (!rateLimitsRes) {
               rateLimitsError = 'Empty rateLimits RPC result';
+            } else if (!gotAccount && !accountGraceTimer) {
+              // Live quota already arrived; wait briefly for optional account/read so slow metadata never stalls quota refresh.
+              accountGraceTimer = setTimeout(() => {
+                finish({
+                  ok: true,
+                  rateLimits: rateLimitsRes,
+                  account: accountRes,
+                  rateLimitsError: null,
+                  accountError: null,
+                  error: null,
+                });
+              }, 2000);
+              if (typeof accountGraceTimer.unref === 'function') {
+                accountGraceTimer.unref();
+              }
             }
           }
         } else if (msg.id === 3) {
@@ -724,7 +763,7 @@ export function queryLiveCodexAppServer({
           jsonrpc: '2.0',
           id: 1,
           method: 'initialize',
-          params: { clientInfo: { name: 'codex-swarm', version: '2.7.7' } },
+          params: { clientInfo: { name: 'codex-swarm', version: '2.8.0' } },
         }) + '\n',
       );
     } catch (err) {

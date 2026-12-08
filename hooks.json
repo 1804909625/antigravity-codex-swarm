@@ -19,6 +19,18 @@
         ]
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent|define_subagent|swarm|post_message|read_board|swarm_wait",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node hooks/sync-approval.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PreInvocation": [
       {
         "type": "command",
