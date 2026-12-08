@@ -95,6 +95,7 @@ const state = {
   newerActivePlanNotice: null, // { id, title } | null
   boundConversationId: null,
   lastObservedSidecarCid: null,
+  lastSeenSidecarBootId: null,
   lastSeenSidecarRev: null,
   lastAppliedSidecarRev: null,
   pendingSidecarRev: null,
@@ -110,6 +111,7 @@ const state = {
   contextLoaded: false,
   loadingInitial: true,
   loadError: '',
+  sidecarUnavailable: false,
   dashboard: null,
   followupDrafts: new Map(),
   sendingFollowups: new Set(),
@@ -173,8 +175,6 @@ const graphPhysics = {
   planId: null,
   seedOffset: 0.38,
   nodes: new Map(), // workerName -> { x, y, dragged, ring }
-  stageW: 680,
-  stageH: 460,
   layoutW: 0,
   layoutH: 0,
   hoveredName: null,
@@ -716,7 +716,7 @@ function applySidecarConversationChange(nextCidRaw, { allowNull = true } = {}) {
     state.settingsScope = 'global';
   }
   sidecarRevConsecutive404 = 0;
-  sidecarRevUnsupported = false;
+  sidecarRevSkippedPolls = 0;
   state.switchingContext = true;
   clearTransientMonitorContext({ clearConversation: true });
   if (state.mounted) {
@@ -790,6 +790,7 @@ let sidecarRevController = null;
 let sidecarRevTimer = null;
 let sidecarRevUnsupported = false;
 let sidecarRevConsecutive404 = 0;
+let sidecarRevSkippedPolls = 0;
 let sidecarRevInFlight = false;
 let sidecarStateSyncTimer = null;
 let sidecarLiveStopped = false;
@@ -840,6 +841,10 @@ async function pollSidecarRevOnce() {
   ) {
     return;
   }
+  if (sidecarRevSkippedPolls > 0) {
+    sidecarRevSkippedPolls--;
+    return;
+  }
   sidecarRevInFlight = true;
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   sidecarRevController = controller;
@@ -867,17 +872,10 @@ async function pollSidecarRevOnce() {
       }
       return;
     }
-    // V11 (E2E-5): Require 3 consecutive 404s before disabling /api/rev polling so a single
-    // transient restart/proxy 404 never permanently kills live sync!
+    // The gateway may return 404 throughout a restart. Back off on the existing poll clock.
     if (resp.status === 404) {
-      sidecarRevConsecutive404 += 1;
-      if (sidecarRevConsecutive404 >= 3) {
-        sidecarRevUnsupported = true;
-        if (sidecarRevTimer) {
-          clearInterval(sidecarRevTimer);
-          sidecarRevTimer = null;
-        }
-      }
+      sidecarRevConsecutive404 = Math.min(4, sidecarRevConsecutive404 + 1);
+      sidecarRevSkippedPolls = 2 ** (sidecarRevConsecutive404 - 1) - 1;
       return;
     }
     sidecarRevConsecutive404 = 0;
@@ -889,7 +887,21 @@ async function pollSidecarRevOnce() {
       const txt = await resp.text();
       data = txt ? JSON.parse(txt) : null;
     }
-    if (data && typeof data.rev === 'number') {
+    if (Number.isFinite(data?.rev)) {
+      if (typeof data.bootId === 'string' && data.bootId) {
+        const previousBoot = state.lastSeenSidecarBootId;
+        state.lastSeenSidecarBootId = data.bootId;
+        if (previousBoot !== null && previousBoot !== data.bootId) {
+          // A revision belongs to one process. Supersede even an in-flight old snapshot.
+          state.lastAppliedSidecarRev = null;
+          state.lastSeenSidecarRev = data.rev;
+          state.pendingSidecarRev = data.rev;
+          if (sidecarStateSyncTimer) clearTimeout(sidecarStateSyncTimer);
+          sidecarStateSyncTimer = null;
+          loadState(true);
+          return;
+        }
+      }
       handleSidecarRevAdvance(data.rev, { allowRefresh: true });
     }
   } catch {
@@ -1081,6 +1093,20 @@ async function copyTextToClipboard(text) {
   } catch {
     return false;
   }
+}
+
+function handleMarkdownFileClick(event) {
+  const href = event.target.closest('a.md-link')?.getAttribute('href');
+  if (!href || !/^file:\/\//i.test(href)) return false;
+  event.preventDefault();
+  try {
+    const url = new URL(href);
+    const path = decodeURIComponent(url.pathname).replace(/^\/(?=[a-z]:\/)/i, '');
+    openFileInAuxPaneOrCopy(url.host ? `//${url.host}${path}` : path);
+  } catch {
+    showToast(t(getLocale(), 'toastCopyFailed'), 'warn');
+  }
+  return true;
 }
 
 async function openFileInAuxPaneOrCopy(rawPath, baseDir = '') {
@@ -1512,6 +1538,7 @@ function clearTransientMonitorContext({
   if (clearConversation) {
     state.contextLoaded = false;
     state.loadError = '';
+    state.sidecarUnavailable = false;
     state.overviewHistoryOpen = false;
     state.membersHistoryOpen = false;
   }
@@ -1793,6 +1820,7 @@ function mountShellOnce() {
           <div class="monitor-empty-hint" id="home-empty-hint"></div>
           <div class="monitor-empty-actions">
             <button type="button" id="btn-home-retry" class="dala-pill-cta dala-trans" style="padding:7px 16px;" hidden></button>
+            <button type="button" id="btn-reconnect-sidecar" class="dala-pill-cta dala-trans" style="padding:7px 16px;" hidden></button>
             <button type="button" id="btn-empty-switch-latest" class="dala-pill-cta dala-trans" style="padding:7px 16px;" hidden></button>
             <button type="button" id="btn-empty-settings" class="dala-pill-cta dala-trans" style="padding:7px 16px;"></button>
           </div>
@@ -2126,6 +2154,7 @@ function mountShellOnce() {
   dom.homeEmptyTitle = document.getElementById('home-empty-title');
   dom.homeEmptyHint = document.getElementById('home-empty-hint');
   dom.btnHomeRetry = document.getElementById('btn-home-retry');
+  dom.btnReconnectSidecar = document.getElementById('btn-reconnect-sidecar');
   dom.btnEmptySwitchLatest = document.getElementById('btn-empty-switch-latest');
   dom.btnEmptySettings = document.getElementById('btn-empty-settings');
   dom.homeBoard = document.getElementById('home-board');
@@ -2276,6 +2305,7 @@ function bindEventsOnce() {
     patchMonitorViews();
     loadState(false);
   });
+  dom.btnReconnectSidecar.addEventListener('click', () => loadState(false));
   dom.btnEmptySwitchLatest.addEventListener('click', () => {
     const targetPlanId = String(dom.btnEmptySwitchLatest.dataset.targetPlanId || '').trim();
     if (!targetPlanId) return;
@@ -2606,6 +2636,7 @@ function bindEventsOnce() {
 
   // Feed stream delegated clicks (step cards, copy, accordions, open single, open file, raw row)
   dom.boardStream.addEventListener('click', (e) => {
+    if (handleMarkdownFileClick(e)) return;
     const copyCmdBtn = e.target.closest('button[data-copy-step-cmd]');
     if (copyCmdBtn) {
       e.stopPropagation();
@@ -2757,6 +2788,7 @@ function bindEventsOnce() {
     }
   };
   dom.paneMembers.addEventListener('click', (e) => {
+    if (handleMarkdownFileClick(e)) return;
     const toggleHistPanelBtn = e.target.closest('button[data-toggle-hist-panel]');
     if (toggleHistPanelBtn) {
       e.stopPropagation();
@@ -3538,6 +3570,11 @@ function getLatestCreationTurnId(convPlans) {
     : convPlans[0]?.id || null;
 }
 
+function isSideConversationPlan(plan) {
+  const boundConversationId = state.boundConversationId || state.dashboard?.boundConversationId;
+  return Boolean(plan.parentConversationId && boundConversationId && plan.conversationId !== boundConversationId);
+}
+
 function patchConvPlanPicker() {
   if (!state.mounted || !state.dashboard) return;
   const loc = getLocale();
@@ -3581,7 +3618,7 @@ function patchConvPlanPicker() {
     .map((p) => {
       const st = resolveConvStatus(p);
       const memInfo = resolvePlanMemoryBadge(p, st, activePlan, workerStates);
-      return `${p.id}|${turnById.get(p.id)}|${st}|${memInfo.kind}:${memInfo.resumableCount}/${memInfo.totalCount}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.stoppingCount || 0}|${p.swarmTitle || p.goal || p.id}|${p.updatedAt || p.createdAt || ''}|${loc}`;
+      return `${p.id}|${isSideConversationPlan(p)}|${turnById.get(p.id)}|${st}|${memInfo.kind}:${memInfo.resumableCount}/${memInfo.totalCount}|${p.completedCount}/${p.workerCount}|${p.runningCount}|${p.stoppingCount || 0}|${p.swarmTitle || p.goal || p.id}|${p.updatedAt || p.createdAt || ''}|${loc}`;
     })
     .join(';;');
 
@@ -3600,6 +3637,7 @@ function patchConvPlanPicker() {
         memInfo.kind === 'archived' ? ` · ${t(loc, 'convMemoryArchived')}` : '';
       const timeStr = formatPlanTimeShort(p.updatedAt || p.createdAt);
       opt.textContent = `${turnPrefix} · [${stTxt}] ${p.swarmTitle || p.goal || p.id} (${p.completedCount || 0}/${p.workerCount || 0})${memSuffix}${timeStr ? ` · ${timeStr}` : ''}`;
+      if (isSideConversationPlan(p)) opt.append(` · ${t(loc, 'btwSideBadge')}`);
       frag.appendChild(opt);
     });
     dom.convPlanSelect.replaceChildren(frag);
@@ -3852,11 +3890,12 @@ function patchHomeHeader() {
 function patchMonitorViews() {
   if (!state.mounted) return;
   const loc = getLocale();
+  dom.btnReconnectSidecar.hidden = !state.sidecarUnavailable;
 
   // Strict empty/error state priority:
   // 1. Loading -> 2. Load Error (with #btn-home-retry) -> 3. Pinned Plan Reclaimed/Missing
   // -> 4. Unbound -> 5. Truly Empty -> 6. Active Plan
-  if (!state.dashboard || (!state.contextLoaded && state.loadError)) {
+  if (state.sidecarUnavailable || !state.dashboard || (!state.contextLoaded && state.loadError)) {
     patchHomeHeader();
     dom.convPlanBar.hidden = true;
     if (dom.newActivePlanBanner) dom.newActivePlanBanner.hidden = true;
@@ -3868,8 +3907,11 @@ function patchMonitorViews() {
     dom.btnEmptySwitchLatest.dataset.targetPlanId = '';
     if (state.loadError) {
       dom.homeEmptyTitle.textContent = t(loc, 'homeLoadErrorTitle');
-      dom.homeEmptyHint.textContent = t(loc, 'homeLoadErrorHint', { error: state.loadError });
-      dom.btnHomeRetry.hidden = false;
+      dom.homeEmptyHint.textContent = state.sidecarUnavailable
+        ? t(loc, 'sidecarReconnectHint')
+        : t(loc, 'homeLoadErrorHint', { error: state.loadError });
+      dom.btnReconnectSidecar.textContent = t(loc, 'sidecarReconnectBtn');
+      dom.btnHomeRetry.hidden = state.sidecarUnavailable;
       dom.btnHomeRetry.textContent = t(loc, 'cardRetryBtn');
       dom.btnEmptySettings.hidden = true;
     } else {
@@ -4113,6 +4155,12 @@ function patchOverviewSubView(plan, workerStates) {
     : [];
 
   dom.overviewGoalText.textContent = plan.goal || plan.swarmTitle || t(loc, 'goalCardEmpty');
+  if (isSideConversationPlan(plan)) {
+    const badge = document.createElement('span');
+    badge.className = 'btw-side-badge';
+    badge.textContent = t(loc, 'btwSideBadge');
+    dom.overviewGoalText.append(' ', badge);
+  }
 
   const activeRunning = Math.max(0, m.running - m.stopping);
   const summaryStatus = planSummaryStatus(plan, m);
@@ -5196,7 +5244,7 @@ function patchFeedStreamOnly(animateBody = false, opts = {}) {
               return `
                 <div class="raw-log-row dala-trans${exp ? ' is-expanded' : ''}" data-raw-key="${escapeHtml(r.key)}" role="button" tabindex="0" aria-expanded="${exp ? 'true' : 'false'}">
                   <span class="tiny" style="flex-shrink:0;">${escapeHtml(formatShortTime(r.ts))}</span>
-                  ${isAll ? `<span style="display:inline-flex;align-items:center;gap:5px;color:var(--fg);font-weight:500;flex-shrink:0;"><span class="raw-worker-dot" style="background:${av.color};" aria-hidden="true"></span>@${escapeHtml(r.workerName)}</span>` : ''}
+                  ${isAll ? `<span class="raw-log-worker" title="@${escapeHtml(r.workerName)}"><span class="raw-worker-dot" style="background:${av.color};" aria-hidden="true"></span>@${escapeHtml(r.workerName)}</span>` : ''}
                   <span class="raw-log-text">${escapeHtml(r.text)}</span>
                   <span style="color:${badgeColor};flex-shrink:0;">${escapeHtml(r.badge)}</span>
                 </div>
@@ -5570,120 +5618,81 @@ function computeOrganicPositions(plan, workerStates, W, H, reseed = false, prese
   const cx = W / 2;
   const cy = H / 2;
 
-  const prevNodes = preserveDragged ? new Map(graphPhysics.nodes) : new Map();
-  const running = workers.filter(
-    (w) => getGraphWorkerRing(plan, workerStates.find((x) => x.workerName === w.name)) === 'inner',
-  );
-  const others = workers.filter(
-    (w) => getGraphWorkerRing(plan, workerStates.find((x) => x.workerName === w.name)) !== 'inner',
-  );
-
-  const raw = new Map();
-  const pinnedNames = new Set();
-  const isVeryNarrow = W < 380;
-  const isNarrow = W < 520;
-  const minGap = isVeryNarrow ? 72 : isNarrow ? 84 : 112;
-  const padX = isVeryNarrow ? 48 : isNarrow ? 58 : 84;
-  const padY = 56;
-  const centerMinDist = isVeryNarrow ? 76 : isNarrow ? 90 : 116;
-
-  const innerRx = Math.min(W * (isVeryNarrow ? 0.28 : 0.25), isVeryNarrow ? 110 : 195);
-  const innerRy = Math.min(H * 0.27, 130);
-  running.forEach((w, idx) => {
-    const prev = prevNodes.get(w.name);
-    if (preserveDragged && prev?.dragged) {
-      raw.set(w.name, {
-        x: Math.max(padX, Math.min(W - padX, prev.x)),
-        y: Math.max(padY, Math.min(H - padY, prev.y)),
-      });
-      pinnedNames.add(w.name);
-      return;
-    }
-    const a = graphPhysics.seedOffset + idx * ((Math.PI * 2) / Math.max(running.length, 1)) + 0.35;
-    const jitterR = 0.92 + ((idx * 37) % 17) / 100;
-    raw.set(w.name, {
-      x: cx + Math.cos(a) * innerRx * jitterR,
-      y: cy + Math.sin(a) * innerRy * jitterR,
+  const previous = new Map(graphPhysics.nodes);
+  const boxes = new Map();
+  for (const el of dom.graphStage.querySelectorAll('.hive-node')) {
+    boxes.set(el.dataset.hiveNode ?? null, {
+      halfW: Math.ceil(el.offsetWidth / 2),
+      halfH: Math.ceil(el.offsetHeight / 2),
     });
-  });
-
-  const outerRx = Math.min(W * (isVeryNarrow ? 0.36 : 0.40), isVeryNarrow ? 132 : 325);
-  const outerRy = Math.min(H * 0.39, 185);
-  others.forEach((w, idx) => {
-    const prev = prevNodes.get(w.name);
-    if (preserveDragged && prev?.dragged) {
-      raw.set(w.name, {
-        x: Math.max(padX, Math.min(W - padX, prev.x)),
-        y: Math.max(padY, Math.min(H - padY, prev.y)),
-      });
-      pinnedNames.add(w.name);
-      return;
-    }
-    const a = graphPhysics.seedOffset + 0.85 + idx * ((Math.PI * 2) / Math.max(others.length, 1));
-    const jitterR = 0.88 + ((idx * 53) % 21) / 100;
-    raw.set(w.name, {
-      x: cx + Math.cos(a) * outerRx * jitterR,
-      y: cy + Math.sin(a) * outerRy * jitterR,
+  }
+  const placed = [{ ...boxes.get(null), x: cx, y: cy }];
+  const rings = { inner: [], outer: [] };
+  const targets = [];
+  for (const w of workers) {
+    const ring = getGraphWorkerRing(plan, workerStates.find((st) => st.workerName === w.name));
+    const node = { name: w.name, ring, ...boxes.get(w.name) };
+    rings[ring].push(node);
+    targets.push(node);
+  }
+  for (const [ring, members] of Object.entries(rings)) {
+    const inner = ring === 'inner';
+    const rx = inner ? Math.min(W * 0.25, 195) : Math.min(W * 0.40, 325);
+    const ry = inner ? Math.min(H * 0.27, 130) : Math.min(H * 0.39, 185);
+    members.forEach((node, i) => {
+      const prev = previous.get(node.name);
+      node.dragged = Boolean(preserveDragged && prev?.dragged);
+      const angle = graphPhysics.seedOffset + (inner ? 0.35 : 0.85) + i * 2 * Math.PI / members.length;
+      node.x = Math.round(node.dragged ? prev.x : cx + Math.cos(angle) * rx);
+      node.y = Math.round(node.dragged ? prev.y - graphPhysics.layoutH / 2 + cy : cy + Math.sin(angle) * ry);
     });
-  });
-
-  // 42-step spring-repulsion so NO two nodes or pills collide
-  const names = workers.map((w) => w.name);
-
-  for (let iter = 0; iter < 42; iter++) {
-    for (let i = 0; i < names.length; i++) {
-      const nameA = names[i];
-      const a = raw.get(nameA);
-      const aPinned = pinnedNames.has(nameA);
-      if (!aPinned) {
-        const dcx = a.x - cx;
-        const dcy = a.y - cy;
-        const dc = Math.hypot(dcx, dcy) || 1;
-        if (dc < centerMinDist) {
-          const push = (centerMinDist - dc) * 0.28;
-          a.x += (dcx / dc) * push;
-          a.y += (dcy / dc) * push;
-        }
-      }
-      for (let j = i + 1; j < names.length; j++) {
-        const nameB = names[j];
-        const b = raw.get(nameB);
-        const bPinned = pinnedNames.has(nameB);
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const d = Math.hypot(dx, dy) || 1;
-        if (d < minGap) {
-          const push = (minGap - d) * 0.26;
-          const ux = dx / d;
-          const uy = dy / d;
-          if (!aPinned) {
-            a.x -= ux * push;
-            a.y -= uy * push;
-          }
-          if (!bPinned) {
-            b.x += ux * push;
-            b.y += uy * push;
-          }
-        }
-      }
-      a.x = Math.max(padX, Math.min(W - padX, a.x));
-      a.y = Math.max(padY, Math.min(H - padY, a.y));
-    }
   }
 
+  // Keep ring targets when clear. Otherwise the nearest free center lies on
+  // a horizontal or vertical edge of a previously placed node's clearance box.
+  targets.sort((a, b) => Number(b.dragged) - Number(a.dragged));
+  for (const node of targets) {
+    const padX = Math.ceil(Math.max(Math.min(W * 0.24, 72), node.halfW + 8));
+    const padY = node.halfH + 8;
+    const clampX = (x) => Math.max(padX, Math.min(W - padX, x));
+    const minDx = (other) => node.halfW + other.halfW + 8;
+    const minDy = (other) => node.halfH + other.halfH + 8;
+    const xs = [clampX(node.x)];
+    for (const other of placed) {
+      xs.push(clampX(other.x - minDx(other)), clampX(other.x + minDx(other)));
+    }
+
+    let best = null;
+    for (const x of xs) {
+      const blockers = placed.filter((other) => Math.abs(x - other.x) < minDx(other));
+      const ys = [Math.max(padY, Math.min(H - padY, node.y))];
+      for (const other of blockers) ys.push(other.y - minDy(other), other.y + minDy(other));
+      for (const y of ys) {
+        if (blockers.some((other) => Math.abs(y - other.y) < minDy(other))) continue;
+        const overflow = Math.max(0, padY - y, y + padY - H);
+        const distance = Math.hypot(x - node.x, y - node.y);
+        if (!best || overflow < best.overflow || (overflow === best.overflow && distance < best.distance)) {
+          best = { x, y, overflow, distance };
+        }
+      }
+    }
+    node.x = best.x;
+    node.y = best.y;
+    placed.push(node);
+  }
+
+  // If all free rectangles fell outside the original height, extend both
+  // ends equally to keep the coordinator in the middle and every pill visible.
+  const height = Math.ceil(Math.max(H, ...placed.map((p) => 2 * (Math.abs(p.y - cy) + p.halfH + 8))));
+  const shift = (height - H) / 2;
   graphPhysics.nodes.clear();
-  for (const w of workers) {
-    const p = raw.get(w.name) || { x: cx, y: cy };
-    const ring = getGraphWorkerRing(plan, workerStates.find((x) => x.workerName === w.name));
-    graphPhysics.nodes.set(w.name, {
-      x: p.x,
-      y: p.y,
-      dragged: pinnedNames.has(w.name),
-      ring,
-    });
+  for (const node of targets) {
+    node.y += shift;
+    graphPhysics.nodes.set(node.name, node);
   }
   graphPhysics.layoutW = W;
-  graphPhysics.layoutH = H;
+  graphPhysics.layoutH = height;
+  return height;
 }
 
 function positionGraphTooltip(nodeEl, stageEl, stageW, stageH) {
@@ -5742,29 +5751,14 @@ function patchGraphSubView(forceRelayout = false) {
     }
   }
 
-  const rect = dom.graphStage.getBoundingClientRect();
-  const W = Math.max(260, Math.round(rect.width || graphPhysics.stageW || 640));
-  const H = Math.max(380, Math.round(rect.height || 460));
+  const W = dom.graphStage.clientWidth;
+  if (!W) return;
+  let H = dom.graphStage.clientHeight;
   const planChanged = graphPhysics.planId !== plan.id;
   const namesChanged =
     graphPhysics.nodes.size !== workers.length ||
     workers.some((w) => !graphPhysics.nodes.has(w.name));
-  const layoutW = graphPhysics.layoutW || 0;
-  const layoutH = graphPhysics.layoutH || 0;
-  const padXCheck = W < 380 ? 44 : W < 520 ? 54 : 72;
-  const padYCheck = 46;
-  const nodeOutOfBounds = workers.some((w) => {
-    const p = graphPhysics.nodes.get(w.name);
-    if (!p) return true;
-    return p.x < padXCheck || p.x > W - padXCheck || p.y < padYCheck || p.y > H - padYCheck;
-  });
-  const widthChanged =
-    !layoutW ||
-    Math.abs(W - layoutW) > 24 ||
-    Math.abs(H - layoutH) > 24 ||
-    (W < 520) !== (layoutW < 520) ||
-    (W < 380) !== (layoutW < 380) ||
-    nodeOutOfBounds;
+  const widthChanged = W !== graphPhysics.layoutW || H !== graphPhysics.layoutH;
   const ringChanged =
     !planChanged &&
     !namesChanged &&
@@ -5796,17 +5790,8 @@ function patchGraphSubView(forceRelayout = false) {
   }
   dom.graphStage.dataset.sig = sig;
   graphPhysics.planId = plan.id;
-  graphPhysics.stageW = W;
-  graphPhysics.stageH = H;
-
-  if (forceRelayout || planChanged || widthChanged) {
-    computeOrganicPositions(plan, workerStates, W, H, forceRelayout, false);
-  } else if (namesChanged || ringChanged) {
-    computeOrganicPositions(plan, workerStates, W, H, false, !planChanged);
-  }
-
   const cx = W / 2;
-  const cy = H / 2;
+  let cy = H / 2;
   const m = collectPlanMetrics(plan, workerStates);
 
   const renderGraphEdges = () => {
@@ -5878,6 +5863,40 @@ function patchGraphSubView(forceRelayout = false) {
     return { eff, pos, av, sc, tipBelow, pillBorder, shortName, stLabelText, tooltipHtml };
   };
 
+  function layoutGraph() {
+    const stage = dom.graphStage;
+    const nodeCount = workers.length + 1;
+    stage.style.minHeight = W <= 440 && nodeCount >= 5 ? `${nodeCount * 86}px` : '';
+    const baseH = stage.clientHeight;
+    H = computeOrganicPositions(plan, workerStates, W, baseH, forceRelayout, !forceRelayout && !planChanged);
+    if (H > baseH) stage.style.minHeight = `${H}px`;
+    cy = H / 2;
+    stage.querySelector('.is-hub').style.top = `${cy}px`;
+
+    const ambientTris = [
+      { x: 0.10, y: 0.16, c: 'var(--graph-edge-running, var(--iris))', s: 7, r: 12 },
+      { x: 0.88, y: 0.14, c: 'var(--graph-edge-stopping, var(--saffron))', s: 6, r: 44 },
+      { x: 0.14, y: 0.84, c: 'var(--graph-edge-completed, var(--ok))', s: 7, r: -18 },
+      { x: 0.90, y: 0.82, c: 'var(--graph-edge-running, var(--iris))', s: 6, r: 28 },
+      { x: 0.62, y: 0.10, c: 'var(--iris-text)', s: 5, r: 70 },
+      { x: 0.34, y: 0.90, c: 'var(--graph-edge-stopping, var(--saffron))', s: 5, r: -35 },
+    ]
+      .map((tr) => {
+        const px = (tr.x * W).toFixed(1);
+        const py = (tr.y * H).toFixed(1);
+        return `<polygon points="0,-${tr.s} ${tr.s},${tr.s} -${tr.s},${tr.s}" transform="translate(${px},${py}) rotate(${tr.r})" fill="none" stroke="${tr.c}" stroke-width="1" opacity="0.30" />`;
+      })
+      .join('');
+    const svg = stage.querySelector('#hive-edges-svg');
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.innerHTML = `
+      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.25, 195)}" ry="${Math.min(H * 0.27, 130)}" fill="none" stroke="var(--graph-ring-inner, var(--iris-border))" stroke-width="1" stroke-dasharray="4 6" />
+      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.40, 325)}" ry="${Math.min(H * 0.39, 185)}" fill="none" stroke="var(--graph-ring-outer, var(--border-2))" stroke-width="1" stroke-dasharray="3 8" />
+      ${ambientTris}
+      <g id="hive-edge-group"></g>
+    `;
+  }
+
   const canPatchInPlace =
     !forceRelayout &&
     !planChanged &&
@@ -5904,6 +5923,8 @@ function patchGraphSubView(forceRelayout = false) {
       const hubCount = hubEl.querySelector('[data-hub-count]');
       if (hubCount) hubCount.textContent = `${m.completed}/${m.total}`;
     }
+
+    if (ringChanged) layoutGraph();
 
     const existingNodes = new Map();
     dom.graphStage.querySelectorAll('[data-hive-node]').forEach((el) => {
@@ -5942,29 +5963,9 @@ function patchGraphSubView(forceRelayout = false) {
     document.activeElement?.closest?.('[data-hive-node]')?.dataset?.hiveNode || null;
   graphPhysics.renderedLocale = loc;
 
-  const ambientTris = [
-    { x: 0.10, y: 0.16, c: 'var(--graph-edge-running, var(--iris))', s: 7, r: 12 },
-    { x: 0.88, y: 0.14, c: 'var(--graph-edge-stopping, var(--saffron))', s: 6, r: 44 },
-    { x: 0.14, y: 0.84, c: 'var(--graph-edge-completed, var(--ok))', s: 7, r: -18 },
-    { x: 0.90, y: 0.82, c: 'var(--graph-edge-running, var(--iris))', s: 6, r: 28 },
-    { x: 0.62, y: 0.10, c: 'var(--iris-text)', s: 5, r: 70 },
-    { x: 0.34, y: 0.90, c: 'var(--graph-edge-stopping, var(--saffron))', s: 5, r: -35 },
-  ]
-    .map((tr) => {
-      const px = (tr.x * W).toFixed(1);
-      const py = (tr.y * H).toFixed(1);
-      return `<polygon points="0,-${tr.s} ${tr.s},${tr.s} -${tr.s},${tr.s}" transform="translate(${px},${py}) rotate(${tr.r})" fill="none" stroke="${tr.c}" stroke-width="1" opacity="0.30" />`;
-    })
-    .join('');
-
   const hubRunningKey = m.running > 0 ? 'running' : 'coordinator';
   dom.graphStage.innerHTML = `
-    <svg id="hive-edges-svg" class="hive-edges-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.25, 195)}" ry="${Math.min(H * 0.27, 130)}" fill="none" stroke="var(--graph-ring-inner, var(--iris-border))" stroke-width="1" stroke-dasharray="4 6" />
-      <ellipse cx="${cx}" cy="${cy}" rx="${Math.min(W * 0.40, 325)}" ry="${Math.min(H * 0.39, 185)}" fill="none" stroke="var(--graph-ring-outer, var(--border-2))" stroke-width="1" stroke-dasharray="3 8" />
-      ${ambientTris}
-      <g id="hive-edge-group"></g>
-    </svg>
+    <svg id="hive-edges-svg" class="hive-edges-svg" preserveAspectRatio="none"></svg>
 
     <div class="hive-node is-hub" style="left:${cx}px;top:${cy}px;">
       <div class="hive-halo" data-hub-state="${hubRunningKey}">
@@ -5995,11 +5996,16 @@ function patchGraphSubView(forceRelayout = false) {
       .join('')}
   `;
 
+  layoutGraph();
   renderGraphEdges();
 
   // Steady hover + keyboard activation + clamped tooltip + smooth pointer drag
   dom.graphStage.querySelectorAll('[data-hive-node]').forEach((el) => {
     const name = el.dataset.hiveNode;
+    const pos = graphPhysics.nodes.get(name);
+    el.style.left = `${pos.x.toFixed(1)}px`;
+    el.style.top = `${pos.y.toFixed(1)}px`;
+    el.classList.toggle('tip-below', pos.y < 140);
     positionGraphTooltip(el, dom.graphStage, W, H);
     const onActivateVisual = () => {
       graphPhysics.hoveredName = name;
@@ -6052,8 +6058,21 @@ function patchGraphSubView(forceRelayout = false) {
         const dx = ev.clientX - startClientX;
         const dy = ev.clientY - startClientY;
         if (Math.hypot(dx, dy) > 5) moved = true;
-        phys.x = Math.max(52, Math.min(W - 52, startX + dx));
-        phys.y = Math.max(46, Math.min(H - 46, startY + dy));
+        const padX = Math.ceil(Math.max(Math.min(W * 0.24, 72), phys.halfW + 8));
+        const padY = phys.halfH + 8;
+        const stageHeight = dom.graphStage.clientHeight;
+        const x = Math.max(padX, Math.min(W - padX, startX + dx));
+        const y = Math.max(padY, Math.min(stageHeight - padY, startY + dy));
+        const hub = dom.graphStage.querySelector('.is-hub');
+        const overlaps = (otherX, otherY, halfW, halfH) =>
+          Math.abs(x - otherX) < phys.halfW + halfW + 8 &&
+          Math.abs(y - otherY) < phys.halfH + halfH + 8;
+        if (overlaps(W / 2, stageHeight / 2, hub.offsetWidth / 2, hub.offsetHeight / 2)) return;
+        for (const other of graphPhysics.nodes.values()) {
+          if (other !== phys && overlaps(other.x, other.y, other.halfW, other.halfH)) return;
+        }
+        phys.x = x;
+        phys.y = y;
         phys.dragged = true;
         el.style.left = `${phys.x.toFixed(1)}px`;
         el.style.top = `${phys.y.toFixed(1)}px`;
@@ -7825,6 +7844,7 @@ async function loadState(isSilent = false) {
     state.contextLoaded = true;
     state.loadingInitial = false;
     state.loadError = '';
+    state.sidecarUnavailable = false;
     state.switchingContext = false;
     state.consecutivePollErrors = 0;
     state.sidecarRevRetryErrors = 0;
@@ -7896,7 +7916,9 @@ async function loadState(isSilent = false) {
       state.loadingInitial = false;
       state.switchingContext = false;
       const errMsg = err?.message || String(err);
-      if (!state.dashboard || !state.contextLoaded) {
+      const wasUnavailable = state.sidecarUnavailable;
+      state.sidecarUnavailable = err?.httpStatus === 503 || /\bplugin (?:is )?unavailable\b/i.test(errMsg);
+      if (wasUnavailable || state.sidecarUnavailable || !state.dashboard || !state.contextLoaded) {
         state.loadError = errMsg;
         patchMonitorViews();
       }
@@ -7909,7 +7931,7 @@ async function loadState(isSilent = false) {
         scheduleSmartPoll(retryDelayMs);
       } else if (
         isSidecarRuntime() &&
-        (!state.contextLoaded ||
+        (state.sidecarUnavailable || !state.contextLoaded ||
           (state.pendingSidecarRev !== null &&
             state.pendingSidecarRev !== state.lastAppliedSidecarRev))
       ) {
@@ -7918,7 +7940,7 @@ async function loadState(isSilent = false) {
           10000,
           600 * Math.pow(2, state.sidecarRevRetryErrors - 1),
         );
-      } else if (!state.contextLoaded) {
+      } else if (!state.contextLoaded || state.sidecarUnavailable) {
         state.consecutivePollErrors = Math.min(state.consecutivePollErrors + 1, 5);
         const retryDelayMs = Math.min(10000, 1000 * Math.pow(2, state.consecutivePollErrors - 1));
         if (state.pollTimer) clearTimeout(state.pollTimer);
@@ -7947,7 +7969,7 @@ function onPaneBecameVisible() {
   lastPaneWakeAt = now;
   if (state.isSidecar && sidecarRevConsecutive404 > 0) {
     sidecarRevConsecutive404 = 0;
-    sidecarRevUnsupported = false;
+    sidecarRevSkippedPolls = 0;
   }
   if (state.isSidecar && !sidecarRevUnsupported && !sidecarRevTimer) {
     startSidecarLiveSync();

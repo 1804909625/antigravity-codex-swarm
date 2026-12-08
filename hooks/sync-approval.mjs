@@ -2,10 +2,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CodexSwarmStore } from '../src/store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const REVERSE_SCAN_CHUNK_BYTES = 256 * 1024;
+const HOOK_EVENTS = ['SessionStart', 'PostToolUse', 'PreToolUse', 'PreInvocation'];
 
 /**
  * Normalize an ask_question A1 answer and check exact matches for Codex Swarm approval options.
@@ -364,7 +366,42 @@ export function findLatestAnswerInTranscript(
   return null;
 }
 
-export function syncApprovalFromHookPayload(payload, { dataDir } = {}) {
+function hookEventName(payload, explicitEvent) {
+  const name = explicitEvent || payload?.hookEventName || payload?.hook_event_name || payload?.event;
+  const normalized = String(name || '').trim().toLowerCase();
+  return HOOK_EVENTS.find((event) => event.toLowerCase() === normalized) || '';
+}
+
+function getTranscriptPath(payload, useArtifactDir) {
+  const explicit = String(payload.transcriptPath || payload.transcript_path || '').trim();
+  if (explicit || !useArtifactDir) return explicit;
+  const dir = String(payload.artifactDirectoryPath || payload.artifact_directory_path || '').trim();
+  return dir ? path.join(dir, '.system_generated', 'logs', 'transcript.jsonl') : '';
+}
+
+function recordHookConversation(store, conversationId, payload, isPreInvocation) {
+  const invocationNum = Number(payload.invocationNum ?? payload.invocation_num ?? 0);
+  if (isPreInvocation && invocationNum !== 0) return;
+  const paths = payload.workspacePaths ?? payload.workspace_paths ?? [];
+  const pathList = typeof paths === 'string' ? [paths] : paths;
+  const workspacePaths = Array.isArray(pathList)
+    ? [...new Set(pathList.map((p) => String(p || '').trim()).filter(Boolean))]
+    : [];
+  const cwd = String(payload.cwd || workspacePaths[0] || '').trim();
+  if (isPreInvocation) {
+    const last = store.getLastActiveConversation();
+    if (
+      last?.conversationId === conversationId &&
+      (!cwd || cwd === last.cwd) &&
+      (!workspacePaths.length || isDeepStrictEqual(workspacePaths, last.workspacePaths))
+    ) {
+      return;
+    }
+  }
+  store.recordLastActiveConversation({ conversationId, cwd, workspacePaths });
+}
+
+export function syncApprovalFromHookPayload(payload, { dataDir, event = hookEventName(payload) } = {}) {
   if (!payload || typeof payload !== 'object') {
     return { changed: false, reason: 'empty_payload' };
   }
@@ -377,21 +414,9 @@ export function syncApprovalFromHookPayload(payload, { dataDir } = {}) {
   }
 
   const store = new CodexSwarmStore(dataDir);
-
+  const isPreInvocation = event === 'PreInvocation';
   try {
-    const rawWorkspacePaths =
-      payload.workspacePaths ?? payload.workspace_paths ?? [];
-    const workspacePaths = Array.isArray(rawWorkspacePaths)
-      ? rawWorkspacePaths
-      : typeof rawWorkspacePaths === 'string' && rawWorkspacePaths.trim()
-        ? [rawWorkspacePaths.trim()]
-        : [];
-    const cwd = String(payload.cwd || workspacePaths[0] || '').trim();
-    store.recordLastActiveConversation({
-      conversationId,
-      cwd,
-      workspacePaths,
-    });
+    recordHookConversation(store, conversationId, payload, isPreInvocation);
   } catch {
     // Non-fatal: active conversation tracking must never break approval sync
   }
@@ -401,9 +426,7 @@ export function syncApprovalFromHookPayload(payload, { dataDir } = {}) {
     return { changed: false, reason: 'no_pending_plan' };
   }
 
-  const transcriptPath = String(
-    payload.transcriptPath || payload.transcript_path || '',
-  ).trim();
+  const transcriptPath = getTranscriptPath(payload, isPreInvocation);
   const stepIdx = normalizeStepIndex(payload);
 
   const payloadContext = {
@@ -450,7 +473,7 @@ export function syncApprovalFromHookPayload(payload, { dataDir } = {}) {
     return store.approvePlan(plan.id, {
       decision,
       actor: 'hook',
-      note: `Synced automatically via ${payload.hookEventName || 'hook'}`,
+      note: `Synced automatically via ${event || 'hook'}`,
     });
   });
   if (!updated) {
@@ -477,6 +500,7 @@ async function readStdinText() {
 const BLOCKED_NATIVE_DELEGATION_TOOLS = new Set([
   'invoke_subagent',
   'define_subagent',
+  'run_workflow',
   'swarm',
   'post_message',
   'read_board',
@@ -495,7 +519,7 @@ function getActiveSessionTeamForConversation(store, conversationId) {
     return null;
   }
   const activePlans = plans.filter((p) => {
-    if (!p || !p.id) return false;
+    if (!p?.id || p.conversationId !== cid) return false;
     const st = String(p.status || '').trim();
     if (st === 'launched' || st === 'approved' || st === 'auto_approved') {
       return true;
@@ -555,20 +579,24 @@ export function evaluatePreToolUseGuard(payload, { dataDir } = {}) {
   if (!team) {
     return { decision: 'allow' };
   }
-  const toolArgs =
-    payload.toolCall?.args ||
-    payload.tool_call?.args ||
-    payload.toolCall?.arguments ||
-    payload.tool_call?.arguments ||
-    payload.toolInput ||
-    payload.tool_input ||
-    {};
   if (toolName === 'invoke_subagent') {
-    const typeName = String(
-      toolArgs?.TypeName || toolArgs?.typeName || toolArgs?.type_name || '',
-    )
-      .trim()
-      .toLowerCase();
+    let toolArgs =
+      payload.toolCall?.args ||
+      payload.tool_call?.args ||
+      payload.toolCall?.arguments ||
+      payload.tool_call?.arguments ||
+      payload.toolArgs ||
+      payload.toolInput ||
+      payload.tool_input;
+    if (typeof toolArgs === 'string') {
+      try {
+        toolArgs = JSON.parse(toolArgs);
+      } catch {
+        toolArgs = null;
+      }
+    }
+    const type = toolArgs?.TypeName || toolArgs?.typeName || toolArgs?.type_name;
+    const typeName = typeof type === 'string' ? type.trim().toLowerCase() : '';
     if (EXEMPT_NATIVE_SUBAGENT_TYPES.has(typeName)) {
       return { decision: 'allow' };
     }
@@ -600,9 +628,7 @@ export function buildPostCompactionReminder(payload, { dataDir } = {}) {
   const conversationId = String(
     payload.conversationId || payload.conversation_id || '',
   ).trim();
-  const transcriptPath = String(
-    payload.transcriptPath || payload.transcript_path || '',
-  ).trim();
+  const transcriptPath = getTranscriptPath(payload, true);
   if (!conversationId || !transcriptPath || !fs.existsSync(transcriptPath)) {
     return null;
   }
@@ -639,7 +665,7 @@ export function buildPostCompactionReminder(payload, { dataDir } = {}) {
             `(Task #${team.taskCount}, latest planId=${team.latestPlanId}) is bound to this conversation. ` +
             `Stay strictly in Coordinator role: dispatch all coding/testing/auditing/verification to Codex workers ` +
             `via codex_plan_create (auto-appends fresh workers to this team) or same-task codex_worker_send; ` +
-            `NEVER escape to native invoke_subagent (except browser/image-generator) or native swarm, and do not write production code or standalone test scripts yourself.`,
+            `NEVER escape to native invoke_subagent (except browser/image-generator), swarm, or run_workflow, and do not write production code or standalone test scripts yourself.`,
         },
       },
     ],
@@ -650,19 +676,20 @@ async function main() {
   let output = {};
   let isPreToolUse = false;
   try {
+    const { values } = parseArgs({ options: { event: { type: 'string' } }, strict: false });
     const raw = await readStdinText();
+    isPreToolUse = values.event
+      ? hookEventName(null, values.event) === 'PreToolUse'
+      : raw.includes('PreToolUse');
     if (raw && raw.trim()) {
-      isPreToolUse = raw.includes('PreToolUse');
       const payload = JSON.parse(raw);
-      const hookEvent = String(
-        payload.hookEventName || payload.hook_event_name || '',
-      ).trim();
-      if (hookEvent === 'PreToolUse') {
-        isPreToolUse = true;
+      const event = hookEventName(payload, values.event);
+      isPreToolUse = event === 'PreToolUse';
+      if (isPreToolUse) {
         output = evaluatePreToolUseGuard(payload);
       } else {
-        syncApprovalFromHookPayload(payload);
-        if (hookEvent === 'PreInvocation') {
+        syncApprovalFromHookPayload(payload, { event });
+        if (event === 'PreInvocation') {
           const reminder = buildPostCompactionReminder(payload);
           if (reminder) {
             output = reminder;

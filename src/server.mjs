@@ -9,6 +9,7 @@ import { z } from 'zod';
 import {
   CodexSwarmRunner,
   formatWorkerSummary,
+  inspectGitRepoRoot,
   inspectWorktreeState,
 } from './codex-runner.mjs';
 import { CodexDeviceStatusService } from './codex-status.mjs';
@@ -20,6 +21,7 @@ import {
 } from './models.mjs';
 import { CodexResourceReclaimer, isValidUuid } from './reclaimer.mjs';
 import {
+  READ_ONLY_ROLES,
   normalizeAgentModelEfforts,
   normalizeReclaimTtlHours,
   normalizeSlugList,
@@ -33,6 +35,7 @@ import {
   CONVERSATION_OVERRIDABLE_KEYS,
   inspectWorkerResumability,
   isExecutedMemoryPlan,
+  isPlanInDisplayConversation,
   normalizeConversationId,
   TERMINAL_WORKER_STATUSES,
 } from './store.mjs';
@@ -494,8 +497,9 @@ export function createCodexSwarmServer({
     return { autoWakeAvailable, armed, armError };
   }
 
-  function readStrictEffectiveSettingsOrError(cid) {
+  function readStrictEffectiveSettingsOrError(cid, parentConversationId) {
     try {
+      if (parentConversationId !== undefined) store.setConversationParent(cid, parentConversationId);
       return { ok: true, eff: store.getEffectiveSettings(cid, { strict: true }) };
     } catch (err) {
       const code = err?.code || '';
@@ -586,7 +590,7 @@ export function createCodexSwarmServer({
         };
       }
       const pCid = normalizeConversationId(p.conversationId);
-      if (cid && pCid && pCid !== cid) {
+      if (cid && pCid && !isPlanInDisplayConversation(p, cid)) {
         return {
           activePlan: null,
           boundConversationId: cid,
@@ -595,7 +599,7 @@ export function createCodexSwarmServer({
       }
       return {
         activePlan: p,
-        boundConversationId: pCid || cid || null,
+        boundConversationId: cid || pCid || null,
         requestedPlanMissing: false,
       };
     }
@@ -726,6 +730,7 @@ export function createCodexSwarmServer({
     return {
       id: p.id,
       conversationId: p.conversationId || '',
+      ...(p.parentConversationId ? { parentConversationId: p.parentConversationId } : {}),
       swarmTitle: p.swarmTitle || 'Codex Swarm Task',
       goal: p.goal || '',
       cwd: p.cwd || '',
@@ -929,7 +934,7 @@ export function createCodexSwarmServer({
       if (effectiveCid) {
         const eff = store.getEffectiveSettings(effectiveCid);
         const effectiveAgentPool = resolveAgentAllowedPool(catalog, eff.settings);
-        const allConvPlans = store.listPlansForConversation(effectiveCid, 0);
+        const allConvPlans = store.listPlansForDisplayConversation(effectiveCid, 0);
         const executedRawPlans = allConvPlans.filter((p) =>
           isExecutedMemoryPlan(p, getCachedWorkerStates(p.id)),
         );
@@ -1087,7 +1092,9 @@ export function createCodexSwarmServer({
         typeof store.getLastActiveConversation === 'function'
           ? store.getLastActiveConversation()
           : null;
-      const lastActiveConversationId = lastActive?.conversationId || null;
+      const lastActiveConversationId = lastActive?.conversationId
+        ? store.resolveRootConversationId(lastActive.conversationId)
+        : null;
       return {
         surface: 'aux_pane',
         boundConversationId: null,
@@ -1133,18 +1140,15 @@ export function createCodexSwarmServer({
         )
       : [];
     const convRawPlans = effectiveCid
-      ? store.listPlansForConversation(effectiveCid, 0)
+      ? store.listPlansForDisplayConversation(effectiveCid, 0)
       : [];
     const conversationPlans = effectiveCid
       ? convRawPlans
           .slice(0, 20)
           .map((p) => summarizeRecentPlan(p, getCachedWorkerStates))
       : [];
-    const recentPlans = requestCid
-      ? (requestCid === effectiveCid
-          ? convRawPlans.slice(0, 10)
-          : store.listPlansForConversation(requestCid, 10)
-        ).map((p) => summarizeRecentPlan(p, getCachedWorkerStates))
+    const recentPlans = effectiveCid
+      ? conversationPlans.slice(0, 10)
       : store
           .listPlans(10)
           .map((p) => summarizeRecentPlan(p, getCachedWorkerStates));
@@ -1241,6 +1245,10 @@ export function createCodexSwarmServer({
     },
   );
 
+  const parentConversationIdSchema = z.string().optional().describe(
+    'For a /btw child, supply its parent conversation ID once. Keep conversationId set to the actual child ID.',
+  );
+
   // 1. List local Codex models (single unified group sorted newest-to-oldest)
   server.registerTool(
     'codex_list_models',
@@ -1252,7 +1260,8 @@ export function createCodexSwarmServer({
         conversationId: z
           .string()
           .optional()
-          .describe('Current main conversation ID for conversation-scoped effective settings and prior turn memory'),
+          .describe('Actual current conversation ID for effective settings and prior turn memory'),
+        parentConversationId: parentConversationIdSchema,
         includeHidden: z
           .boolean()
           .optional()
@@ -1261,6 +1270,7 @@ export function createCodexSwarmServer({
     },
     async (args = {}, extra) => {
       const cid = extractConversationId(args, extra);
+      if (args.parentConversationId !== undefined) store.setConversationParent(cid, args.parentConversationId);
       const eff = store.getEffectiveSettings(cid);
       const settings = eff.settings;
       const rawMemory = cid ? store.getConversationMemory(cid, { limit: 5 }) : [];
@@ -1320,9 +1330,11 @@ export function createCodexSwarmServer({
 
       const policyScopeLabel = eff.overrideActive
         ? `conversation override (${cid}; overridden: ${eff.overriddenKeys.join(', ')})`
-        : cid
-          ? `global default (conversation=${cid})`
-          : 'global default';
+        : eff.parentConversationId
+          ? `inherited settings (parent=${eff.parentConversationId})`
+          : cid
+            ? `global default (conversation=${cid})`
+            : 'global default';
 
       const lines = [
         `Local Codex models (client=${catalog.clientVersion || 'unknown'}, visible=${catalog.counts.visible}, hidden=${catalog.counts.hidden}):`,
@@ -1332,7 +1344,7 @@ export function createCodexSwarmServer({
       ];
       if (eff.overrideReadError) {
         lines.push(
-          `Warning: Failed to read conversation settings override (${eff.overrideReadError}); falling back to global display temporarily — plan mutations will fail closed until resolved.`,
+          `Warning: Failed to read conversation settings override (${eff.overrideReadError}). Showing the readable settings. Plan mutations require all settings records to be readable.`,
         );
       }
       if (effectiveAllowed.whitelistFallback) {
@@ -1437,6 +1449,7 @@ export function createCodexSwarmServer({
           overriddenKeys: eff.overriddenKeys,
           overrideReadError: eff.overrideReadError || null,
           conversationId: cid || null,
+          ...(eff.parentConversationId ? { parentConversationId: eff.parentConversationId } : {}),
           conversationMemory,
           effectiveAgentAllowedModels: effectiveAllowed.slugs,
           agentAllowedWhitelistFallback: Boolean(effectiveAllowed.whitelistFallback),
@@ -1588,7 +1601,7 @@ export function createCodexSwarmServer({
             content: [
               {
                 type: 'text',
-                text: `Conversation overrides reset for ${cid}; inheriting global settings: approval=${eff.settings.defaultApprovalMode}, selection=${eff.settings.modelSelectionMode}, codex=${eff.settings.defaultCodexModel} (${eff.settings.defaultCodexEffort}), agentPool=${eff.settings.agentAllowedModels.length ? eff.settings.agentAllowedModels.join(',') : 'all-visible'}, locale=${eff.settings.locale}.`,
+                text: `Conversation overrides reset for ${cid}; inheriting ${eff.parentConversationId ? 'parent' : 'global'} settings: approval=${eff.settings.defaultApprovalMode}, selection=${eff.settings.modelSelectionMode}, codex=${eff.settings.defaultCodexModel} (${eff.settings.defaultCodexEffort}), agentPool=${eff.settings.agentAllowedModels.length ? eff.settings.agentAllowedModels.join(',') : 'all-visible'}, locale=${eff.settings.locale}.`,
               },
             ],
             structuredContent: {
@@ -2015,7 +2028,7 @@ export function createCodexSwarmServer({
     model: z.string().optional().describe('Codex model slug (e.g. gpt-6.2-sol)'),
     reasoningEffort: z.string().optional().describe('Concrete Codex reasoning effort (low/medium/high/xhigh/max/ultra)'),
     serviceTier: z.string().optional().describe('Optional Codex service tier (default/priority/ultrafast)'),
-    workspace: z.enum(['inherit', 'share', 'branch']).optional(),
+    workspace: z.enum(['inherit', 'share', 'branch', '']).nullish(),
     sandbox: z.enum(['read-only', 'workspace-write']).optional(),
     ownedPaths: z.array(z.string()).optional(),
     task: z.string().describe('Detailed self-contained task brief for this worker'),
@@ -2032,14 +2045,15 @@ export function createCodexSwarmServer({
         conversationId: z
           .string()
           .optional()
-          .describe('Current main conversation ID for strict per-conversation isolation'),
+          .describe('Actual current conversation ID for strict per-conversation isolation'),
+        parentConversationId: parentConversationIdSchema,
         swarmTitle: z.string().describe('Short swarm title'),
         goal: z.string().describe('Overall task goal'),
         cwd: z.string().optional().describe('Workspace root path'),
         approvalMode: z
           .enum(['confirm', 'auto'])
           .optional()
-          .describe('Override global defaultApprovalMode for this plan'),
+          .describe('Omit by default to read the latest panel settings. Pass only if the user explicitly specified --auto or --confirm in this turn.'),
         workers: z.array(workerInputSchema).min(1),
       },
       _meta: {
@@ -2048,7 +2062,7 @@ export function createCodexSwarmServer({
     },
     async (args, extra) => {
       const cid = extractConversationId(args, extra);
-      const effRes = readStrictEffectiveSettingsOrError(cid);
+      const effRes = readStrictEffectiveSettingsOrError(cid, args.parentConversationId);
       if (!effRes.ok) {
         return effRes.response;
       }
@@ -2065,10 +2079,33 @@ export function createCodexSwarmServer({
         };
       }
 
-      const approvalMode = args.approvalMode || settings.defaultApprovalMode || 'confirm';
+      let approvalMode = args.approvalMode || settings.defaultApprovalMode;
+      let approvalNote = '';
+      if (cid && args.approvalMode && approvalMode !== settings.defaultApprovalMode && eff.effectiveSettingsUpdatedAt) {
+        // Activity on an older plan can reorder history. Compare the latest creation in the actual conversation.
+        const [prevPlan] = store.listPlansForConversation(cid, 0)
+          .sort((a, b) => compareIsoDescServer(a.createdAt, b.createdAt));
+        if (
+          prevPlan?.approvalMode === approvalMode &&
+          Date.parse(eff.effectiveSettingsUpdatedAt) > Date.parse(prevPlan.createdAt)
+        ) {
+          approvalMode = settings.defaultApprovalMode;
+          approvalNote = settings.locale === 'en'
+            ? `\n\nThe latest panel settings override the previous plan's repeated approvalMode (${args.approvalMode} → ${approvalMode}).`
+            : `\n\n已按最新面板设置覆盖沿用上一计划的旧 approvalMode 参数（${args.approvalMode} → ${approvalMode}）。`;
+        }
+      }
 
+      const planCwd = path.resolve(String(args.cwd || '').trim() || '.');
+      const needsDefaultWriteWorkspace = args.workers.some((draft) =>
+        (draft.workspace == null || draft.workspace === '') &&
+        !READ_ONLY_ROLES.has(String(draft.role || 'coder').trim().toLowerCase()),
+      );
+      const gitRepo = needsDefaultWriteWorkspace ? inspectGitRepoRoot(planCwd) : null;
+      const useDirectWorkspace = gitRepo !== null && !gitRepo.repoRoot;
       const resolved = uniqueWorkers(args.workers, catalog, settings, {
         respectManualOverride: false,
+        defaultWriteWorkspace: useDirectWorkspace ? 'inherit' : 'share',
       });
       if (!resolved.ok) {
         return {
@@ -2093,6 +2130,12 @@ export function createCodexSwarmServer({
       });
 
       const md = formatPlanMarkdownTable(plan);
+      let workspaceNote = '';
+      if (useDirectWorkspace) {
+        workspaceNote = settings.locale === 'en'
+          ? `\n\nGit worktree isolation is unavailable in \`${planCwd}\` (${gitRepo.detail}). Workers with a default write workspace automatically use \`inherit\` and run directly in this directory.`
+          : `\n\n目录 \`${planCwd}\` 无法创建 Git worktree（${gitRepo.detail}）。使用默认工作区的写入角色已自动降级为 \`inherit\`，直接在该目录执行。`;
+      }
       const warningsNote =
         resolved.warnings && resolved.warnings.length > 0
           ? `\n\n> **Warning**: ${resolved.warnings.join(' ')}`
@@ -2107,7 +2150,7 @@ export function createCodexSwarmServer({
             : '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}`, output a concise 1-line launch status with `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` in the SAME turn, and then wait via `codex_swarm_wait{planId}`.';
 
       return {
-        content: [{ type: 'text', text: md + warningsNote + nextStepNote }],
+        content: [{ type: 'text', text: md + approvalNote + workspaceNote + warningsNote + nextStepNote }],
         structuredContent: {
           plan,
           conversationId: plan.conversationId || null,
@@ -2958,23 +3001,33 @@ export function createCodexSwarmServer({
     },
     async (args = {}, extra) => {
       const cid = extractConversationId(args, extra);
-      const { activePlan: plan, requestedPlanMissing } = resolveScopedPlan({
+      const { activePlan: plan, requestedPlanMissing, boundConversationId } = resolveScopedPlan({
         planId: args.planId,
         conversationId: cid,
       });
+      const { settings } = store.getEffectiveSettings(boundConversationId);
+      const effectiveSettings = {
+        approval: settings.defaultApprovalMode,
+        selection: settings.modelSelectionMode,
+        model: settings.defaultCodexModel,
+        effort: settings.defaultCodexEffort,
+        allowedModels: settings.agentAllowedModels,
+      };
+      const settingsSummary = `\n\nEffective settings — approval=${effectiveSettings.approval}, selection=${effectiveSettings.selection}, model=${effectiveSettings.model}, effort=${effectiveSettings.effort}, allowedModels=${effectiveSettings.allowedModels.join(', ') || 'all visible'}.`;
       if (!plan) {
         return {
           content: [
             {
               type: 'text',
-              text: requestedPlanMissing
+              text: (requestedPlanMissing
                 ? `Codex Swarm plan "${args.planId}" not found for this conversation.`
-                : 'No Codex Swarm plan found for this conversation.',
+                : 'No Codex Swarm plan found for this conversation.') + settingsSummary,
             },
           ],
           structuredContent: {
             plan: null,
             workers: [],
+            effectiveSettings,
             requestedPlanMissing: Boolean(requestedPlanMissing),
           },
         };
@@ -3018,12 +3071,13 @@ export function createCodexSwarmServer({
             text: formatWorkersSummaryText(
               `Plan \`${effectivePlan.id}\` (${effectivePlan.swarmTitle}) — status=${effectivePlan.status}`,
               filtered,
-            ),
+            ) + settingsSummary,
           },
         ],
         structuredContent: {
           plan: effectivePlan,
           workers: filtered,
+          effectiveSettings,
           settled,
           autoWakeStatus,
           requestedPlanMissing: false,
@@ -3190,17 +3244,6 @@ export function createCodexSwarmServer({
           args.scope === 'plan' ||
           (args.scope !== 'global' && (isSidecarBridge || Boolean(cid))));
 
-      let effectivePlanId = requestedPlanId;
-      let effectivePlanIds = requestedPlanIds;
-      let effectiveScopedPlanIds = null;
-      if (useConversationScope) {
-        const convPlans = cid ? store.listPlansForConversation(cid, 0) : [];
-        const convIdSet = new Set(convPlans.map((p) => p.id));
-        // V1: Pass conversation scope via scopedPlanIds rather than explicit planIds so
-        // fresh awaiting_approval / unlaunched approved drafts keep their 15-min protection!
-        effectiveScopedPlanIds = [...convIdSet];
-      }
-
       let result;
       try {
         result = await reclaimer.reclaim({
@@ -3215,9 +3258,9 @@ export function createCodexSwarmServer({
           confirmedDirtyTargets: Array.isArray(args.confirmedDirtyTargets)
             ? args.confirmedDirtyTargets
             : null,
-          planId: effectivePlanId,
-          planIds: effectivePlanIds,
-          scopedPlanIds: effectiveScopedPlanIds,
+          planId: requestedPlanId,
+          planIds: requestedPlanIds,
+          conversationId: useConversationScope ? cid : null,
           protectPlanId: args.protectPlanId || null,
           protectedPlanIds,
         });
@@ -3231,7 +3274,7 @@ export function createCodexSwarmServer({
       let reclaimStats;
       if (useConversationScope) {
         reclaimStats = reclaimer.computeStatsForPlans(
-          cid ? store.listPlansForConversation(cid, 0) : [],
+          store.listPlansForDisplayConversation(cid, 0),
           { protectedPlanIds, scope: 'conversation' },
         );
       } else if (usePlanScopeWithoutCid) {

@@ -257,7 +257,7 @@ export function stripMarkdownInline(rawText, maxLen = 160) {
     .replace(/(`{3,}|~{3,})[\s\S]*?\1/g, ' [code] ')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/__([^_]+)__/g, '$1')
+    .replace(doubleUnderscoreStrong, '$1$2')
     .replace(/\*([^*]+)\*/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/^\s{0,3}#{1,6}\s+/gm, '')
@@ -312,11 +312,15 @@ function isSafeLinkHref(escapedUrl) {
   return /^(?:https?:\/\/\S+|mailto:\S+|file:\/\/\/\S+)$/i.test(url);
 }
 
+// A standalone Python constructor has the same delimiters as strong emphasis.
+// Require word boundaries and non-space content at both ends of the span.
+const doubleUnderscoreStrong = /(^|[^_\w])__(?!init__|\s)([^_\n]*?[^_\s])__(?!\w)/g;
+
 function applyInlineEmphasis(str) {
   let out = str;
   out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
   out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-  out = out.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+  out = out.replace(doubleUnderscoreStrong, '$1<strong>$2</strong>');
   out = out.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
   return out;
 }

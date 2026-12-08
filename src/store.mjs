@@ -21,6 +21,14 @@ export function normalizeConversationId(raw) {
   return String(raw).trim();
 }
 
+export function isPlanInDisplayConversation(plan, conversationId) {
+  const cid = normalizeConversationId(conversationId);
+  return Boolean(cid && plan && (
+    normalizeConversationId(plan.conversationId) === cid ||
+    normalizeConversationId(plan.parentConversationId) === cid
+  ));
+}
+
 const TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY']);
 const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
@@ -816,6 +824,16 @@ function maxIso(a, b) {
   return compareIsoDesc(a, b) <= 0 ? a : b;
 }
 
+function findConversationRoot(cid, getParent, visited = new Set()) {
+  while (cid && !visited.has(cid)) {
+    visited.add(cid);
+    const parent = getParent(cid);
+    if (!parent) return cid;
+    cid = parent;
+  }
+  return null;
+}
+
 function compactSummaryText(raw, maxLen = MAX_MEMORY_SUMMARY_CHARS) {
   const clean = String(raw || '').replace(/\s+/g, ' ').trim();
   if (!clean) return '';
@@ -904,6 +922,7 @@ function normalizeMemorySummaryEntry(raw) {
 function normalizeConversationRecord(raw, fallbackCid = '') {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const cid = normalizeConversationId(src.conversationId || fallbackCid);
+  const parentConversationId = normalizeConversationId(src.parentConversationId);
   const rawPlanIds = Array.isArray(src.planIds) ? src.planIds : [];
   const seenPlans = new Set();
   const planIds = [];
@@ -920,8 +939,10 @@ function normalizeConversationRecord(raw, fallbackCid = '') {
     : [];
   return {
     conversationId: cid,
+    ...(parentConversationId ? { parentConversationId } : {}),
     updatedAt:
       typeof src.updatedAt === 'string' && src.updatedAt ? src.updatedAt : null,
+    ...(typeof src.settingsUpdatedAt === 'string' ? { settingsUpdatedAt: src.settingsUpdatedAt } : {}),
     planIds,
     settingsOverride: sanitizeConversationSettingsOverride(src.settingsOverride),
     memorySummary,
@@ -1302,6 +1323,64 @@ export class CodexSwarmStore {
     }
   }
 
+  getConversationParent(conversationId, options) {
+    return this.getConversationRecord(conversationId, options).parentConversationId || null;
+  }
+
+  resolveRootConversationId(conversationId, { strict = false, visited = new Set() } = {}) {
+    return findConversationRoot(
+      normalizeConversationId(conversationId),
+      (cid) => this.getConversationParent(cid, { strict }),
+      visited,
+    );
+  }
+
+  setConversationParent(childCid, parentCid) {
+    const child = normalizeConversationId(childCid);
+    const parent = normalizeConversationId(parentCid);
+    if (!child || !parent) {
+      const err = new Error('Both conversationId and parentConversationId are required.');
+      err.code = 'CONVERSATION_ID_REQUIRED';
+      throw err;
+    }
+    // Serialize edge changes so simultaneous A -> B and B -> A cannot both pass validation.
+    return withFileLock(path.join(this.locksDir, 'conversation-parents.lock'), () => {
+      const root = this.resolveRootConversationId(parent, { strict: true, visited: new Set([child]) });
+      if (!root) {
+        const err = new Error(`Conversation parent cycle linking "${child}" to "${parent}".`);
+        err.code = 'CONVERSATION_PARENT_CYCLE';
+        throw err;
+      }
+      // A former root may already have /btw children, including sessions without a plan.
+      const records = this.#listConversationRecords();
+      const members = [child];
+      for (const record of records.values()) {
+        if (record.parentConversationId === child) members.push(record.conversationId);
+      }
+      for (const cid of members) {
+        this.updateConversationRecord(cid, (record) => {
+          if (record.parentConversationId === root) return false;
+          record.parentConversationId = root;
+        });
+      }
+      // Also repair plans created before the relationship was known. Preserve plan revisions,
+      // activity ordering and reclaim TTL when only the display index changes.
+      for (const plan of this.listPlansForDisplayConversation(child, 0)) {
+        if (plan.parentConversationId === root) continue;
+        this.withPlanLock(plan.id, () => {
+          const current = this.getPlan(plan.id);
+          if (!current) return;
+          const ownerParent = this.getConversationParent(current.conversationId, { strict: true });
+          if (ownerParent && current.parentConversationId !== ownerParent) {
+            current.parentConversationId = ownerParent;
+            writeJsonAtomic(this.planPath(current.id), current);
+          }
+        });
+      }
+      return root;
+    });
+  }
+
   #evictConflictingLegacyFile(filePath, conflictingLegacyRecord, conflictingLegacyCid, targetCid) {
     if (!conflictingLegacyRecord || !conflictingLegacyCid || conflictingLegacyCid === targetCid) {
       return;
@@ -1386,57 +1465,46 @@ export class CodexSwarmStore {
 
   getEffectiveSettings(conversationId, { strict = false } = {}) {
     const globalSettings = this.getSettings();
-    const cid = normalizeConversationId(conversationId);
-    if (!cid) {
-      return {
-        settings: sanitizeSettingsObject(globalSettings),
-        globalSettings,
-        settingsOverride: {},
-        overrideActive: false,
-        overriddenKeys: [],
-        overrideReadError: null,
-      };
-    }
-
-    let record;
+    const records = [];
+    let cid = normalizeConversationId(conversationId);
     let overrideReadError = null;
     try {
-      record = this.readConversationRecordStrict(cid).record;
+      const visited = new Set();
+      while (cid) {
+        if (visited.has(cid)) {
+          const err = new Error(`Conversation settings contain a parent cycle at "${cid}".`);
+          err.code = 'CONVERSATION_CORRUPT';
+          throw err;
+        }
+        visited.add(cid);
+        const { record } = this.readConversationRecordStrict(cid);
+        records.push(record);
+        cid = record.parentConversationId;
+      }
     } catch (err) {
       if (strict) throw err;
-      record = normalizeConversationRecord(null, cid);
-      overrideReadError =
-        err?.message || String(err || 'Failed to read conversation settings');
+      overrideReadError = err?.message || String(err);
     }
 
-    const settingsOverride = sanitizeConversationSettingsOverride(
-      record.settingsOverride,
-    );
+    const settingsOverride = records[0]?.settingsOverride || {};
     const overriddenKeys = CONVERSATION_OVERRIDABLE_KEYS.filter((key) =>
       Object.hasOwn(settingsOverride, key),
     );
-    if (overriddenKeys.length === 0) {
-      return {
-        settings: sanitizeSettingsObject(globalSettings),
-        globalSettings,
-        settingsOverride: {},
-        overrideActive: false,
-        overriddenKeys: [],
-        overrideReadError,
-      };
-    }
     const mergedRaw = { ...globalSettings };
-    for (const key of overriddenKeys) {
-      mergedRaw[key] = settingsOverride[key];
+    let effectiveSettingsUpdatedAt = globalSettings.updatedAt || null;
+    for (let i = records.length - 1; i >= 0; i--) {
+      Object.assign(mergedRaw, records[i].settingsOverride);
+      effectiveSettingsUpdatedAt = maxIso(effectiveSettingsUpdatedAt, records[i].settingsUpdatedAt);
     }
-    const settings = sanitizeSettingsObject(mergedRaw);
     return {
-      settings,
+      settings: sanitizeSettingsObject({ ...mergedRaw, updatedAt: effectiveSettingsUpdatedAt }),
       globalSettings,
       settingsOverride,
-      overrideActive: true,
+      overrideActive: overriddenKeys.length > 0,
       overriddenKeys,
-      overrideReadError: null,
+      overrideReadError,
+      effectiveSettingsUpdatedAt,
+      parentConversationId: records[0]?.parentConversationId || null,
     };
   }
 
@@ -1452,6 +1520,7 @@ export class CodexSwarmStore {
       this.updateConversationRecord(cid, (rec, meta) => {
         if (!meta.exists) return false;
         rec.settingsOverride = {};
+        rec.settingsUpdatedAt = new Date().toISOString();
         return true;
       });
       return this.getEffectiveSettings(cid);
@@ -1476,6 +1545,7 @@ export class CodexSwarmStore {
           ...sanitizeConversationSettingsOverride(rec.settingsOverride),
           ...incoming,
         };
+        rec.settingsUpdatedAt = new Date().toISOString();
         return true;
       });
     }
@@ -1485,7 +1555,7 @@ export class CodexSwarmStore {
 
   #listPlansForConversationInternal(
     conversationId,
-    { strict = true, orderPlanIds = null } = {},
+    { strict = true, orderPlanIds = null, includeChildren = false } = {},
   ) {
     const cid = normalizeConversationId(conversationId);
     if (!cid) return [];
@@ -1527,9 +1597,10 @@ export class CodexSwarmStore {
         continue;
       }
       const p = normalizeLoadedPlan(raw);
-      if (p && normalizeConversationId(p.conversationId) === cid) {
-        plans.push(p);
-      }
+      const matches = includeChildren
+        ? isPlanInDisplayConversation(p, cid)
+        : normalizeConversationId(p?.conversationId) === cid;
+      if (matches) plans.push(p);
     }
     const orderMap = new Map(planIdsOrder.map((id, idx) => [id, idx]));
     plans.sort((a, b) => {
@@ -1562,53 +1633,16 @@ export class CodexSwarmStore {
     return limit > 0 ? plans.slice(0, limit) : plans;
   }
 
-  listAvailableSessions(limit = 20) {
-    const byCid = new Map();
-    const ensureBucket = (cid) => {
-      if (!byCid.has(cid)) {
-        byCid.set(cid, {
-          conversationId: cid,
-          plans: [],
-          record: null,
-        });
-      }
-      return byCid.get(cid);
-    };
+  listPlansForDisplayConversation(conversationId, limit = 0) {
+    const plans = this.#listPlansForConversationInternal(conversationId, {
+      strict: false,
+      includeChildren: true,
+    });
+    return limit > 0 ? plans.slice(0, limit) : plans;
+  }
 
-    let planFiles = [];
-    try {
-      planFiles = fs.readdirSync(this.plansDir).filter((f) => f.endsWith('.json'));
-    } catch (err) {
-      if (!err || err.code !== 'ENOENT') {
-        const readErr = new Error(
-          `Failed to read plans directory "${this.plansDir}": ${err?.message || err}`,
-        );
-        readErr.code = 'PLANS_READ_FAILED';
-        readErr.originalCode = err?.code || null;
-        readErr.cause = err;
-        throw readErr;
-      }
-    }
-    for (const f of planFiles) {
-      let raw;
-      try {
-        raw = readJsonFailClosed(path.join(this.plansDir, f), {
-          missingValue: null,
-          entityName: `plan file "${f}"`,
-          errorCodePrefix: 'PLAN',
-          expectObject: true,
-        });
-      } catch {
-        // Skip unreadable/corrupt plan files in cross-conversation session discovery
-        continue;
-      }
-      const p = normalizeLoadedPlan(raw);
-      if (!p) continue;
-      const cid = normalizeConversationId(p.conversationId);
-      if (!cid) continue;
-      ensureBucket(cid).plans.push(p);
-    }
-
+  #listConversationRecords() {
+    const records = new Map();
     let convFiles = [];
     try {
       convFiles = fs
@@ -1639,16 +1673,68 @@ export class CodexSwarmStore {
       const cid = normalizeConversationId(raw.conversationId);
       if (!cid) continue;
       const canonicalFile = `${sanitizeConversationFileStem(cid)}.json`;
-      const bucket = ensureBucket(cid);
-      if (!bucket.record || f === canonicalFile) {
-        bucket.record = normalizeConversationRecord(raw, cid);
+      if (!records.has(cid) || f === canonicalFile) {
+        records.set(cid, normalizeConversationRecord(raw, cid));
       }
+    }
+    return records;
+  }
+
+  listAvailableSessions(limit = 20) {
+    const records = this.#listConversationRecords();
+    const getParent = (cid) => records.get(cid)?.parentConversationId;
+    const byCid = new Map();
+    const ensureBucket = (cid) => {
+      if (!byCid.has(cid)) {
+        byCid.set(cid, { plans: [], updatedAt: null, overrideActive: false });
+      }
+      return byCid.get(cid);
+    };
+    for (const [cid, record] of records) {
+      const root = findConversationRoot(cid, getParent);
+      if (!root) continue;
+      const bucket = ensureBucket(root);
+      bucket.updatedAt = maxIso(bucket.updatedAt, record.updatedAt);
+      bucket.overrideActive ||= Object.keys(record.settingsOverride).length > 0;
+    }
+
+    let planFiles = [];
+    try {
+      planFiles = fs.readdirSync(this.plansDir).filter((f) => f.endsWith('.json'));
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        const readErr = new Error(
+          `Failed to read plans directory "${this.plansDir}": ${err?.message || err}`,
+        );
+        readErr.code = 'PLANS_READ_FAILED';
+        readErr.originalCode = err?.code || null;
+        readErr.cause = err;
+        throw readErr;
+      }
+    }
+    for (const f of planFiles) {
+      let raw;
+      try {
+        raw = readJsonFailClosed(path.join(this.plansDir, f), {
+          missingValue: null,
+          entityName: `plan file "${f}"`,
+          errorCodePrefix: 'PLAN',
+          expectObject: true,
+        });
+      } catch {
+        // Skip unreadable/corrupt plan files in cross-conversation session discovery
+        continue;
+      }
+      const p = normalizeLoadedPlan(raw);
+      const cid = normalizeConversationId(p?.conversationId);
+      if (!cid) continue;
+      const root = findConversationRoot(getParent(cid) || p.parentConversationId || cid, getParent);
+      if (root) ensureBucket(root).plans.push(p);
     }
 
     const sessions = [];
     for (const [cid, bucket] of byCid.entries()) {
-      const record = bucket.record || this.getConversationRecord(cid);
-      const orderMap = new Map(record.planIds.map((id, idx) => [id, idx]));
+      const orderMap = new Map((records.get(cid)?.planIds || []).map((id, idx) => [id, idx]));
       const plans = bucket.plans;
       plans.sort((a, b) => {
         const timeCmp = compareIsoDesc(
@@ -1662,14 +1748,10 @@ export class CodexSwarmStore {
         return compareIsoDesc(a.createdAt, b.createdAt);
       });
 
-      const override = sanitizeConversationSettingsOverride(record.settingsOverride);
-      const overrideActive = CONVERSATION_OVERRIDABLE_KEYS.some((key) =>
-        Object.hasOwn(override, key),
-      );
-
+      const { overrideActive } = bucket;
       let activeCount = 0;
       let resumableCount = 0;
-      let latestUpdatedAt = record.updatedAt || null;
+      let latestUpdatedAt = bucket.updatedAt;
       const executedPlans = [];
       const activeAwaitingPlans = [];
 
@@ -2100,9 +2182,7 @@ export class CodexSwarmStore {
         priorTeamWorkerCount: 0,
       };
     }
-    const allPlans = this.#listPlansForConversationInternal(cid, {
-      strict: false,
-    });
+    const allPlans = this.listPlansForDisplayConversation(cid, 0);
     const statesCache = new Map();
     const safeListStates = (pid) => {
       if (statesCache.has(pid)) return statesCache.get(pid);
@@ -2161,6 +2241,7 @@ export class CodexSwarmStore {
     workers,
     cwd = '',
     conversationId = '',
+    parentConversationId,
   }) {
     const id = `plan_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const now = new Date().toISOString();
@@ -2168,6 +2249,7 @@ export class CodexSwarmStore {
     const selMode =
       modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
     const cid = normalizeConversationId(conversationId);
+    if (parentConversationId != null) this.setConversationParent(cid, parentConversationId);
     const titleStr = String(swarmTitle || 'Codex Swarm Task').trim();
     const teamInfo = cid
       ? this.getConversationTeamInfo(cid)
@@ -2203,7 +2285,13 @@ export class CodexSwarmStore {
       updatedAt: now,
     };
     const planFilePath = this.planPath(id);
-    writeJsonAtomic(planFilePath, plan);
+    // Pair the parent lookup and the first write with setConversationParent's record lock.
+    // A concurrently linked conversation will either include this plan in backfill or create it linked.
+    if (cid) {
+      withFileLock(`${this.conversationPath(cid)}.lock`, () => this.#writePlanWithParent(plan));
+    } else {
+      writeJsonAtomic(planFilePath, plan);
+    }
     if (cid) {
       try {
         this.setConversationLatestPlan(cid, id);
@@ -2249,6 +2337,12 @@ export class CodexSwarmStore {
     return normalizeLoadedPlan(raw);
   }
 
+  #writePlanWithParent(plan) {
+    const parent = this.getConversationParent(plan.conversationId);
+    if (parent) plan.parentConversationId = parent;
+    writeJsonAtomic(this.planPath(plan.id), plan);
+  }
+
   savePlan(plan) {
     const prevUpdatedAt = typeof plan.updatedAt === 'string' ? plan.updatedAt : '';
     let nextUpdatedAt = new Date().toISOString();
@@ -2259,7 +2353,7 @@ export class CodexSwarmStore {
       }
     }
     plan.updatedAt = nextUpdatedAt;
-    writeJsonAtomic(this.planPath(plan.id), plan);
+    this.withPlanLock(plan.id, () => this.#writePlanWithParent(plan));
     const cid = normalizeConversationId(plan?.conversationId);
     if (cid && plan?.id) {
       try {

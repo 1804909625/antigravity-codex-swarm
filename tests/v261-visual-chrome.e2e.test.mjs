@@ -470,3 +470,186 @@ test('v2.6.1 Chrome Visual/Contrast/Overflow Matrix: 320/420/920 Ã— dark/light Ã
     }
   }
 });
+
+const nestedPath = 'src/very/deep/nested/modules/with_super_long_identifier_name_that_used_to_overflow_320px_panels/handler.mjs';
+const longName = 'release-verifier-' + 'nested-module-'.repeat(5) + 'handler';
+const longCommand = 'node ' + nestedPath + ' --module=' + 'module_'.repeat(64);
+const longOutput = 'RESULT_' + '123456789abcdef0'.repeat(48);
+const columns = ['Module', 'Handler', 'Dependencies', 'Command', 'Output', 'Artifact'];
+const longMarkdown = [
+  '| ' + columns.join(' | ') + ' |',
+  '| ' + columns.map(() => '---').join(' | ') + ' |',
+  '| ' + columns.map(name => name + '_'.repeat(32)).join(' | ') + ' |',
+  '', '```js', 'const identifier = "' + longOutput + '";', '```',
+].join('\n');
+
+function pressureDashboard() {
+  const names = [longName, 'dependency-auditor', 'build-verifier', 'ui-reviewer', 'test-author', 'integrator'];
+  const workers = names.map(name => ({
+    ...activePlanFixture.workers[0], name, task: 'Inspect ' + nestedPath, ownedPaths: [nestedPath],
+  }));
+  const activePlan = { ...activePlanFixture, workers };
+  const cmd = {
+    type: 'item.completed', itemType: 'command_execution', itemId: 'cmd-1',
+    ts: '2026-12-07T04:42:00.000Z', status: 'completed', exitCode: 0,
+    command: longCommand, output: longOutput, text: 'Command done: ' + longCommand + ' (exit 0)',
+  };
+  const workerStates = workers.map(({ name }, i) => ({
+    workerName: name, status: 'completed', changedFiles: i === 0 ? [nestedPath] : [],
+    recentEvents: i === 0 ? [cmd] : [],
+    turns: [{ turnIndex: 1, status: 'completed', ts: cmd.ts, response: i === 0 ? longMarkdown : 'Done.' }],
+  }));
+  const summary = { ...recentPlansFixture[0], workerCount: workers.length, completedCount: workers.length,
+    runningCount: 0, failedCount: 0, workersSummary: workerStates.map(w => ({ name: w.workerName, status: w.status })) };
+  return {
+    surface: 'aux_pane', boundConversationId: activePlan.conversationId, activePlan,
+    conversationPlans: [summary], recentPlans: [summary], workerStates, catalog: modelsCatalog,
+    settings: { locale: 'en' }, effectiveSettings: { locale: 'en' },
+  };
+}
+
+async function assertContainerWidths(frame, selectors, label) {
+  for (const selector of ['html', ...selectors]) {
+    const matches = frame.locator(selector);
+    await matches.first().waitFor({ state: 'visible' });
+    const sizes = await matches.evaluateAll(elements => elements.map(el => ({
+      client: el.clientWidth, scroll: el.scrollWidth,
+    })));
+    for (const { client, scroll } of sizes) {
+      assert.ok(client > 0 && scroll - client <= 1, label + ' ' + selector + ': ' + scroll + '/' + client);
+    }
+  }
+}
+
+async function expandToggle(button) {
+  if (await button.getAttribute('aria-expanded') !== 'true') await button.click();
+  assert.equal(await button.getAttribute('aria-expanded'), 'true');
+}
+
+async function checkPressureFeed(frame, label) {
+  await frame.locator('[data-subview="feed"]').click();
+  const turn = frame.locator('.native-turn').filter({ has: frame.locator('.md-table-wrap') });
+  await expandToggle(turn.locator('[data-toggle-worked]'));
+  await expandToggle(turn.locator('.step-card-cmd [data-toggle-step]'));
+  await turn.locator('.step-card-cmd.is-open .step-cmd-output').waitFor({ state: 'visible' });
+  assert.equal(await turn.locator('.step-cmd-full').textContent(), longCommand);
+  assert.equal(await turn.locator('.step-cmd-output').textContent(), longOutput);
+  assert.equal(await turn.locator('.md-table-wrap th').count(), 6);
+  await assertContainerWidths(frame, ['#board-stream', '.step-card-cmd.is-open'], label);
+
+  for (const selector of ['.md-table-wrap', '.md-body pre']) {
+    const box = await turn.locator(selector).evaluate(el => {
+      const self = el.getBoundingClientRect(), parent = el.parentElement.getBoundingClientRect();
+      return {
+        left: self.left - parent.left, right: parent.right - self.right,
+        overflow: getComputedStyle(el).overflowX, client: el.clientWidth, scroll: el.scrollWidth,
+      };
+    });
+    assert.ok(box.left >= -1 && box.right >= -1, label + ' ' + selector + ' ' + JSON.stringify(box));
+    assert.equal(box.overflow, 'auto', label + ' ' + selector);
+    assert.ok(box.client > 0 && box.scroll >= box.client, label + ' ' + selector);
+    if (selector === '.md-body pre') assert.ok(box.scroll > box.client, label + ' single-line code should scroll');
+  }
+
+}
+
+async function checkRawFeed(frame, width, label) {
+  // Aggregate mode keeps the long author name next to the raw command.
+  await frame.locator('[data-subview="feed"]').click();
+  await frame.locator('#btn-mode-raw').click();
+  const row = frame.locator('.raw-log-row').filter({ hasText: longName }).filter({ hasText: 'node' }).first();
+  await expandToggle(row);
+  await assertContainerWidths(frame, ['#board-stream', '.raw-log-row.is-expanded'], label);
+  const raw = await row.locator('.raw-log-text').evaluate(el => ({
+    width: el.clientWidth, right: el.getBoundingClientRect().right,
+    rowRight: el.closest('.raw-log-row').getBoundingClientRect().right, viewport: document.documentElement.clientWidth,
+  }));
+  assert.ok(raw.right <= Math.min(raw.rowRight, raw.viewport) + 1, label + ' raw log ' + JSON.stringify(raw));
+  if (width === 320) assert.ok(raw.width > 60, label + ' raw text width=' + raw.width);
+}
+
+async function checkGraph(frame, label) {
+  await frame.locator('[data-subview="graph"]').click();
+  await frame.locator('[data-hive-node]').nth(5).waitFor({ state: 'visible' });
+  await frame.evaluate(() => document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+  const { viewport, nodes } = await frame.evaluate(() => {
+    const svg = document.querySelector('#hive-edges-svg');
+    const nodes = [...svg.parentElement.querySelectorAll('.hive-node')].map(node => {
+      const parts = [...node.querySelectorAll('.hive-halo, .hive-node-pill, .hive-node-pill span')];
+      const boxes = parts.map(part => part.getBoundingClientRect());
+      return {
+        name: node.dataset.hiveNode || 'hub', left: Math.min(...boxes.map(b => b.left)),
+        top: Math.min(...boxes.map(b => b.top)), right: Math.max(...boxes.map(b => b.right)),
+        bottom: Math.max(...boxes.map(b => b.bottom)), pillWidth: node.querySelector('.hive-node-pill').clientWidth,
+      };
+    });
+    return { viewport: svg.getBoundingClientRect().toJSON(), nodes };
+  });
+  assert.equal(nodes.length, 7, label + ' six workers and their coordinator');
+  for (const [i, a] of nodes.entries()) {
+    assert.ok(a.pillWidth > 0 && a.left >= viewport.left && a.right <= viewport.right &&
+      a.top >= viewport.top && a.bottom <= viewport.bottom,
+    label + ' clipped ' + JSON.stringify({ a, viewport }));
+    for (const b of nodes.slice(i + 1)) {
+      assert.ok(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top,
+        label + ' overlapping nodes ' + JSON.stringify([a, b]));
+    }
+  }
+  await assertContainerWidths(frame, [], label);
+}
+
+test('Chromium narrow panes with long worker output and six graph nodes', { timeout: 180_000 }, async t => {
+  const browser = await launchTestBrowser();
+  t.after(() => browser.close());
+  const dash = pressureDashboard();
+  for (const width of [300, 320, 360, 420]) {
+    for (const theme of ['dark', 'light']) {
+      const label = width + 'px ' + theme;
+      await t.test(label, async matrix => {
+        const options = { browser, viewport: { width, height: 860 }, theme, locale: 'en' };
+        const host = await openApp({ ...options, htmlPath: appHtmlPath,
+          toolResult: snapshot({ planId: dash.activePlan.id, conversationId: dash.boundConversationId }),
+          onTool: async () => snapshot(dash),
+        });
+        try {
+          const { frame } = host;
+          await frame.locator('#overview-goal-text').getByText(dash.activePlan.goal).waitFor();
+          await injectAuditHelpers(frame);
+          await matrix.test('Overview', async () => {
+            await expandToggle(frame.locator('#btn-toggle-tasks'));
+            await assertContainerWidths(frame, ['.progress-card'], label);
+          });
+          await matrix.test('Feed', () => checkPressureFeed(frame, label));
+          await matrix.test('Raw log', () => checkRawFeed(frame, width, label));
+          await matrix.test('Members', async () => {
+            await frame.locator('[data-subview="workers"]').click();
+            await expandToggle(frame.locator('[data-toggle-member="' + longName + '"]'));
+            await frame.locator('.member-card [data-open-file]').first().waitFor({ state: 'visible' });
+            await assertContainerWidths(frame, ['.member-card'], label);
+          });
+          await matrix.test('Graph', () => checkGraph(frame, label));
+          assert.deepEqual(host.errors, []);
+        } finally {
+          await host.close();
+        }
+
+        await matrix.test('Approval', async () => {
+          const plan = { ...dash.activePlan, approvalMode: 'confirm', status: 'awaiting_approval' };
+          const card = await openApp({ ...options, htmlPath: cardHtmlPath, toolResult: snapshot({ plan }),
+            onTool: async name => name === 'app_get_plan_status' ? snapshot({ status: plan.status, locale: 'en' })
+              : snapshot({ ...dash, surface: 'approval_card', activePlan: plan }),
+          });
+          try {
+            await expandToggle(card.frame.locator('[data-action="toggle-task"]').first());
+            await card.frame.locator('#btn-reject-toggle').click();
+            await card.frame.locator('#btn-reject-submit').waitFor({ state: 'visible' });
+            await assertContainerWidths(card.frame, ['.inline-dialog'], label);
+            assert.deepEqual(card.errors, []);
+          } finally {
+            await card.close();
+          }
+        });
+      });
+    }
+  }
+});

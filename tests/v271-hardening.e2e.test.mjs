@@ -950,7 +950,7 @@ test('v2.7.1 Backend B8/Reclaimer P2/B9 sync-plugin/P2 models, hooks >100KB, 180
 // ============================================================================
 // 5. UX A + UX C (Approval Card) + U3 (Real Chrome)
 // ============================================================================
-test('v2.7.1 UX A/C & U3: SKILL/plan link parity, ui/open-link capability gating, wake retry, workspace/perm badges & dirty/stale poll safety', async (t) => {
+test('v2.7.1 UX A/C & U3: SKILL/plan link parity, panel guidance, wake retry, workspace/perm badges & dirty/stale poll safety', async (t) => {
   // --- UX A: SKILL.md & codex_plan_create / codex_swarm_run link parity ---
   const skillMd = fs.readFileSync(path.join(repoRoot, 'skills', 'codex-swarm', 'SKILL.md'), 'utf8');
   assert.ok(skillMd.includes('[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)'));
@@ -1094,16 +1094,16 @@ test('v2.7.1 UX A/C & U3: SKILL/plan link parity, ui/open-link capability gating
   await new Promise((r) => setTimeout(r, 150));
   assert.equal(await nameInput0.inputValue(), 'reviewer-edited', 'failed save must preserve dirty user edit');
 
-  // Click Approve -> retries save, launches, invokes ui/open-link with sidecar URL, stays locked
+  // Approve retries the save and leaves panel-opening guidance on the locked card.
   await cf.locator('#btn-approve-launch').click();
   await cf.locator('#btn-approve-launch').waitFor({ state: 'detached' });
   assert.equal(currentWorkers[0].name, 'reviewer-edited', 'approve must flush dirty edit before launch');
-  const openLinkReq = hostWithOpenLinks.requests.find((r) => r.method === 'ui/open-link');
-  assert.ok(openLinkReq, 'approval card must invoke ui/open-link when host declares openLinks capability');
-  assert.equal(openLinkReq.params?.url, 'sidecar://codex-swarm/codex_swarm_board/');
+  await cf.locator('.card-footer-bar').filter({ hasText: /右侧.*面板|\[Codex Swarm\]/i }).waitFor();
   // Stale awaiting_approval poll must NOT reopen launched card
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(await cf.locator('#btn-approve-launch').count(), 0, 'launched card must stay locked');
+  const openLinkReq = hostWithOpenLinks.requests.find((r) => r.method === 'ui/open-link');
+  assert.equal(openLinkReq, undefined, 'approval must not send the unsupported Sidecar URL to the host');
 
   // --- UX A (no openLinks capability + wake failure shows #btn-retry-notify) + UX C (en labels) ---
   let wakeAttempts = 0;

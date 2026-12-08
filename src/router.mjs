@@ -514,7 +514,7 @@ export function resolveWorkerDraft(
   const isReadOnlyRole = READ_ONLY_ROLES.has(role);
   const workspace = ['inherit', 'share', 'branch'].includes(draft.workspace)
     ? draft.workspace
-    : isReadOnlyRole
+    : isReadOnlyRole || options.defaultWriteWorkspace === 'inherit'
       ? 'inherit'
       : 'share';
 

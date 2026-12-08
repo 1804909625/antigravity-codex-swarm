@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node hooks/sync-approval.mjs",
+        "command": "node hooks/sync-approval.mjs --event=SessionStart",
         "timeout": 5
       }
     ],
@@ -13,7 +13,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node hooks/sync-approval.mjs",
+            "command": "node hooks/sync-approval.mjs --event=PostToolUse",
             "timeout": 5
           }
         ]
@@ -21,11 +21,11 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "invoke_subagent|define_subagent|swarm|post_message|read_board|swarm_wait",
+        "matcher": "invoke_subagent|define_subagent|run_workflow|swarm|post_message|read_board|swarm_wait",
         "hooks": [
           {
             "type": "command",
-            "command": "node hooks/sync-approval.mjs",
+            "command": "node hooks/sync-approval.mjs --event=PreToolUse",
             "timeout": 5
           }
         ]
@@ -34,7 +34,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node hooks/sync-approval.mjs",
+        "command": "node hooks/sync-approval.mjs --event=PreInvocation",
         "timeout": 5
       }
     ]

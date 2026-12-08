@@ -444,20 +444,32 @@ export function detectGitRepoRoot(cwd) {
   return inspectGitRepoRoot(cwd).repoRoot;
 }
 
-export function detectGitChangedFiles(cwd) {
-  if (!cwd || !fs.existsSync(cwd)) return [];
-  const res = runGit(['status', '--porcelain'], cwd, 5000);
-  if (res.status !== 0 || !res.stdout) return [];
+export function parseGitPorcelainPaths(output) {
   const files = [];
-  for (const rawLine of res.stdout.split(/\r?\n/)) {
-    const line = rawLine.trimEnd();
-    if (!line || line.length < 4) continue;
-    let filePath = line.slice(3).trim();
-    const arrow = filePath.indexOf(' -> ');
-    if (arrow !== -1) filePath = filePath.slice(arrow + 4).trim();
+  const escapes = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' };
+  for (const line of output.split(/\r?\n/)) {
+    if (line.length < 4) continue;
+    let filePath = line.slice(3);
+    if (/[RC]/.test(line.slice(0, 2))) {
+      // A quoted source or target may itself contain the literal separator.
+      const rename = /^(?:"(?:[^"\\]|\\.)*"|[^"].*?) -> (.+)$/.exec(filePath);
+      if (rename) filePath = rename[1];
+    }
+    if (filePath.startsWith('"') && filePath.endsWith('"')) {
+      filePath = filePath.slice(1, -1).replace(/\\([abtnvfr"\\]|[0-7]{3})/g, (_, escape) =>
+        escape.length === 3 ? String.fromCharCode(parseInt(escape, 8)) : escapes[escape] ?? escape,
+      );
+    }
     if (filePath) files.push(filePath);
   }
-  return files.slice(0, 100);
+  return files;
+}
+
+export function detectGitChangedFiles(cwd) {
+  if (!cwd || !fs.existsSync(cwd)) return [];
+  const res = runGit(['-c', 'core.quotepath=false', 'status', '--porcelain'], cwd, 5000);
+  if (res.status !== 0 || !res.stdout) return [];
+  return parseGitPorcelainPaths(res.stdout).slice(0, 100);
 }
 
 function normalizeForPathCompare(p) {

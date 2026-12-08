@@ -15,7 +15,7 @@ metadata:
 
 # Codex Swarm Coordinator (`/codex-swarm`)
 
-You are the coordinator for **`/codex-swarm`**, running directly on OpenAI's official **`@openai/codex-sdk`** (driving the native Rust `codex` binary directly — **NEVER** call Antigravity's native `swarm`, `post_message`, `read_board`, `swarm_wait`, `define_subagent`, or `invoke_subagent` for coding/research/investigation/auditing/verification; only host-exclusive `browser` / `image-generator` subagents are exempted).
+You are the coordinator for **`/codex-swarm`**, running directly on OpenAI's official **`@openai/codex-sdk`**. Delegate coding, research, investigation, auditing, and verification to Codex workers. **NEVER** use Antigravity's native `swarm`, `post_message`, `read_board`, `swarm_wait`, `define_subagent`, `invoke_subagent`, or `run_workflow` for these tasks. Only host-exclusive `browser` and `image-generator` subagents are exempt.
 
 > **Strict isolation**: Only activate this workflow when the user explicitly invoked `/codex-swarm` or explicitly asked to use Codex Swarm. Never interfere with native `/swarm`.
 
@@ -51,10 +51,8 @@ You are the coordinator for **`/codex-swarm`**, running directly on OpenAI's off
    - Top-level `overrideActive` / `overriddenKeys`: indicates when this conversation overrides global policy defaults — always honor `effectiveSettings`!
    - Top-level `effectiveAgentAllowedModels` & `effectiveAgentModelEfforts`: resolved candidate Codex slug whitelist and per-model effort locks when `modelSelectionMode === "agent_auto"`
    - Top-level `conversationMemory`: prior turns in THIS conversation (`planId`, `swarmTitle`, `goal`, `status`, `changedFiles`, and workers with `name`, `role`, `threadId`, `resumable`, `lastSummary`).
-2. **Detect per-invocation overrides in the user's message FIRST**:
-   - `--auto` or explicit auto-approval request -> `approvalMode = "auto"`
-   - `--confirm` or explicit manual review request -> `approvalMode = "confirm"` (always present an approval card via `codex_plan_create` rather than directly resuming prior threads without review!)
-   - Otherwise follow `effectiveSettings.defaultApprovalMode`.
+2. **Use approval flags from the current user turn only.** Pass `approvalMode` to `codex_plan_create` only when the user explicitly writes `--auto` or `--confirm` in this turn. Use the matching value (`"auto"` or `"confirm"`).
+   - By default, omit `approvalMode` on every plan, including later stages and revisions. The server reads the latest panel settings for this conversation when it creates the plan.
 3. **Single Persistent Team Per Conversation — Fresh Workers Per New Task**:
    - Inspect `conversationMemory` before proposing workers so you can carry verified root causes, changed files, and redlines forward into crisp handoff briefs (filtering out noise from prior rounds).
    - **Default to fresh workers for every new task/stage** (matching native Swarm): call `codex_plan_create` — when this conversation already has a team, `codex_plan_create` automatically appends a new task batch in **`add_workers`** mode instead of creating a new team, while keeping earlier tasks' workers collapsed in history (and archived automatically once idle).
@@ -67,7 +65,7 @@ You are the coordinator for **`/codex-swarm`**, running directly on OpenAI's off
 ## Step 2: Emit Inline Roster Card & Hard End-Turn Gate
 
 1. Split the task cleanly into independent, non-colliding Codex workers:
-   - **`workspace: "share"`** (or `"branch"`) + `sandbox: "workspace-write"` for authors editing files (automatically isolated in dedicated Git worktrees `codex-swarm/<planShort>-<workerName>` when `cwd` is a Git repo);
+   - For authors editing files, use `sandbox: "workspace-write"` and omit `workspace` by default. In a Git repository with a commit, authors get dedicated worktrees (`codex-swarm/<planShort>-<workerName>`). In a non-Git directory or a repository without its first commit, the default falls back to `inherit` and authors edit directly in `cwd`.
    - **`workspace: "inherit"`** + `sandbox: "read-only"` for read-only reviewers, auditors, and researchers (runs directly in `cwd`).
 2. Respect `effectiveSettings.modelSelectionMode`:
    - **`global_fixed`**: All Codex workers are server-locked to `effectiveSettings.defaultCodexModel`. If `effectiveSettings.defaultCodexEffort === "auto"`, supply the best concrete `reasoningEffort` for each worker's role/complexity; otherwise the server locks effort too.
@@ -79,14 +77,12 @@ You are the coordinator for **`/codex-swarm`**, running directly on OpenAI's off
      - `xhigh`: complex multi-file implementation, debugging, refactoring, or deep auditing (`complexity: "high"`);
      - `max`: hardest architecture, root-cause debugging, security, or critical verification (`complexity: "critical"`, especially in multi-worker swarms);
      - `ultra` (when supported — *maximum reasoning with automatic internal task delegation*): use when explicitly requested by the user OR when dispatching a **single** Codex worker (`workers.length === 1`) for a `critical` / exceptionally hard end-to-end task; avoid enabling `ultra` across multiple parallel workers simultaneously (prevents nested swarm-inside-swarm delegation and heavy weekly quota burn).
-3. **Branch by `approvalMode`**:
-   - **`confirm` mode (default)**:
-     - Call **ONLY `codex_plan_create`** (`conversationId`, `swarmTitle`, `goal`, `cwd`, `approvalMode: "confirm"`, `workers`).
+3. Call **`codex_plan_create`** with `conversationId`, `swarmTitle`, `goal`, `cwd`, and `workers`. Apply the current-turn flag rule in Step 1. Follow the **returned plan status**.
+   - **`awaiting_approval`**:
      - **DO NOT call `ask_question`, `update_steps`, `codex_plan_approve`, `codex_swarm_run`, or any other tool!**
      - Reply in **1 short sentence** (matching `settings.locale`) telling the user to inspect/edit the inline card above and click **`✓ 同意并启动`** or **`拒绝`** (with optional revision notes), then **END YOUR TURN IMMEDIATELY**.
      - The conversation now rests indefinitely with **zero timeout** and a **server-enforced `APPROVAL_REQUIRED` lock** until the user acts.
-   - **`auto` mode (`approvalMode === "auto"`)**:
-     - Call **`update_steps`** + **`codex_plan_create`** (`approvalMode: "auto"`) together, then proceed immediately to **Step 3B**.
+   - **`approved` in auto mode**: Call **`update_steps`** and proceed immediately to **Step 3B**.
 
 ---
 
@@ -104,14 +100,13 @@ The inline card handles all three outcomes natively (and fallback text replies i
 2. **Rejected WITH Revision Feedback (`拒绝` -> filled feedback -> `按意见修改并重新申请 ↑`)**:
    - The card has already marked the previous plan `revision_requested` and sent you the user's exact revision requirements.
    - Strictly revise the worker roster (count, models, efforts, workspaces, or task briefs) to satisfy every requirement in the user's feedback.
-   - Call **ONLY `codex_plan_create`** (`approvalMode: "confirm"`) to render a brand-new revised inline approval card, output 1 short sentence noting what was adjusted, and **END YOUR TURN IMMEDIATELY** again waiting for approval!
-   - *(Repeat as many revision rounds as the user requests; never launch without explicit approval.)*
+   - Submit the revised roster through `codex_plan_create` using the same current-turn flag rule. If the returned status is `awaiting_approval`, describe the adjustment in one short sentence and end the turn for review. If the server auto-approved the revision, follow Step 3B.
 3. **Pure Rejection WITHOUT Feedback (`拒绝` -> empty input -> `确认拒绝并停止任务`)**:
    - The card marks the plan `cancelled` locally and does NOT wake you up — the task stays completely stopped at zero token cost.
    - If the user manually typed a pure cancellation in chat instead of clicking the card, call `codex_plan_approve{planId, decision: "cancel", actor: "user"}` and stop concisely without launching any worker.
 4. **Fallback — User typed explicit approval or revision directly in chat**:
    - Explicit approval in chat -> call `codex_plan_approve{planId, decision: "approve", actor: "user", launch: true}` (omit `workers` to preserve card edits!) + `update_steps`, output a concise 1-line launch status with `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` in the SAME turn (never jump silently into `codex_swarm_wait` without surfacing the link), then proceed to **Step 4**.
-   - Revision request typed in chat -> call `codex_plan_approve{planId, decision: "revise", actor: "user", note: "<user feedback>"}` + `codex_plan_create` with the revised roster, then **END YOUR TURN IMMEDIATELY**.
+   - Revision request typed in chat -> call `codex_plan_approve{planId, decision: "revise", actor: "user", note: "<user feedback>"}`, then submit the revised roster as in item 2.
 
 ---
 

@@ -19,6 +19,7 @@ export { resolveSharedPluginDataDir };
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_PLUGIN_ROOT = path.resolve(__dirname, '..', '..');
+const bootId = crypto.randomUUID();
 
 const SIDECAR_HEAD_INJECT =
   '<script src="/preload.js"></script><meta name="codex-swarm-surface" content="sidecar-aux-pane">';
@@ -107,7 +108,7 @@ function safeStatSignature(filePath) {
 /**
  * Watches the shared Codex Swarm data directory (root + plans/workers/conversations)
  * using recursive/lazy `fs.watch` + lightweight mtime/size stat fallback, debouncing
- * bursts (~100ms) into a monotonic `{ rev, changedAt, kind }` revision stream.
+ * bursts (~100ms) into a revision stream that is monotonic within each boot.
  */
 export class DataDirWatcher {
   constructor(
@@ -148,6 +149,7 @@ export class DataDirWatcher {
   getState() {
     return {
       rev: this.rev,
+      bootId,
       changedAt: this.changedAt,
       kind: this.kind,
     };
@@ -469,7 +471,7 @@ export function formatPlanAutoWakeMessage(
   plan,
   workerStates = [],
   locale = 'zh-CN',
-  { changedWorkers = [], allSettled = true } = {},
+  { changedWorkers = [], allSettled = true, settings } = {},
 ) {
   const isEn = String(locale || '').toLowerCase().startsWith('en');
   const workers = Array.isArray(plan?.workers) ? plan.workers : [];
@@ -495,6 +497,13 @@ export function formatPlanAutoWakeMessage(
   const changedList = (Array.isArray(changedWorkers) ? changedWorkers : [])
     .filter((c) => c && c.workerName)
     .map((c) => `@${c.workerName} ${formatWorkerStatusLabel(c.status, isEn)}`);
+  const nextStage = isEn
+    ? 'For the next stage, use codex_plan_create to add fresh Codex workers to this team. Never use native invoke_subagent, swarm, or run_workflow for this work or write production code as coordinator.'
+    : '如有下一阶段，请用 codex_plan_create 向当前团队增派新的 Codex Worker。严禁改用原生 invoke_subagent、swarm 或 run_workflow，也严禁主控直接编写生产代码。';
+  const settingsLine = settings
+    ? `${isEn ? 'Current conversation settings' : '当前会话生效设置'} · approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, model=${settings.defaultCodexModel}, effort=${settings.defaultCodexEffort}`
+    : (isEn ? 'Current conversation settings are unavailable.' : '当前会话设置暂不可用。');
+  const footer = `\n${nextStage}\n${settingsLine}`;
 
   if (!allSettled) {
     if (isEn) {
@@ -504,7 +513,7 @@ export function formatPlanAutoWakeMessage(
       if (interrupted > 0) parts.push(`${interrupted} interrupted`);
       parts.push(`${active} still running`);
       const changedText = changedList.length > 0 ? ` | changed: ${changedList.join(', ')}` : '';
-      return `Codex Swarm worker state changed (planId: ${plan.id} | ${title}${changedText} | ${parts.join(', ')}). Call codex_worker_status{planId: "${plan.id}"} now to inspect the update, handle any failure (or retry via codex_worker_send if appropriate), report brief progress to the user, and END YOUR TURN IMMEDIATELY (do NOT loop codex_swarm_wait) — Sidecar will automatically wake you on the next worker state change.`;
+      return `Codex Swarm worker state changed (planId: ${plan.id} | ${title}${changedText} | ${parts.join(', ')}). Call codex_worker_status{planId: "${plan.id}"} now to inspect the update, handle any failure (or retry via codex_worker_send if appropriate), report brief progress to the user, and END YOUR TURN IMMEDIATELY (do NOT loop codex_swarm_wait) — Sidecar will automatically wake you on the next worker state change.${footer}`;
     }
     const parts = [`完成 ${completed}/${total}`];
     if (failed > 0) parts.push(`失败 ${failed}`);
@@ -512,7 +521,7 @@ export function formatPlanAutoWakeMessage(
     if (interrupted > 0) parts.push(`已中断 ${interrupted}`);
     parts.push(`仍有 ${active} 个运行中`);
     const changedText = changedList.length > 0 ? `｜本次变更：${changedList.join('、')}` : '';
-    return `Codex Swarm 子代理状态变更（planId: ${plan.id}｜${title}${changedText}｜进度：${parts.join('，')}）。请调用 codex_worker_status{planId: "${plan.id}"} 检查最新结果，处理异常（如需要可用 codex_worker_send 追问/重试）并向用户简短汇报进度，然后立即结束本轮（禁止循环调用 codex_swarm_wait），等待其余子代理状态变更自动唤醒。`;
+    return `Codex Swarm 子代理状态变更（planId: ${plan.id}｜${title}${changedText}｜进度：${parts.join('，')}）。请调用 codex_worker_status{planId: "${plan.id}"} 检查最新结果，处理异常（如需要可用 codex_worker_send 追问/重试）并向用户简短汇报进度，然后立即结束本轮（禁止循环调用 codex_swarm_wait），等待其余子代理状态变更自动唤醒。${footer}`;
   }
 
   if (isEn) {
@@ -521,14 +530,14 @@ export function formatPlanAutoWakeMessage(
     if (cancelled > 0) parts.push(`${cancelled} stopped`);
     if (interrupted > 0) parts.push(`${interrupted} interrupted`);
     const changedText = changedList.length > 0 ? ` | latest: ${changedList.join(', ')}` : '';
-    return `Codex Swarm plan settled (planId: ${plan.id} | ${title}${changedText} | ${parts.join(', ')}). Call codex_worker_status{planId: "${plan.id}"} now to read all worker outputs, verify/integrate any worktrees, and deliver the final summary.`;
+    return `Codex Swarm plan settled (planId: ${plan.id} | ${title}${changedText} | ${parts.join(', ')}). Call codex_worker_status{planId: "${plan.id}"} now to read all worker outputs, verify/integrate any worktrees, and deliver the final summary.${footer}`;
   }
   const parts = [`完成 ${completed}/${total}`];
   if (failed > 0) parts.push(`失败 ${failed}`);
   if (cancelled > 0) parts.push(`已停止 ${cancelled}`);
   if (interrupted > 0) parts.push(`已中断 ${interrupted}`);
   const changedText = changedList.length > 0 ? `｜本次变更：${changedList.join('、')}` : '';
-  return `Codex Swarm 子代理已全部结束（planId: ${plan.id}｜${title}${changedText}｜汇总：${parts.join('，')}）。请立即调用 codex_worker_status{planId: "${plan.id}"} 读取全部子代理结果，完成验证与 worktree 合并（如有）并向用户汇总交付。`;
+  return `Codex Swarm 子代理已全部结束（planId: ${plan.id}｜${title}${changedText}｜汇总：${parts.join('，')}）。请立即调用 codex_worker_status{planId: "${plan.id}"} 读取全部子代理结果，完成验证与 worktree 合并（如有）并向用户汇总交付。${footer}`;
 }
 
 /**
@@ -712,27 +721,26 @@ export class PlanAutoWakeManager {
     }
   }
 
-  async #resolveProjectId(conversationId) {
-    if (!conversationId || typeof this.getConversationMetadataFn !== 'function') {
-      return '';
-    }
-    if (this.projectIdCache.has(conversationId)) {
-      return this.projectIdCache.get(conversationId) || '';
-    }
-    try {
-      const meta = await this.getConversationMetadataFn(conversationId);
-      const pid = extractProjectIdFromMetadata(meta);
-      if (pid) {
-        this.projectIdCache.set(conversationId, pid);
+  async #resolveProjectId(plan) {
+    if (typeof this.getConversationMetadataFn !== 'function') return '';
+    const ids = [plan.conversationId, plan.parentConversationId].map(normalizeConversationId);
+    for (const cid of new Set(ids)) {
+      if (!cid) continue;
+      if (this.projectIdCache.has(cid)) return this.projectIdCache.get(cid);
+      try {
+        const pid = extractProjectIdFromMetadata(await this.getConversationMetadataFn(cid));
+        if (!pid) continue;
+        this.projectIdCache.set(cid, pid);
         if (this.projectIdCache.size > 64) {
           const oldest = this.projectIdCache.keys().next().value;
           if (oldest) this.projectIdCache.delete(oldest);
         }
+        return pid;
+      } catch {
+        // A /btw conversation can have metadata only on its parent.
       }
-      return pid;
-    } catch {
-      return '';
     }
+    return '';
   }
 
   #isPlanStillArmedForGeneration(plan, expectedGen) {
@@ -978,14 +986,7 @@ export class PlanAutoWakeManager {
           return;
         }
 
-        let locale = 'zh-CN';
-        try {
-          locale = this.store.getEffectiveSettings(cid)?.settings?.locale || 'zh-CN';
-        } catch {
-          // default zh-CN
-        }
-
-        const projectId = await this.#resolveProjectId(cid);
+        const projectId = await this.#resolveProjectId(freshPlan);
         if (this.closed) return;
 
         // Re-verify persisted armed/generation state and recompute live worker delta
@@ -1049,13 +1050,20 @@ export class PlanAutoWakeManager {
           claimedLease = true;
         }
 
+        let settings;
+        try {
+          settings = this.store.getEffectiveSettings(cid, { strict: true }).settings;
+        } catch {
+          // Deliver the wake even when current settings cannot be read.
+        }
         const message = formatPlanAutoWakeMessage(
           preSendPlan,
           delta.allStates,
-          locale,
+          settings?.locale,
           {
             changedWorkers: delta.newlyChanged,
             allSettled: delta.allSettled,
+            settings,
           },
         );
 

@@ -11,7 +11,9 @@ import {
   DEFAULT_LEASE_MS,
   hasWorkerLeaseMetadata,
   isExecutedMemoryPlan,
+  isPlanInDisplayConversation,
   isWorkerLeaseAlive,
+  normalizeConversationId,
 } from './store.mjs';
 
 export { inspectWorktreeState };
@@ -612,6 +614,7 @@ export class CodexResourceReclaimer {
     planId = null,
     planIds = null,
     scopedPlanIds = null,
+    conversationId = null,
     protectPlanId = null,
     protectedPlanIds = [],
   } = {}) {
@@ -745,13 +748,29 @@ export class CodexResourceReclaimer {
         explicitTargetIds.add(id);
       }
     }
-    const scopedIdSet = hasScopedPlanIdsArg
+    let scopedIdSet = hasScopedPlanIdsArg
       ? new Set(
           scopedPlanIds.map((id) => String(id || '').trim()).filter(Boolean),
         )
       : null;
 
     try {
+      const cid = conversationId === null ? null : normalizeConversationId(conversationId);
+      if (cid !== null) {
+        const visibleIds = this.store.listPlansForDisplayConversation(cid, 0).map((plan) => plan.id);
+        scopedIdSet = new Set(scopedIdSet ? visibleIds.filter((id) => scopedIdSet.has(id)) : visibleIds);
+      }
+      // Rebinding a child changes its display scope under the plan lock. Take the same lock
+      // before the worker lease lock when releasing resources for a particular conversation.
+      const withWorkerReclaimLock = (planId, workerName, fn) => {
+        const lockWorker = () => this.store.withWorkerLeaseLock(
+          planId, workerName, fn, WORKER_RECLAIM_LOCK_OPTIONS,
+        );
+        if (cid === null) return lockWorker();
+        return this.store.withPlanLock(planId, () => {
+          if (isPlanInDisplayConversation(this.store.getPlan(planId), cid)) return lockWorker();
+        }, WORKER_RECLAIM_LOCK_OPTIONS);
+      };
       const candidateIds = [];
       if (hasExplicitPlanIdArg || hasExplicitPlanIdsArg) {
         for (const id of explicitTargetIds) {
@@ -789,7 +808,7 @@ export class CodexResourceReclaimer {
           summary.errors.push(`${id} plan read: ${err?.message || String(err)}`);
           continue;
         }
-        if (!plan) continue;
+        if (!plan || (cid !== null && !isPlanInDisplayConversation(plan, cid))) continue;
 
         let states;
         try {
@@ -848,7 +867,7 @@ export class CodexResourceReclaimer {
           if (!workerName) continue;
 
           try {
-            this.store.withWorkerLeaseLock(
+            withWorkerReclaimLock(
               plan.id,
               workerName,
               () => {
@@ -1145,7 +1164,6 @@ export class CodexResourceReclaimer {
                   summary.archivedWorkers++;
                 }
               },
-              WORKER_RECLAIM_LOCK_OPTIONS,
             );
           } catch (err) {
             if (err && err.code === 'FILE_LOCK_TIMEOUT') {
@@ -1221,7 +1239,7 @@ export class CodexResourceReclaimer {
                   lockNames,
                   () => {
                     const freshPlan = this.store.getPlan(plan.id);
-                    if (!freshPlan) return;
+                    if (!freshPlan || (cid !== null && !isPlanInDisplayConversation(freshPlan, cid))) return;
                     const freshStates = this.store.listWorkerStates(plan.id);
                     if (effectiveArchiveOnly && freshStates.length > 0) {
                       return;

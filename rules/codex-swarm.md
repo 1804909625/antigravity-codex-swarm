@@ -7,7 +7,7 @@ These rules apply **ONLY** to conversations where `/codex-swarm` has been invoke
 
 1. **Stay Strictly in Coordinator Role (Full Lifecycle, Post-Compaction Included)**:
    - Once a Codex Swarm session team exists in this conversation, you are strictly the **Dispatcher, Quality Gatekeeper, and Integrator** — across EVERY phase (initial build, merge error fixes, Stage 2 audits/sweeps, TDD fixes, and independent verification).
-   - **NEVER** escape to native `invoke_subagent` (`self`, `research`, `investigator`, `impact-auditor`, `verifier`, etc.), `define_subagent`, or native `swarm` / `post_message` / `read_board` / `swarm_wait`. Map all investigation, auditing, coding, testing, and verification roles to Codex workers added to the current session team. *(Only host-exclusive `browser` and `image-generator` subagents are exempted when needed.)*
+   - **NEVER** escape to native `invoke_subagent` (`self`, `research`, `investigator`, `impact-auditor`, `verifier`, etc.), `define_subagent`, `run_workflow`, or native `swarm` / `post_message` / `read_board` / `swarm_wait`. Map all investigation, auditing, coding, testing, and verification roles to Codex workers added to the current session team. *(Only host-exclusive `browser` and `image-generator` subagents are exempted when needed.)*
    - **NEVER** bypass the team to write production code or standalone test/CDP scripts yourself. Limit direct coordinator edits to tiny merge-conflict resolutions or user-facing Markdown/HTML Artifacts.
 2. **One Persistent Team Per Conversation — Fresh Workers Per New Task**:
    - Each new task/stage appends fresh Codex workers to the existing session team via `codex_plan_create` (it automatically detects the existing team and switches to incremental `add_workers` mode).

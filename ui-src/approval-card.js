@@ -890,16 +890,6 @@ async function handleRetryLaunch() {
     state.pendingNotifyMessage = wakeMsg;
     state.notifyState = 'sending';
     render();
-    try {
-      const caps = typeof app.getHostCapabilities === 'function' ? app.getHostCapabilities() : null;
-      if (caps?.openLinks && typeof app.openLink === 'function') {
-        Promise.resolve(
-          app.openLink({ url: 'sidecar://codex-swarm/codex_swarm_board/' }),
-        ).catch(() => {});
-      }
-    } catch {
-      // ignore
-    }
     const delivered = await notifyHost(wakeMsg);
     if (isStaleBind()) return;
     state.notifyState = delivered ? 'sent' : 'failed';
@@ -1070,18 +1060,6 @@ async function handleApproveAndLaunch() {
     state.pendingNotifyMessage = wakeMsg;
     state.notifyState = 'sending';
     render();
-
-    // Best-effort Sidecar open on approve (体验项 A — fire-and-forget, zero delay, zero error)
-    try {
-      const caps = typeof app.getHostCapabilities === 'function' ? app.getHostCapabilities() : null;
-      if (caps?.openLinks && typeof app.openLink === 'function') {
-        Promise.resolve(
-          app.openLink({ url: 'sidecar://codex-swarm/codex_swarm_board/' }),
-        ).catch(() => {});
-      }
-    } catch {
-      // Host does not support ui/open-link; degrade silently
-    }
 
     // 3. Wake up Coordinator in the owning conversation and support Retry Notify on delivery failure
     const delivered = await notifyHost(wakeMsg);
