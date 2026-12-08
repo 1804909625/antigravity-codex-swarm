@@ -220,7 +220,7 @@ test('v2.6.1 A2 UI: #conv-plan-select excludes unlaunched 0/N drafts, trims nois
   const optionValues = await frame.locator('#conv-plan-select option').evaluateAll(opts => opts.map(o => o.value));
   assert.deepEqual(optionValues, ['turn-2-resumable', 'turn-1-archived'],
     'unlaunched 0/N draft must be excluded from #conv-plan-select');
-  assert.match(await frame.locator('#lbl-conv-plan-picker').textContent(), /历史 · 共 2 轮/);
+  assert.match(await frame.locator('#lbl-conv-plan-picker').textContent(), /任务 · 共 2 轮/);
 
   const optResumable = await frame.locator('#conv-plan-select option[value="turn-2-resumable"]').textContent();
   const optArchived = await frame.locator('#conv-plan-select option[value="turn-1-archived"]').textContent();

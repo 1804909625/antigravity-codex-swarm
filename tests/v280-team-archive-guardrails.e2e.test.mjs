@@ -715,3 +715,466 @@ test('8. v2.8.0 version string is uniform across all manifests, runtime, UI, and
     assert.ok(content.includes('2.8.0'), `${rel} must reference version 2.8.0`);
   }
 });
+
+// =========================================================================
+// 9. B1 + B2 + B7: Failed-worker retry clears archive flags, failed session delete refuses freeze, claimWorkerLease blocks archived resume, corrupt worker tolerates getConversationTeamInfo
+// =========================================================================
+test('9. v2.8.0 B1+B2+B7: retry clears archivedAt/memoryState, failed session delete refuses freeze, resume blocks archived, corrupt worker tolerated', async (t) => {
+  const dataDir = makeTempDir('cswarm-v280-b127-');
+  const repoDir = makeTempDir('cswarm-v280-b127-repo-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+  createFakeGitRepo(repoDir);
+
+  let deleteSessionShouldFail = false;
+  const cachePath = path.join(dataDir, 'models_cache.json');
+  fs.writeFileSync(
+    cachePath,
+    JSON.stringify({
+      client_version: '0.118.0',
+      fetched_at: new Date().toISOString(),
+      models: [
+        {
+          slug: 'gpt-6.2-sol',
+          display_name: 'GPT-6.2 Sol',
+          supported_reasoning_levels: [{ effort: 'high' }],
+          default_reasoning_level: 'high',
+          visibility: 'list',
+        },
+      ],
+    }),
+    'utf8',
+  );
+
+  let failFirstStart = true;
+  const createCodexClient = () => ({
+    startThread() {
+      const id = crypto.randomUUID();
+      return {
+        id,
+        async runStreamed() {
+          if (failFirstStart) {
+            failFirstStart = false;
+            throw new Error('Transient startup failure');
+          }
+          return {
+            events: (async function* () {
+              yield { type: 'thread.started', thread_id: id };
+              yield { type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 20 } };
+            })(),
+          };
+        },
+      };
+    },
+    resumeThread(id) {
+      return this.startThread(id);
+    },
+  });
+
+  const { server, store, runner, reclaimer } = createCodexSwarmServer({
+    dataDir,
+    pluginRoot: repoRoot,
+    modelsCachePath: cachePath,
+    createCodexClient,
+    deleteSessionFn: () =>
+      deleteSessionShouldFail
+        ? { ok: false, error: 'Simulated codex delete failure' }
+        : { ok: true, deleted: true },
+    disableScheduler: true,
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'v280-b127-client', version: '2.8.0' });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  t.after(async () => {
+    await runner.shutdownAll().catch(() => {});
+    await client.close().catch(() => {});
+    await server.close().catch(() => {});
+  });
+  const callRaw = (name, args = {}) => client.callTool({ name, arguments: args });
+  const call = async (name, args = {}) => (await callRaw(name, args))?.structuredContent;
+
+  const cid = 'conv-v280-b127';
+  const created = await call('codex_plan_create', {
+    conversationId: cid,
+    cwd: repoDir,
+    swarmTitle: 'B127 Team',
+    goal: 'Test B1 B2 B7',
+    approvalMode: 'confirm',
+    workers: [
+      { name: 'flaky', role: 'coder', model: 'gpt-6.2-sol', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'workspace-write', task: 'Start flaky' },
+    ],
+  });
+  await call('codex_plan_approve', {
+    conversationId: cid,
+    planId: created.plan.id,
+    decision: 'approve',
+    actor: 'user',
+    launch: true,
+  });
+  await call('codex_swarm_wait', { conversationId: cid, planId: created.plan.id, timeoutSec: 5 });
+
+  // Simulate auto-archive freezing the startup-failed (no threadId) worker
+  const failedBefore = store.getWorkerState(created.plan.id, 'flaky');
+  assert.equal(failedBefore.status, 'failed');
+  assert.equal(failedBefore.threadId, null);
+  await reclaimer.reclaim({ mode: 'periodic', forceAllFinished: true, forceDirtyWorktrees: false });
+  const frozenFailed = store.getWorkerState(created.plan.id, 'flaky');
+  assert.ok(frozenFailed.archivedAt, 'failed worker was archived by periodic sweep');
+  assert.equal(frozenFailed.memoryState, 'archived');
+
+  // B1: Retry failed worker -> MUST clear archivedAt & memoryState so succeeded worker is resumable!
+  await call('codex_swarm_run', {
+    conversationId: cid,
+    planId: created.plan.id,
+    retryFailedWorkers: ['flaky'],
+  });
+  await call('codex_swarm_wait', { conversationId: cid, planId: created.plan.id, timeoutSec: 5 });
+  const retried = store.getWorkerState(created.plan.id, 'flaky');
+  assert.equal(retried.status, 'completed');
+  assert.ok(retried.threadId, 'retried worker acquired real UUID threadId');
+  assert.equal(retried.archivedAt, null, 'B1: retry must clear archivedAt');
+  assert.equal(retried.memoryState, null, 'B1: retry must clear memoryState');
+
+  // B2a: Failed deleteSessionFn MUST NOT freeze worker and MUST return isError from app_archive_worker
+  deleteSessionShouldFail = true;
+  const badArchiveRes = await callRaw('app_archive_worker', {
+    planId: created.plan.id,
+    workerName: 'flaky',
+  });
+  assert.equal(badArchiveRes.isError, true, 'B2: app_archive_worker must fail loudly when session release fails');
+  assert.equal(badArchiveRes.structuredContent?.archived, false);
+  const notFrozen = store.getWorkerState(created.plan.id, 'flaky');
+  assert.equal(notFrozen.archivedAt, null, 'B2: failed session release must not stamp archivedAt');
+
+  // B2b: Once frozen/archived (even if sessionReclaimedAt were absent), claimWorkerLease + resumeWorker MUST block!
+  store.upsertWorkerState(created.plan.id, 'flaky', {
+    archivedAt: new Date().toISOString(),
+    memoryState: 'archived',
+    sessionReclaimedAt: null,
+  });
+  const leaseAttempt = store.claimWorkerLease(created.plan.id, 'flaky', { mode: 'resume', ownerInstanceId: 'test' });
+  assert.equal(leaseAttempt.claimed, false);
+  assert.equal(leaseAttempt.reason, 'archived', 'B2: claimWorkerLease(resume) must block archived workers');
+  const sendBlocked = await callRaw('codex_worker_send', {
+    conversationId: cid,
+    planId: created.plan.id,
+    workerName: 'flaky',
+    message: 'Try bypass',
+  });
+  assert.equal(sendBlocked.isError, true, 'B2: codex_worker_send must reject archived workers');
+  assert.match(
+    String(sendBlocked.content?.[0]?.text || ''),
+    /WORKER_ARCHIVED/,
+    'B2: codex_worker_send error must cite WORKER_ARCHIVED',
+  );
+
+  // B7: Corrupt worker JSON in prior plan MUST NOT crash getConversationTeamInfo or next codex_plan_create
+  fs.writeFileSync(path.join(store.workersDir, created.plan.id, 'corrupt-worker.json'), '{broken json', 'utf8');
+  const nextPlan = await call('codex_plan_create', {
+    conversationId: cid,
+    cwd: repoDir,
+    swarmTitle: 'Task 2 Resilient',
+    goal: 'Survive corrupt worker file',
+    approvalMode: 'auto',
+    workers: [
+      { name: 'fresh', role: 'coder', model: 'gpt-6.2-sol', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'workspace-write', task: 'Work' },
+    ],
+  });
+  assert.equal(nextPlan.plan.cardMode, 'add_workers');
+  assert.equal(nextPlan.plan.teamName, 'B127 Team');
+  // B8: auto-approved codex_plan_create returns pluginEntryActive: true
+  assert.equal(nextPlan.pluginEntryActive, true, 'B8: auto-approved plan create must report pluginEntryActive: true');
+});
+
+// =========================================================================
+// 10. B6 + B8: Hook ignores unapproved awaiting_approval & orders by createdAt; approval-card background refresh updates pluginEntryActive
+// =========================================================================
+test('10. v2.8.0 B6+B8: PreToolUse ignores unapproved drafts & sorts by createdAt; approval-card refresh reacts to pluginEntryActive change and keeps add_workers team title', async (t) => {
+  const dataDir = makeTempDir('cswarm-v280-b68-');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const store = new CodexSwarmStore(dataDir);
+  const cid = 'conv-v280-b6';
+
+  // B6a: Pure awaiting_approval draft must NOT lock conversation yet
+  const draft = store.createPlan({
+    conversationId: cid,
+    swarmTitle: 'Unapproved Draft',
+    goal: 'Pending',
+    approvalMode: 'confirm',
+    modelSelectionMode: 'global_fixed',
+    workers: [{ name: 'w0', role: 'coder', model: 'gpt-6.2-sol', reasoningEffort: 'high', task: 'Wait' }],
+  });
+  assert.equal(
+    evaluatePreToolUseGuard(
+      { conversation_id: cid, tool_name: 'invoke_subagent', tool_input: { TypeName: 'investigator' } },
+      { dataDir },
+    ).decision,
+    'allow',
+    'B6: unapproved awaiting_approval draft must not be treated as an active team',
+  );
+
+  // B6b: Launch Task 1 & Task 2, then bump Task 1 updatedAt newer than Task 2 -> teamName MUST stay Task 1 & latestPlanId MUST stay Task 2!
+  draft.status = 'launched';
+  draft.teamName = 'Original Team One';
+  draft.createdAt = '2026-12-08T01:00:00.000Z';
+  store.savePlan(draft);
+
+  const p2 = store.createPlan({
+    conversationId: cid,
+    swarmTitle: 'Task Two',
+    goal: 'Second task',
+    approvalMode: 'auto',
+    modelSelectionMode: 'global_fixed',
+    workers: [{ name: 'w2', role: 'coder', model: 'gpt-6.2-sol', reasoningEffort: 'high', task: 'Do 2' }],
+  });
+  p2.status = 'launched';
+  p2.createdAt = '2026-12-08T02:00:00.000Z';
+  store.savePlan(p2);
+
+  // Touch Task 1 updatedAt later than Task 2 (simulating Task 1 archival)
+  draft.updatedAt = '2026-12-08T05:00:00.000Z';
+  fs.writeFileSync(store.planPath(draft.id), JSON.stringify(draft, null, 2));
+
+  const deny = evaluatePreToolUseGuard(
+    { conversation_id: cid, tool_name: 'invoke_subagent', tool_input: { TypeName: 'verifier' } },
+    { dataDir },
+  );
+  assert.equal(deny.decision, 'deny');
+  assert.ok(deny.reason.includes('Original Team One'), `B6: teamName must stay Original Team One, got: ${deny.reason}`);
+  assert.ok(deny.reason.includes(`latest planId=${p2.id}`), `B6: latestPlanId must stay Task 2 (${p2.id}), got: ${deny.reason}`);
+
+  // B8 + C3 UI: approval-card background refresh detects pluginEntryActive true -> false & retains add_workers team info
+  let entryActive = true;
+  const model = {
+    slug: 'gpt-6.2-sol',
+    displayName: 'GPT-6.2 Sol',
+    supportedReasoningLevels: [{ effort: 'high' }],
+    defaultReasoningLevel: 'high',
+  };
+  const addLaunchedPlan = {
+    id: 'plan-v280-b8',
+    status: 'launched',
+    approvalMode: 'confirm',
+    cardMode: 'add_workers',
+    teamName: '核心常驻团',
+    taskNumber: 2,
+    priorTeamWorkerCount: 2,
+    swarmTitle: '增量核验',
+    updatedAt: '2026-12-08T04:00:00.000Z',
+    workers: [
+      { name: 'w-add', role: 'verifier', model: model.slug, modelDisplayName: model.displayName, reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'Verify' },
+    ],
+  };
+  const card = await openApp({
+    htmlPath: cardHtmlPath,
+    locale: 'zh-CN',
+    toolResult: { structuredContent: { plan: addLaunchedPlan, pluginEntryActive: true } },
+    onTool: async (name) => {
+      if (name === 'app_get_dashboard_state') {
+        return {
+          structuredContent: {
+            activePlan: structuredClone(addLaunchedPlan),
+            pluginEntryActive: entryActive,
+            settings: { locale: 'zh-CN' },
+            catalog: { allModels: [model], groups: [{ models: [model] }] },
+          },
+        };
+      }
+      if (name === 'app_get_plan_status') {
+        return {
+          structuredContent: {
+            id: addLaunchedPlan.id,
+            status: addLaunchedPlan.status,
+            updatedAt: addLaunchedPlan.updatedAt,
+            locale: 'zh-CN',
+            pluginEntryActive: entryActive,
+          },
+        };
+      }
+      return { structuredContent: {} };
+    },
+  });
+  t.after(async () => {
+    await card.close();
+    assert.deepEqual(card.errors, []);
+  });
+  await card.frame.locator('#btn-open-plugin-entry').waitFor({ state: 'visible' });
+  const cardHeaderTxt = await card.frame.locator('.card-header').innerText();
+  assert.ok(cardHeaderTxt.includes('已加入团队'), `C3: settled add_workers card should retain team header, got: ${cardHeaderTxt}`);
+  assert.ok(cardHeaderTxt.includes('核心常驻团'), `C3: settled add_workers card should show teamName, got: ${cardHeaderTxt}`);
+
+  // Flip pluginEntryActive -> false with IDENTICAL status/updatedAt/locale -> background refresh (visibilitychange) MUST hide button!
+  entryActive = false;
+  await card.frame.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await card.frame.locator('#btn-open-plugin-entry').waitFor({ state: 'detached', timeout: 4000 });
+});
+
+// =========================================================================
+// 11. B3 + B4 + B5 + B9 + C1: Active other-task worker has no archive btn, archived feed composer shows archived hint, archive-only toast counts archivedWorkers, current archived worker gets st-archived
+// =========================================================================
+test('11. v2.8.0 B3+B4+B5+B9+C1: UI handles active other-task worker, archived composer hint, archive-only toast, frozen avatar & task switcher copy', async (t) => {
+  const planOld = {
+    id: 'plan-old-1',
+    teamId: 'team_ui',
+    teamName: '统一研发团队',
+    taskNumber: 1,
+    swarmTitle: '任务一',
+    goal: '历史任务一',
+    status: 'launched',
+    createdAt: '2026-12-08T01:00:00.000Z',
+    updatedAt: '2026-12-08T01:10:00.000Z',
+    workers: [
+      { name: 'arch-w', role: 'coder', model: 'gpt-6.2-sol', modelDisplayName: 'GPT-6.2 Sol', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'workspace-write', task: 'Old work' },
+    ],
+  };
+  const planNew = {
+    id: 'plan-new-2',
+    teamId: 'team_ui',
+    teamName: '统一研发团队',
+    taskNumber: 2,
+    swarmTitle: '任务二',
+    goal: '运行中任务二',
+    status: 'launched',
+    createdAt: '2026-12-08T02:00:00.000Z',
+    updatedAt: '2026-12-08T02:10:00.000Z',
+    workerCount: 1,
+    completedCount: 0,
+    runningCount: 1,
+    workers: [
+      { name: 'live-w', role: 'tester', model: 'gpt-6.2-sol', modelDisplayName: 'GPT-6.2 Sol', reasoningEffort: 'high', workspace: 'inherit', sandbox: 'read-only', task: 'Running now' },
+    ],
+  };
+
+  const host = await openApp({
+    htmlPath: appHtmlPath,
+    locale: 'zh-CN',
+    viewport: { width: 460, height: 860 },
+    onTool: async (name) => {
+      if (name === 'app_get_dashboard_state') {
+        return {
+          structuredContent: {
+            boundConversationId: 'conv-ui-b3459',
+            settings: { locale: 'zh-CN', autoReclaimEnabled: true, reclaimTtlHours: 168 },
+            catalog: { groups: [], allModels: [] },
+            activePlan: planOld,
+            conversationPlans: [
+              { ...planOld, workerCount: 1, completedCount: 1, runningCount: 0, turnNumber: 1 },
+              { ...planNew, turnNumber: 2 },
+            ],
+            workerStates: [
+              {
+                workerName: 'arch-w',
+                status: 'completed',
+                threadId: '00000000-2800-4000-8000-000000000001',
+                archivedAt: '2026-12-08T01:30:00.000Z',
+                memoryState: 'archived',
+                model: 'gpt-6.2-sol',
+                reasoningEffort: 'high',
+                lastMessage: 'Done earlier',
+                turns: [{ id: 't1', prompt: 'Old work', response: 'Done earlier', events: [] }],
+              },
+            ],
+            sessionTeam: {
+              teamId: 'team_ui',
+              teamName: '统一研发团队',
+              currentPlanId: planOld.id,
+              currentTaskNumber: 1,
+              totalTasks: 2,
+              historicalWorkers: [
+                {
+                  planId: planNew.id,
+                  taskNumber: 2,
+                  taskTitle: '任务二',
+                  workerName: 'live-w',
+                  role: 'tester',
+                  model: 'gpt-6.2-sol',
+                  modelDisplayName: 'GPT-6.2 Sol',
+                  reasoningEffort: 'high',
+                  status: 'running',
+                  active: true,
+                  isNewerThanCurrent: true,
+                  archived: false,
+                  summary: 'Running tests…',
+                  changedFiles: [],
+                },
+              ],
+              archivedWorkersCount: 0,
+              idleHistoricalWorkersCount: 0,
+              activeOtherWorkersCount: 1,
+            },
+            reclaimStats: {
+              reclaimableSessions: 0,
+              reclaimableWorktrees: 0,
+              archivedWorkers: 1,
+              idleArchivableWorkers: 2,
+              dirtyWorktrees: 0,
+              reclaimablePlans: 0,
+            },
+          },
+        };
+      }
+      if (name === 'codex_reclaim_resources') {
+        return {
+          structuredContent: {
+            summary: {
+              archiveOnly: true,
+              archivedWorkers: 2,
+              reclaimedSessions: 0,
+              reclaimedWorktrees: 0,
+              reclaimedPlans: 0,
+              skippedDirtyWorktrees: 0,
+              skippedRunning: 0,
+            },
+          },
+        };
+      }
+      return { structuredContent: {} };
+    },
+  });
+  t.after(async () => {
+    await host.close();
+    assert.deepEqual(host.errors, []);
+  });
+
+  const { frame } = host;
+  // C1: task switcher uses 任务 · 共 2 轮
+  await frame.locator('#lbl-conv-plan-picker', { hasText: '任务 · 共 2 轮' }).waitFor({ state: 'visible' });
+
+  // B9: archived current-task worker gets st-archived avatar in Overview threads & team grid AND Members tab
+  assert.ok((await frame.locator('#overview-threads .av-shell.st-archived').count()) >= 1, 'B9: Overview threads must apply st-archived');
+  assert.ok((await frame.locator('#overview-team .av-shell.st-archived').count()) >= 1, 'B9: Overview team grid must apply st-archived');
+
+  // B3: Other-task active worker shows 其他任务, 运行中 badge, and ZERO Archive button!
+  await frame.locator('#btn-toggle-overview-history', { hasText: '其他任务与已归档子代理' }).waitFor({ state: 'visible' });
+  await frame.locator('#btn-toggle-overview-history').click();
+  await frame.locator('#overview-history-acc [data-active="true"]', { hasText: '正在运行' }).waitFor({ state: 'visible' });
+  assert.equal(
+    await frame.locator('#overview-history-acc button[data-archive-worker="live-w"]').count(),
+    0,
+    'B3: running worker in another task must NEVER display an Archive button',
+  );
+
+  // B9 in Members tab
+  await frame.locator('button[data-subview="workers"]').click();
+  assert.ok((await frame.locator('#pane-members .member-card .av-shell.st-archived').count()) >= 1, 'B9: Members card must apply st-archived');
+
+  // B4: Archived worker in Live Feed composer is disabled AND shows archived hint (not "Enter 发送")
+  await frame.locator('[data-toggle-member="arch-w"]').click();
+  await frame.locator('button[data-open-win="arch-w"]').click();
+  const textarea = frame.locator('#native-composer-input');
+  await textarea.waitFor({ state: 'visible' });
+  assert.equal(await textarea.isDisabled(), true);
+  const ph = await textarea.getAttribute('placeholder');
+  assert.ok(ph && ph.includes('已冻结归档'), `B4: archived composer placeholder must mention 已冻结归档, got: ${ph}`);
+  const hint = await frame.locator('#composer-hint').innerText();
+  assert.ok(hint.includes('已冻结归档'), `B4: archived composer hint must mention 已冻结归档, got: ${hint}`);
+
+  // B5: Settings safe archive returning archivedWorkers: 2 (sessions=0, worktrees=0, plans=0) MUST show archive success toast (not "nothing to archive" or "未删 0 条")!
+  await frame.locator('#btn-open-settings').click();
+  await frame.locator('#btn-toggle-reclaim').click();
+  await frame.locator('#rc-btn-safe').click();
+  await frame.locator('#rc-do-safe').click();
+  await frame.getByRole('status').filter({ hasText: '已冻结 2 个子代理' }).waitFor({ state: 'visible', timeout: 4000 });
+});

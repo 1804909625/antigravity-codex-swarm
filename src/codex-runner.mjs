@@ -2424,6 +2424,8 @@ export class CodexSwarmRunner {
               ...(retiredThreadIds.length > 0 ? { retiredThreadIds } : {}),
               ...(isFailedRetry
                 ? {
+                    archivedAt: null,
+                    memoryState: null,
                     sessionReclaimedAt: null,
                     reclaimedAt: null,
                     worktreeReclaimedAt: null,
@@ -2850,6 +2852,14 @@ export class CodexSwarmRunner {
             `Worker "${workerName}" has no persisted threadId yet; run codex_swarm_run first.`,
           );
           err.code = 'NO_THREAD_ID';
+          throw err;
+        }
+        if (claim.reason === 'archived') {
+          const archivedAt = claim.state?.archivedAt || 'earlier';
+          const err = new Error(
+            `WORKER_ARCHIVED: Worker "${workerName}" was already archived at ${archivedAt} and cannot be resumed. Start a fresh worker via codex_plan_create instead.`,
+          );
+          err.code = 'WORKER_ARCHIVED';
           throw err;
         }
         if (claim.reason === 'session_reclaimed') {

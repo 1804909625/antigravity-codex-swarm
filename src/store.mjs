@@ -2103,10 +2103,22 @@ export class CodexSwarmStore {
     const allPlans = this.#listPlansForConversationInternal(cid, {
       strict: false,
     });
+    const statesCache = new Map();
+    const safeListStates = (pid) => {
+      if (statesCache.has(pid)) return statesCache.get(pid);
+      let states = [];
+      try {
+        states = this.listWorkerStates(pid);
+      } catch {
+        states = [];
+      }
+      statesCache.set(pid, states);
+      return states;
+    };
     const teamPlans = allPlans.filter((p) => {
       if (!p || !p.id) return false;
       if (p.status === 'approved') return true;
-      return isExecutedMemoryPlan(p, this.listWorkerStates(p.id));
+      return isExecutedMemoryPlan(p, safeListStates(p.id));
     });
     if (teamPlans.length === 0) {
       return {
@@ -2127,7 +2139,7 @@ export class CodexSwarmStore {
     let priorTeamWorkerCount = 0;
     for (const p of sortedAsc) {
       const rosterCount = Array.isArray(p.workers) ? p.workers.length : 0;
-      const stateCount = this.listWorkerStates(p.id).length;
+      const stateCount = safeListStates(p.id).length;
       priorTeamWorkerCount += Math.max(rosterCount, stateCount);
     }
     return {
@@ -3410,6 +3422,14 @@ export class CodexSwarmStore {
             return {
               claimed: false,
               reason: 'session_reclaimed',
+              state: existing,
+              stopRequested: Boolean(existing?.stopRequestedAt),
+            };
+          }
+          if (existing.archivedAt || existing.memoryState === 'archived') {
+            return {
+              claimed: false,
+              reason: 'archived',
               state: existing,
               stopRequested: Boolean(existing?.stopRequestedAt),
             };

@@ -64,7 +64,6 @@ export const DICTIONARIES = {
     settingsApprovalDesc: '控制生成子代理清单后是否需要你先确认再启动执行',
     approvalConfirm: '人工确认',
     approvalAuto: '自动放行',
-    selectionModeLabel: '选模策略',
     settingsStrategyModelsTitle: '选模策略与模型列表',
     settingsStrategyModelsDesc: '切换策略直接联动下方列表：全局单选默认 vs Agent 自主多选候选池',
     selectionGlobal: '统一模型',
@@ -92,7 +91,7 @@ export const DICTIONARIES = {
     // Settings: Global Scheduled Auto-Archive
     reclaimCardTitle: '定时自动归档',
     reclaimCollapsedHint:
-      '全局生效 · 定时冻结闲置子代理并释放内存/工作树，历史记录永久保留',
+      '定时规则全局生效 · 自动冻结闲置子代理并释放内存/工作树，历史记录永久保留',
     reclaimHeaderDirty: '未合并 {count}',
     reclaimToggleExpand: '展开',
     reclaimToggleCollapse: '收起',
@@ -119,7 +118,7 @@ export const DICTIONARIES = {
     reclaimForceDirtyBtn: '强制清理未合并工作树 ({count})',
     reclaimConfirmSafeTitle: '确认立即归档闲置子代理？',
     reclaimConfirmSafeDesc:
-      '将冻结释放 {sessions} 个已完成子代理会话与 {worktrees} 个干净/已合并工作树，历史记录（{plans} 个任务）将永久保留不删除；自动保护运行中任务及 {dirty} 个含未合并改动/提交的工作树。',
+      '将冻结释放 {sessions} 个待归档会话与 {worktrees} 个干净/已合并工作树（涉及 {plans} 个非当前任务），所有已执行历史记录将永久保留不删除；自动保护运行中任务及 {dirty} 个含未合并改动/提交的工作树。',
     reclaimConfirmSafeBtn: '确认归档',
     reclaimConfirmDirtyTitle: '高风险二次确认：强制清理未合并工作树',
     reclaimConfirmDirtyDesc:
@@ -132,7 +131,9 @@ export const DICTIONARIES = {
     toastReclaimTtlSaved: '闲置归档时长已设为：{ttl}',
     toastReclaimSkipDirtyOn: '已开启：保护未合并工作树',
     toastReclaimSkipDirtyOff: '已关闭：自动归档时不再跳过脏工作树',
-    toastReclaimDone: '归档完成：已释放 {sessions} 个会话 · {worktrees} 个工作树（历史永久保留，未删 {plans} 条）',
+    toastArchiveDone:
+      '归档完成：已冻结 {archived} 个子代理 · 释放 {sessions} 个会话 · {worktrees} 个工作树（历史永久保留）',
+    toastReclaimDone: '清理完成：会话 {sessions} · 工作树 {worktrees} · 过期项 {plans}',
     toastReclaimDoneDirtySkipped:
       '归档完成：已释放 {sessions} 个会话 · {worktrees} 个工作树（已保护 {dirty} 个未合并工作树）',
     toastReclaimNothing: '当前无可归档的闲置资源',
@@ -147,11 +148,10 @@ export const DICTIONARIES = {
     workersEmptyHint:
       '在左侧主对话输入 /codex-swarm 任务描述后，此处将实时呈现蜂群总览、独立会话窗口与星团关系图。',
     auxRunningTag: '{count} 运行中',
-    convPlanPickerLabel: '历史 · 共 {count} 轮',
-    convPlanPickerLabelOne: '历史 · 共 {count} 轮',
-    convPlanPickerAria: '切换本会话历史轮次',
+    convPlanPickerLabel: '任务 · 共 {count} 轮',
+    convPlanPickerLabelOne: '任务 · 共 {count} 轮',
+    convPlanPickerAria: '切换当前团队的任务轮次',
     convTurnOptionPrefix: '第 {turn} 轮',
-    convMemoryResumable: '可续聊',
     convMemoryPartialResumable: '{resumable}/{total} 可续聊',
     convMemoryArchived: '已归档',
     convTurnHistoricalTag: '历史轮次',
@@ -186,7 +186,7 @@ export const DICTIONARIES = {
     settingsScopeOverrideBadge: '已覆盖 {count} 项策略',
     settingsScopeOverrideBadgeOne: '已覆盖 {count} 项策略',
     settingsScopeConvHint:
-      '下方「启动审批」与「选模策略 / 模型列表」的修改仅对当前会话生效；Codex 额度、历史回收与语言始终为全局设置',
+      '下方「启动审批」与「选模策略 / 模型列表」的修改仅对当前会话生效；Codex 额度、定时自动归档与语言始终为全局设置',
     settingsScopeGlobalHint:
       '当前正在编辑全局默认策略（影响所有未覆盖的对话）；切换到「编辑本会话覆盖」可为本对话单独定制',
     settingsResetConvBtn: '恢复默认',
@@ -282,7 +282,8 @@ export const DICTIONARIES = {
     composerRunningBtn: '运行中…',
     composerStoppingBtn: '停止中…',
     followupSendingBtn: '发送中…',
-    followupDisabledReclaimed: '会话已回收，无法追问',
+    followupDisabledArchived: '该子代理已冻结归档（历史只读），无法追问',
+    followupDisabledReclaimed: '会话已回收（已归档），无法追问',
     followupDisabledWorkdirRemoved: '工作树或目录已移除，无法追问',
     followupDisabledNoThread: '尚未建立 Codex 会话线程，暂不可追问',
     composerHintReady: '✓ 可复用原线程追问',
@@ -300,8 +301,7 @@ export const DICTIONARIES = {
     memberModeLabel: '模式',
     workerThreadLabel: '线程',
     workerBranchLabel: '分支',
-    workerReclaimedTag: '会话已回收',
-    workerNonResumableReclaimed: '不可续聊 · 会话已回收',
+    workerNonResumableReclaimed: '不可续聊 · 会话已回收（已归档）',
     workerNonResumableWorkdir: '不可续聊 · 工作树或目录已移除',
     workerNonResumableNoThread: '不可续聊 · 无线程记录',
     workerPolicyBlockedTag: '策略受限',
@@ -352,7 +352,6 @@ export const DICTIONARIES = {
     toastFollowupFailed: '追问失败：{error}',
     toastFileOpened: '已在侧栏打开：{name}',
     toastPathCopied: '已复制文件路径：{path}',
-    toastCwdCopied: '已复制工作目录：{path}',
     toastOutputCopied: '已复制完整输出',
     toastCopyFailed: '复制失败，请手动选中复制',
     toastLocaleSaved: '界面语言已切换为简体中文',
@@ -382,7 +381,6 @@ export const DICTIONARIES = {
     cardRetryBtn: '重试',
     cardRevisionConflict:
       '该计划已在别处更新，已重新加载最新清单。请确认最新配置后再点击「同意并启动」。',
-    cardRosterReloaded: '检测到远程更新，已同步最新清单',
     cardHeaderAwaiting: '待确认 · 即将创建 {count} 个子代理',
     cardHeaderAwaitingOne: '待确认 · 即将创建 {count} 个子代理',
     cardSubAwaiting: '{title} · 可直接微调并自动保存，确认后点右下角启动或拒绝',
@@ -484,10 +482,10 @@ export const DICTIONARIES = {
     toastSummaryCopied: '已复制任务汇总到剪贴板',
     modelsWhitelistFallbackWarn:
       '已配置的白名单模型（{slugs}）在本地模型缓存中已失效，当前临时回退为全部可见模型，请重新勾选保存。',
-    reclaimScopeConversation: '清理范围：仅当前会话',
-    reclaimScopePlan: '清理范围：仅当前计划',
-    reclaimScopeGlobal: '清理范围：全部会话（全局）',
-    reclaimProtectedPlanNote: '受保护计划（保留历史）：{title}',
+    reclaimScopeConversation: '本次操作范围：仅当前会话',
+    reclaimScopePlan: '本次操作范围：仅当前任务',
+    reclaimScopeGlobal: '本次操作范围：全部会话（全局）',
+    reclaimProtectedPlanNote: '当前任务（不触碰）：{title}',
     reclaimDirtyListHeader: '将被强制删除的未合并工作树：',
     reclaimDirtyTruncatedNotice:
       '另有 +{extra} 个未合并工作树未展开（仅展示前 {shown} / {total} 个）；本次确认仅会删除上方已列出的 {shown} 个工作树。',
@@ -496,6 +494,11 @@ export const DICTIONARIES = {
     cardHeaderCreateTeamOne: '创建团队 · 即将启动 {count} 个子代理',
     cardHeaderAddWorkers: '团队增量加人 · 新增 {count} 个子代理',
     cardHeaderAddWorkersOne: '团队增量加人 · 新增 {count} 个子代理',
+    cardHeaderAddLaunched: '已加入团队 · 执行中（{count} 个子代理）',
+    cardHeaderAddLaunchedOne: '已加入团队 · 执行中（{count} 个子代理）',
+    cardHeaderAddAuto: '已自动加入团队（{count} 个子代理）',
+    cardHeaderAddAutoOne: '已自动加入团队（{count} 个子代理）',
+    cardTeamSuffix: ' · 团队「{teamName}」',
     cardSubCreateTeam: '{title} · 为本会话创建常驻团队，可微调配置后启动',
     cardSubAddWorkers: '{title} · 加入本会话常驻团队并独立执行本次任务',
     badgeCreateTeam: '首次建团',
@@ -509,6 +512,8 @@ export const DICTIONARIES = {
     cardOpenPluginPanelTitle: '打开右侧 Codex Swarm 实时监控面板（仅本次任务执行中可见）',
     workerNonResumableArchived: '❄️ 已归档（冻结保留历史）',
     histSectionTitle: '往期任务与已归档子代理 ({count})',
+    histSectionTitleOtherTasks: '其他任务与已归档子代理 ({count})',
+    histCountActive: '{count} 运行中',
     histCountArchived: '{count} 已归档',
     histCountIdle: '{count} 待归档',
     histTaskBadge: '任务 #{taskNumber}',
@@ -521,6 +526,7 @@ export const DICTIONARIES = {
     histFilesCount: '改动 {count} 个文件',
     toastWorkerArchived: '已归档 @{name}（历史永久保留）',
     toastWorkerArchiveDirty: '已冻结 @{name} 的会话，未合并工作树已受保护跳过',
+    toastWorkerArchivePartial: '已冻结 @{name} 的会话，但清理遇到告警：{error}',
     toastWorkerArchiveFailed: '归档失败：{error}',
     graphLegendCurrentOnlySuffix: ' · 仅展示当前任务（已隐藏 {count} 个往期/归档子代理）',
     overviewCurrentTaskBadge: '任务 #{taskNumber} · {title}',
@@ -588,7 +594,6 @@ export const DICTIONARIES = {
       'Control whether a generated subagent roster waits for your confirmation before launching',
     approvalConfirm: 'Confirm',
     approvalAuto: 'Auto-Run',
-    selectionModeLabel: 'Model Strategy',
     settingsStrategyModelsTitle: 'Model Strategy & Model List',
     settingsStrategyModelsDesc:
       'Controls the list below directly: single global default vs Agent multi-select pool',
@@ -619,7 +624,7 @@ export const DICTIONARIES = {
     // Settings: Global Scheduled Auto-Archive
     reclaimCardTitle: 'Scheduled Auto-Archive',
     reclaimCollapsedHint:
-      'Global · Auto-freezes idle subagents to release memory & worktrees while preserving history forever',
+      'Schedule is global · Auto-freezes idle subagents & releases worktrees while keeping history forever',
     reclaimHeaderDirty: '{count} unmerged',
     reclaimToggleExpand: 'Expand',
     reclaimToggleCollapse: 'Collapse',
@@ -646,7 +651,7 @@ export const DICTIONARIES = {
     reclaimForceDirtyBtn: 'Force Clean Unmerged ({count})',
     reclaimConfirmSafeTitle: 'Confirm Archive Idle Subagents?',
     reclaimConfirmSafeDesc:
-      'Freezes {sessions} idle plugin session(s) and releases {worktrees} clean/merged worktree(s) while permanently keeping all history ({plans} task(s)); protects running tasks and {dirty} unmerged worktree(s).',
+      'Freezes {sessions} idle plugin session(s) and releases {worktrees} clean/merged worktree(s) across {plans} task(s) while permanently keeping executed history; protects running tasks and {dirty} unmerged worktree(s).',
     reclaimConfirmSafeBtn: 'Confirm Archive',
     reclaimConfirmDirtyTitle: 'High-Risk Confirmation: Force Clean Unmerged Worktrees',
     reclaimConfirmDirtyDesc:
@@ -659,8 +664,10 @@ export const DICTIONARIES = {
     toastReclaimTtlSaved: 'Idle archive TTL set to: {ttl}',
     toastReclaimSkipDirtyOn: 'Unmerged worktree protection enabled',
     toastReclaimSkipDirtyOff: 'Unmerged worktree protection disabled',
+    toastArchiveDone:
+      'Archived & Reclaimed: {archived} subagent(s) frozen · {sessions} session(s) · {worktrees} worktree(s) (history kept)',
     toastReclaimDone:
-      'Archived & Reclaimed: {sessions} sessions · {worktrees} worktrees (history kept · {plans} pruned)',
+      'Reclaimed: {sessions} sessions · {worktrees} worktrees · {plans} plans',
     toastReclaimDoneDirtySkipped:
       'Archived & Reclaimed: {sessions} sessions · {worktrees} worktrees (protected {dirty} unmerged)',
     toastReclaimNothing: 'No idle finished resources waiting to archive',
@@ -675,11 +682,10 @@ export const DICTIONARIES = {
     workersEmptyHint:
       'Run /codex-swarm <task> in the main chat to monitor live threads, individual chat windows, and hive topology here.',
     auxRunningTag: '{count} running',
-    convPlanPickerLabel: 'History · {count} turns',
-    convPlanPickerLabelOne: 'History · {count} turn',
-    convPlanPickerAria: 'Switch session mission turn',
+    convPlanPickerLabel: 'Tasks · {count} turns',
+    convPlanPickerLabelOne: 'Tasks · {count} turn',
+    convPlanPickerAria: 'Switch team task turn',
     convTurnOptionPrefix: 'Turn {turn}',
-    convMemoryResumable: 'Resumable',
     convMemoryPartialResumable: '{resumable}/{total} resumable',
     convMemoryArchived: 'Archived',
     convTurnHistoricalTag: 'History',
@@ -714,7 +720,7 @@ export const DICTIONARIES = {
     settingsScopeOverrideBadge: '{count} overrides active',
     settingsScopeOverrideBadgeOne: '{count} override active',
     settingsScopeConvHint:
-      'Changes to Launch Approval and Model Strategy/List apply only to this session; Codex Quota, Reclaim, and Language remain global',
+      'Changes to Launch Approval and Model Strategy/List apply only to this session; Codex Quota, Scheduled Auto-Archive, and Language remain global',
     settingsScopeGlobalHint:
       'Editing global defaults (applies to all conversations without overrides); switch to "Edit Session Overrides" to customize this chat',
     settingsResetConvBtn: 'Reset Overrides',
@@ -810,7 +816,8 @@ export const DICTIONARIES = {
     composerRunningBtn: 'Running…',
     composerStoppingBtn: 'Stopping…',
     followupSendingBtn: 'Sending…',
-    followupDisabledReclaimed: 'Session reclaimed — cannot follow up',
+    followupDisabledArchived: 'Subagent is archived (read-only history) — cannot follow up',
+    followupDisabledReclaimed: 'Session reclaimed (archived) — cannot follow up',
     followupDisabledWorkdirRemoved: 'Worktree or directory removed — cannot follow up',
     followupDisabledNoThread: 'No Codex thread established yet',
     composerHintReady: '✓ Resumes existing thread',
@@ -828,8 +835,7 @@ export const DICTIONARIES = {
     memberModeLabel: 'Mode',
     workerThreadLabel: 'Thread',
     workerBranchLabel: 'Branch',
-    workerReclaimedTag: 'Reclaimed',
-    workerNonResumableReclaimed: 'Not resumable · Session reclaimed',
+    workerNonResumableReclaimed: 'Not resumable · Session reclaimed (archived)',
     workerNonResumableWorkdir: 'Not resumable · Worktree or dir removed',
     workerNonResumableNoThread: 'Not resumable · No thread recorded',
     workerPolicyBlockedTag: 'Restricted',
@@ -881,7 +887,6 @@ export const DICTIONARIES = {
     toastFollowupFailed: 'Follow-up failed: {error}',
     toastFileOpened: 'Opened in side pane: {name}',
     toastPathCopied: 'Copied path: {path}',
-    toastCwdCopied: 'Copied working directory: {path}',
     toastOutputCopied: 'Copied final output',
     toastCopyFailed: 'Copy failed; select text manually',
     toastLocaleSaved: 'Language switched to English',
@@ -911,7 +916,6 @@ export const DICTIONARIES = {
     cardRetryBtn: 'Retry',
     cardRevisionConflict:
       'This plan was updated elsewhere. The latest roster has been reloaded — review it and click Approve & Launch again.',
-    cardRosterReloaded: 'Synced latest remote roster updates',
     cardHeaderAwaiting: 'Pending · Creating {count} Subagents',
     cardHeaderAwaitingOne: 'Pending · Creating {count} Subagent',
     cardSubAwaiting: '{title} · Edits auto-save live; click Approve & Launch or Reject below',
@@ -1015,10 +1019,10 @@ export const DICTIONARIES = {
     toastSummaryCopied: 'Copied task summary to clipboard',
     modelsWhitelistFallbackWarn:
       'Configured allowed model(s) ({slugs}) are missing from local models_cache.json; temporarily falling back to all visible models. Please re-select and save.',
-    reclaimScopeConversation: 'Scope: current conversation only',
-    reclaimScopePlan: 'Scope: current plan only',
-    reclaimScopeGlobal: 'Scope: all conversations (global)',
-    reclaimProtectedPlanNote: 'Protected plan (history kept): {title}',
+    reclaimScopeConversation: 'Action Scope: current conversation only',
+    reclaimScopePlan: 'Action Scope: current plan only',
+    reclaimScopeGlobal: 'Action Scope: all conversations (global)',
+    reclaimProtectedPlanNote: 'Active task (untouched): {title}',
     reclaimDirtyListHeader: 'Unmerged worktrees to be force-deleted:',
     reclaimDirtyTruncatedNotice:
       '+{extra} more unmerged worktree(s) not listed (showing {shown} of {total}); only the {shown} listed confirmed item(s) will be deleted in this action.',
@@ -1027,6 +1031,11 @@ export const DICTIONARIES = {
     cardHeaderCreateTeamOne: 'Create Team · Launching {count} Subagent',
     cardHeaderAddWorkers: 'Add Workers · Adding {count} Subagents',
     cardHeaderAddWorkersOne: 'Add Workers · Adding {count} Subagent',
+    cardHeaderAddLaunched: 'Added to Team · Running ({count} Subagents)',
+    cardHeaderAddLaunchedOne: 'Added to Team · Running ({count} Subagent)',
+    cardHeaderAddAuto: 'Auto-Added to Team ({count} Subagents)',
+    cardHeaderAddAutoOne: 'Auto-Added to Team ({count} Subagent)',
+    cardTeamSuffix: ' · Team "{teamName}"',
     cardSubCreateTeam:
       "{title} · Creates this conversation's persistent team; edit freely before launching",
     cardSubAddWorkers:
@@ -1043,6 +1052,8 @@ export const DICTIONARIES = {
       'Open Codex Swarm live monitor panel (available while this task is running)',
     workerNonResumableArchived: '❄️ Archived (frozen read-only history)',
     histSectionTitle: 'Previous Tasks & Archived Subagents ({count})',
+    histSectionTitleOtherTasks: 'Other Tasks & Archived Subagents ({count})',
+    histCountActive: '{count} active',
     histCountArchived: '{count} archived',
     histCountIdle: '{count} idle',
     histTaskBadge: 'Task #{taskNumber}',
@@ -1057,6 +1068,8 @@ export const DICTIONARIES = {
     toastWorkerArchived: 'Archived @{name} (history preserved)',
     toastWorkerArchiveDirty:
       'Froze @{name} session; unmerged worktree kept protected',
+    toastWorkerArchivePartial:
+      'Froze @{name} session with warning: {error}',
     toastWorkerArchiveFailed: 'Archive failed: {error}',
     graphLegendCurrentOnlySuffix:
       ' · Current task only ({count} prior/archived hidden)',

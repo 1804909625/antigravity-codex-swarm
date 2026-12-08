@@ -2910,7 +2910,7 @@ test('v2.7.4 UI/Backend: i18n parity, hardened resumability (policy block / offl
 
   const { frame } = host;
   await frame.locator('#conv-plan-bar').waitFor({ state: 'visible' });
-  assert.match(await frame.locator('#lbl-conv-plan-picker').textContent(), /历史 · 共 3 轮/);
+  assert.match(await frame.locator('#lbl-conv-plan-picker').textContent(), /任务 · 共 3 轮/);
 
   // Failed turn must NEVER get a bright green .is-resumable badge; must show neutral partial count "1/5 可续聊"
   const badgeCls = await frame.locator('#conv-turn-badge').getAttribute('class');
@@ -3006,7 +3006,7 @@ test('v2.7.4 UI/Backend: i18n parity, hardened resumability (policy block / offl
       try {
         const mf = mHost.frame;
         await mf.locator('#conv-plan-bar').waitFor({ state: 'visible' });
-        assert.match(await mf.locator('#lbl-conv-plan-picker').textContent(), /History · 3 turns/);
+        assert.match(await mf.locator('#lbl-conv-plan-picker').textContent(), /Tasks · 3 turns/);
         assert.equal((await mf.locator('#conv-turn-badge').textContent()).trim(), '1/5 resumable');
 
         // Overview overflow & contrast

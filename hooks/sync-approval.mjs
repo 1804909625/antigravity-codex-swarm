@@ -497,7 +497,7 @@ function getActiveSessionTeamForConversation(store, conversationId) {
   const activePlans = plans.filter((p) => {
     if (!p || !p.id) return false;
     const st = String(p.status || '').trim();
-    if (st === 'launched' || st === 'approved' || st === 'auto_approved' || st === 'awaiting_approval') {
+    if (st === 'launched' || st === 'approved' || st === 'auto_approved') {
       return true;
     }
     try {
@@ -508,8 +508,14 @@ function getActiveSessionTeamForConversation(store, conversationId) {
     }
   });
   if (activePlans.length === 0) return null;
-  const oldest = activePlans[activePlans.length - 1];
-  const latest = activePlans[0];
+  const sortedAsc = [...activePlans].sort((a, b) => {
+    const ta = Date.parse(a.createdAt || a.updatedAt || '') || 0;
+    const tb = Date.parse(b.createdAt || b.updatedAt || '') || 0;
+    if (ta !== tb) return ta - tb;
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  });
+  const oldest = sortedAsc[0];
+  const latest = sortedAsc[sortedAsc.length - 1];
   return {
     teamId: oldest.teamId || latest.teamId || `team_${cid.slice(0, 12)}`,
     teamName: oldest.teamName || oldest.swarmTitle || latest.swarmTitle || 'Codex Swarm Team',

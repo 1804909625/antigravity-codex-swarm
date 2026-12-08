@@ -598,6 +598,7 @@ async function refresh(planId = state.planId, isBackground = false, opts = {}) {
     const prevEffectiveLocale = getLocale();
     const prevUnavailable = state.planUnavailable;
     const prevUpdatedAt = state.renderedUpdatedAt;
+    const prevPluginEntryActive = Boolean(state.dashboard?.pluginEntryActive);
 
     const nextDashLocale = sc.settings?.locale ? normalizeLocale(sc.settings.locale) : null;
     if (nextDashLocale && state.lastDashboardLocale && nextDashLocale !== state.lastDashboardLocale) {
@@ -613,6 +614,8 @@ async function refresh(planId = state.planId, isBackground = false, opts = {}) {
     const revisionChanged = Boolean(
       !unavailable && nextUpdatedAt && prevUpdatedAt && nextUpdatedAt !== prevUpdatedAt,
     );
+    const pluginEntryChanged =
+      prevPluginEntryActive !== Boolean(sc.pluginEntryActive);
     const nextEffectiveLocale = state.localeOverride
       ? normalizeLocale(state.localeOverride)
       : nextDashLocale || state.hostLocale || normalizeLocale(null);
@@ -625,7 +628,13 @@ async function refresh(planId = state.planId, isBackground = false, opts = {}) {
       (state.rejectOpen ||
         (activeEl && ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl.tagName)));
 
-    if (isBackground && !statusChanged && !localeChanged && !revisionChanged) {
+    if (
+      isBackground &&
+      !statusChanged &&
+      !localeChanged &&
+      !revisionChanged &&
+      !pluginEntryChanged
+    ) {
       scheduleStatusPoll();
       return true;
     }
@@ -1562,15 +1571,27 @@ function render() {
     footerHtml = `<div class="card-footer-bar"><span class="sync-note">${escapeHtml(t(loc, 'readonlyFooterCancelled'))}</span></div>`;
   } else if (isAutoApproved) {
     tone = 'ok';
-    headerTitle = tPlural(loc, 'cardHeaderAuto', count);
-    headerSub = t(loc, 'cardSubAuto', { title: plan.swarmTitle });
+    headerTitle = isAddWorkers
+      ? tPlural(loc, 'cardHeaderAddAuto', count)
+      : tPlural(loc, 'cardHeaderAuto', count);
+    const teamSuffix =
+      isAddWorkers && plan.teamName
+        ? t(loc, 'cardTeamSuffix', { teamName: plan.teamName })
+        : '';
+    headerSub = `${t(loc, 'cardSubAuto', { title: plan.swarmTitle })}${teamSuffix}`;
     badgeText = t(loc, 'badgeAutoApproved');
     const entryBtnHtml = renderPluginEntryButtonHtml(plan, loc);
     footerHtml = `<div class="card-footer-bar"><span class="sync-note ok">${escapeHtml(t(loc, 'readonlyFooterAuto'))}</span>${entryBtnHtml ? `<div class="card-footer-actions">${entryBtnHtml}</div>` : ''}</div>`;
   } else if (plan.status === 'launched') {
     tone = 'ok';
-    headerTitle = tPlural(loc, 'cardHeaderLaunched', count);
-    headerSub = t(loc, 'cardSubLaunched', { title: plan.swarmTitle });
+    headerTitle = isAddWorkers
+      ? tPlural(loc, 'cardHeaderAddLaunched', count)
+      : tPlural(loc, 'cardHeaderLaunched', count);
+    const teamSuffix =
+      isAddWorkers && plan.teamName
+        ? t(loc, 'cardTeamSuffix', { teamName: plan.teamName })
+        : '';
+    headerSub = `${t(loc, 'cardSubLaunched', { title: plan.swarmTitle })}${teamSuffix}`;
     badgeText = t(loc, 'badgeLaunched');
     const entryBtnHtml = renderPluginEntryButtonHtml(plan, loc);
     if (state.pendingNotifyMessage && state.notifyState === 'failed') {

@@ -3983,11 +3983,27 @@ function patchMonitorViews() {
   requestAnimationFrame(syncTabIndicator);
 }
 
+function isWorkerStateArchived(eff, st) {
+  const norm = normalizeAvatarStatus(eff);
+  if (norm === 'running' || norm === 'stopping') return false;
+  return Boolean(st && (st.archivedAt || st.memoryState === 'archived' || st.sessionReclaimedAt));
+}
+
+function isHistoricalEntryActive(hw) {
+  if (!hw) return false;
+  if (hw.active === true) return true;
+  const st = String(hw.status || '').trim();
+  return st === 'running' || st === 'stopping' || st === 'pending';
+}
+
 function renderHistoricalWorkersDisclosureHtml(panelKey, historicalWorkers, loc) {
   if (!Array.isArray(historicalWorkers) || historicalWorkers.length === 0) return '';
   const isOpen = panelKey === 'members' ? Boolean(state.membersHistoryOpen) : Boolean(state.overviewHistoryOpen);
-  const archivedCount = historicalWorkers.filter((hw) => hw.archived).length;
-  const idleCount = historicalWorkers.length - archivedCount;
+  const activeCount = historicalWorkers.filter(isHistoricalEntryActive).length;
+  const archivedCount = historicalWorkers.filter((hw) => !isHistoricalEntryActive(hw) && hw.archived).length;
+  const idleCount = historicalWorkers.length - archivedCount - activeCount;
+  const hasNewerOrActive = historicalWorkers.some((hw) => hw.isNewerThanCurrent || isHistoricalEntryActive(hw));
+  const titleKey = hasNewerOrActive ? 'histSectionTitleOtherTasks' : 'histSectionTitle';
   const btnId = panelKey === 'members' ? 'btn-toggle-members-history' : 'btn-toggle-overview-history';
   const accId = panelKey === 'members' ? 'members-history-acc' : 'overview-history-acc';
 
@@ -3996,21 +4012,31 @@ function renderHistoricalWorkersDisclosureHtml(panelKey, historicalWorkers, loc)
       const key = `${hw.planId}:${hw.workerName}`;
       const detailOpen = state.expandedHistoricalKeys.has(key);
       const isArchiving = state.archivingWorkers.has(key);
+      const isActive = isHistoricalEntryActive(hw);
+      const isArchived = !isActive && Boolean(hw.archived);
       const av = getWorkerAvatar(hw.workerName, []);
-      const badgeCls = hw.archived ? 'chip is-archived' : 'history-meta-pill';
-      const badgeTxt = hw.archived ? t(loc, 'histBadgeArchived') : t(loc, 'histBadgeIdle');
+      const badgeCls = isActive
+        ? 'chip accent'
+        : isArchived
+          ? 'chip is-archived'
+          : 'history-meta-pill';
+      const badgeTxt = isActive
+        ? statusLabel(hw.status || 'running', loc, 'worker')
+        : isArchived
+          ? t(loc, 'histBadgeArchived')
+          : t(loc, 'histBadgeIdle');
       const files = Array.isArray(hw.changedFiles) ? hw.changedFiles : [];
       const durTxt = hw.lastDurationMs ? formatDurationMs(hw.lastDurationMs) : '';
-      const archiveBtnHtml = !hw.archived
+      const archiveBtnHtml = !isActive && !isArchived
         ? `<button type="button" class="dala-ghost-pill dala-trans hist-archive-btn" data-archive-plan="${escapeHtml(hw.planId)}" data-archive-worker="${escapeHtml(hw.workerName)}" ${isArchiving ? 'disabled' : ''} title="${escapeHtml(t(loc, 'histArchiveBtnTitle'))}">${escapeHtml(isArchiving ? t(loc, 'histArchivingBtn') : t(loc, 'histArchiveBtn'))}</button>`
         : '';
 
       return `
-        <div class="hist-worker-card${hw.archived ? ' is-archived' : ''}" data-hist-worker="${escapeHtml(key)}" data-archived="${hw.archived ? 'true' : 'false'}">
+        <div class="hist-worker-card${isArchived ? ' is-archived' : ''}" data-hist-worker="${escapeHtml(key)}" data-archived="${isArchived ? 'true' : 'false'}" data-active="${isActive ? 'true' : 'false'}">
           <div class="hist-worker-row dala-trans" data-toggle-hist-worker="${escapeHtml(key)}" role="button" tabindex="0" aria-expanded="${detailOpen ? 'true' : 'false'}">
             <div class="hist-worker-left">
               <span class="caret-rot${detailOpen ? ' is-open' : ''}">›</span>
-              ${renderAvatarBadge(av, 28, hw.status || 'completed', hw.archived ? 'st-archived' : '')}
+              ${renderAvatarBadge(av, 28, hw.status || 'completed', isArchived ? 'st-archived' : '')}
               <div class="hist-worker-info">
                 <div class="hist-worker-head">
                   <span class="mono" style="font-size:12px;font-weight:500;color:var(--fg);">@${escapeHtml(hw.workerName)}</span>
@@ -4055,9 +4081,10 @@ function renderHistoricalWorkersDisclosureHtml(panelKey, historicalWorkers, loc)
       >
         <div class="history-disclosure-left">
           <span class="caret-rot${isOpen ? ' is-open' : ''}" aria-hidden="true">›</span>
-          <span class="history-disclosure-title">${escapeHtml(t(loc, 'histSectionTitle', { count: historicalWorkers.length }))}</span>
+          <span class="history-disclosure-title">${escapeHtml(t(loc, titleKey, { count: historicalWorkers.length }))}</span>
         </div>
         <div class="history-disclosure-meta">
+          ${activeCount > 0 ? `<span class="chip accent">${escapeHtml(t(loc, 'histCountActive', { count: activeCount }))}</span>` : ''}
           ${archivedCount > 0 ? `<span class="history-meta-pill">${escapeHtml(t(loc, 'histCountArchived', { count: archivedCount }))}</span>` : ''}
           ${idleCount > 0 ? `<span class="history-meta-pill">${escapeHtml(t(loc, 'histCountIdle', { count: idleCount }))}</span>` : ''}
         </div>
@@ -4246,7 +4273,8 @@ function patchOverviewSubView(plan, workerStates) {
       const eff = getWorkerEffectiveStatus(plan, st);
       const rInfo = resolveUiWorkerResumability(plan, w, st);
       const retrying = state.retryingWorkers.has(`${plan.id}:${w.name}`) ? '1' : '0';
-      return `${w.name}:${eff}:${rInfo.resumable ? '1' : '0'}:${rInfo.reason || ''}:${retrying}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${st?.turns?.length || 0}:${fastTextHash(st?.currentActivity || '')}:${fastTextHash(st?.lastMessage || '')}`;
+      const archivedFlag = isWorkerStateArchived(eff, st) ? '1' : '0';
+      return `${w.name}:${eff}:${archivedFlag}:${rInfo.resumable ? '1' : '0'}:${rInfo.reason || ''}:${retrying}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${st?.turns?.length || 0}:${fastTextHash(st?.currentActivity || '')}:${fastTextHash(st?.lastMessage || '')}`;
     })
     .join('|')}`;
 
@@ -4257,7 +4285,7 @@ function patchOverviewSubView(plan, workerStates) {
       dom.overviewHistorySection.innerHTML = '';
     } else {
       const histSig = `${loc}|${state.overviewHistoryOpen ? '1' : '0'}|${[...state.expandedHistoricalKeys].join(',')}|${[...state.archivingWorkers].join(',')}|${historicalWorkers
-        .map((hw) => `${hw.planId}:${hw.workerName}:${hw.archived ? '1' : '0'}:${hw.status || ''}:${fastTextHash(hw.summary || '')}`)
+        .map((hw) => `${hw.planId}:${hw.workerName}:${hw.active ? '1' : '0'}:${hw.isNewerThanCurrent ? '1' : '0'}:${hw.archived ? '1' : '0'}:${hw.status || ''}:${fastTextHash(hw.summary || '')}`)
         .join('|')}`;
       dom.overviewHistorySection.hidden = false;
       if (dom.overviewHistorySection.dataset.sig !== histSig) {
@@ -4283,11 +4311,12 @@ function patchOverviewSubView(plan, workerStates) {
       const eff = getWorkerEffectiveStatus(plan, st);
       const sc = statusPalette(eff);
       const av = getWorkerAvatar(w.name, workers);
+      const archCls = isWorkerStateArchived(eff, st) ? 'st-archived' : '';
       const dur = st?.lastDurationMs ? ` · ${formatDurationMs(st.lastDurationMs)}` : '';
       return `
         <div class="task-check-row dala-trans" data-jump-worker="${escapeHtml(w.name)}" role="button" tabindex="0">
           <div class="task-check-left">
-            ${renderAvatarBadge(av, 22, eff)}
+            ${renderAvatarBadge(av, 22, eff, archCls)}
             <span class="mono" style="color:var(--fg);">@${escapeHtml(w.name)}</span>
             <span class="tiny truncate">${escapeHtml(stripMarkdownInline(w.task || w.role || '', 60))}</span>
           </div>
@@ -4321,10 +4350,11 @@ function patchOverviewSubView(plan, workerStates) {
             : rInfo.reason === 'policy_blocked'
               ? `<span class="thread-resume-tag is-restricted" title="${escapeHtml(t(loc, 'workerPolicyBlockedDetail'))}">${escapeHtml(t(loc, 'workerPolicyBlockedTag'))}</span>`
               : '';
+      const archCls = isWorkerStateArchived(eff, st) ? 'st-archived' : '';
       return `
         <div class="dala-row-card dala-trans thread-row" data-jump-worker="${escapeHtml(w.name)}" role="button" tabindex="0" title="${escapeHtml(rowTitle)}">
           <div class="thread-left">
-            ${renderAvatarBadge(av, 34, eff)}
+            ${renderAvatarBadge(av, 34, eff, archCls)}
             <div class="thread-text">
               <div class="thread-head">
                 <span class="thread-name mono">@${escapeHtml(w.name)}</span>
@@ -4363,9 +4393,10 @@ function patchOverviewSubView(plan, workerStates) {
       const eff = getWorkerEffectiveStatus(plan, st);
       const sc = statusPalette(eff);
       const av = getWorkerAvatar(w.name, workers);
+      const archCls = isWorkerStateArchived(eff, st) ? 'st-archived' : '';
       return `
         <div class="dala-row-card dala-trans team-tile is-clickable" data-jump-worker="${escapeHtml(w.name)}" role="button" tabindex="0">
-          ${renderAvatarBadge(av, 42, eff)}
+          ${renderAvatarBadge(av, 42, eff, archCls)}
           <div class="team-tile-info">
             <div class="team-tile-top">
               <span class="team-tile-name mono">@${escapeHtml(w.name)}</span>
@@ -5247,6 +5278,7 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
   const isStopping = eff === 'stopping';
   const isRun = norm === 'running';
   const resumeInfo = resolveUiWorkerResumability(plan, activeWorker, activeSt);
+  const isArchived = resumeInfo.reason === 'archived';
   const isReclaimed = resumeInfo.reason === 'session_reclaimed';
   const isWorkdirRemoved = resumeInfo.reason === 'workdir_removed';
   const isPolicyBlocked = resumeInfo.reason === 'policy_blocked';
@@ -5255,35 +5287,39 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
   const hasThread = Boolean(activeSt?.threadId);
   const canSend = hasThread && canResumeInFeed && !isRun && !isStopping && !isSending;
 
-  const placeholder = isReclaimed
-    ? t(loc, 'followupDisabledReclaimed')
-    : isWorkdirRemoved
-      ? t(loc, 'followupDisabledWorkdirRemoved')
-      : isStopping
-        ? t(loc, 'composerPlaceholderStopping', { name: activeWorker.name })
-        : isRun
-          ? t(loc, 'composerPlaceholderRunning', { name: activeWorker.name })
+  const placeholder = isArchived
+    ? t(loc, 'followupDisabledArchived')
+    : isReclaimed
+      ? t(loc, 'followupDisabledReclaimed')
+      : isWorkdirRemoved
+        ? t(loc, 'followupDisabledWorkdirRemoved')
+        : isStopping
+          ? t(loc, 'composerPlaceholderStopping', { name: activeWorker.name })
+          : isRun
+            ? t(loc, 'composerPlaceholderRunning', { name: activeWorker.name })
+            : !hasThread
+              ? t(loc, 'followupDisabledNoThread')
+              : t(loc, 'composerPlaceholder', { name: activeWorker.name });
+
+  const hintText = isArchived
+    ? t(loc, 'followupDisabledArchived')
+    : isReclaimed
+      ? t(loc, 'followupDisabledReclaimed')
+      : isWorkdirRemoved
+        ? t(loc, 'followupDisabledWorkdirRemoved')
+        : isStopping
+          ? t(loc, 'composerHintStopping')
           : !hasThread
             ? t(loc, 'followupDisabledNoThread')
-            : t(loc, 'composerPlaceholder', { name: activeWorker.name });
-
-  const hintText = isReclaimed
-    ? t(loc, 'followupDisabledReclaimed')
-    : isWorkdirRemoved
-      ? t(loc, 'followupDisabledWorkdirRemoved')
-      : isStopping
-        ? t(loc, 'composerHintStopping')
-        : !hasThread
-          ? t(loc, 'followupDisabledNoThread')
-          : isPolicyBlocked
-            ? t(loc, 'composerHintPolicyBlocked')
-            : norm === 'failed'
-              ? t(loc, 'composerHintFailed')
-              : norm === 'interrupted'
-                ? t(loc, 'composerHintInterrupted')
-                : isRun
-                  ? t(loc, 'composerHintRunning')
-                  : t(loc, 'composerHintReady');
+            : isPolicyBlocked
+              ? t(loc, 'composerHintPolicyBlocked')
+              : norm === 'failed'
+                ? t(loc, 'composerHintFailed')
+                : norm === 'interrupted'
+                  ? t(loc, 'composerHintInterrupted')
+                  : isRun
+                    ? t(loc, 'composerHintRunning')
+                    : t(loc, 'composerHintReady');
 
   const tokTxt = formatWorkerTokens(activeSt, loc);
   const sendLabel = isSending
@@ -5375,7 +5411,7 @@ function patchMembersSubView() {
     : [];
 
   const histSigPart = historicalWorkers
-    .map((hw) => `${hw.planId}:${hw.workerName}:${hw.archived ? '1' : '0'}:${hw.status || ''}`)
+    .map((hw) => `${hw.planId}:${hw.workerName}:${hw.active ? '1' : '0'}:${hw.isNewerThanCurrent ? '1' : '0'}:${hw.archived ? '1' : '0'}:${hw.status || ''}`)
     .join(',');
   const sig = `${loc}|${plan.id}|${state.stopSingleArmed || ''}|${state.membersHistoryOpen ? '1' : '0'}|${[...state.expandedHistoricalKeys].join(',')}|${[...state.archivingWorkers].join(',')}|${histSigPart}|${[...state.retryingWorkers].join(',')}|${[...state.expandedMembers].join(',')}|${workers
     .map((w) => {
@@ -5387,7 +5423,8 @@ function patchMembersSubView() {
         eff === 'stopping' ||
         state.stoppingKeys.has(singleStopKey) ||
         state.stoppingKeys.has(`${plan.id}:__all__`);
-      return `${w.name}:${eff}:${rInfo.resumable ? '1' : '0'}:${rInfo.reason || ''}:${w.workspace || 'share'}:${w.sandbox || ''}:${stopping ? '1' : '0'}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${fastTextHash(st?.lastMessage || '')}:${fastTextHash(st?.currentActivity || '')}:${Boolean(st?.sessionReclaimedAt)}`;
+      const archFlag = isWorkerStateArchived(eff, st) ? '1' : '0';
+      return `${w.name}:${eff}:${archFlag}:${rInfo.resumable ? '1' : '0'}:${rInfo.reason || ''}:${w.workspace || 'share'}:${w.sandbox || ''}:${stopping ? '1' : '0'}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${fastTextHash(st?.lastMessage || '')}:${fastTextHash(st?.currentActivity || '')}:${Boolean(st?.sessionReclaimedAt)}`;
     })
     .join('|')}`;
 
@@ -5438,13 +5475,14 @@ function patchMembersSubView() {
               ? `<span class="member-status-tag is-restricted" title="${escapeHtml(t(loc, 'workerPolicyBlockedDetail'))}">${escapeHtml(t(loc, 'workerPolicyBlockedTag'))}</span>`
               : '';
 
+      const archCls = isWorkerStateArchived(eff, st) ? 'st-archived' : '';
       return `
         <div class="dala-surface member-card">
           <div class="member-head dala-trans" data-toggle-member="${escapeHtml(w.name)}" role="button" tabindex="0" aria-expanded="${open ? 'true' : 'false'}">
             <div class="member-head-top">
               <div class="member-head-left">
                 <span class="caret-rot${open ? ' is-open' : ''}">›</span>
-                ${renderAvatarBadge(av, 32, eff)}
+                ${renderAvatarBadge(av, 32, eff, archCls)}
                 <span class="mono" style="font-size:12.5px;font-weight:500;color:var(--fg);">@${escapeHtml(w.name)}</span>
                 <span class="tiny">${escapeHtml(w.modelDisplayName || w.model)} · ${escapeHtml(w.reasoningEffort || 'high')}</span>
               </div>
@@ -7115,7 +7153,10 @@ async function runProactiveReclaim(
       const s = sc.summary;
       const failedCount = (s.failedSessions || 0) + (s.failedWorktrees || 0);
       const totalCleaned =
-        (s.reclaimedSessions || 0) + (s.reclaimedWorktrees || 0) + (s.reclaimedPlans || 0);
+        (s.reclaimedSessions || 0) +
+        (s.reclaimedWorktrees || 0) +
+        (s.reclaimedPlans || 0) +
+        (s.archivedWorkers || 0);
       if (failedCount > 0 || (Array.isArray(s.errors) && s.errors.length > 0)) {
         showToast(
           t(loc, 'toastReclaimFailedItems', {
@@ -7144,6 +7185,15 @@ async function runProactiveReclaim(
             dirty: s.skippedDirtyWorktrees || 0,
           }),
           'warn',
+        );
+      } else if (s.archiveOnly === true || ((s.archivedWorkers || 0) > 0 && (s.reclaimedPlans || 0) === 0)) {
+        showToast(
+          t(loc, 'toastArchiveDone', {
+            archived: s.archivedWorkers || 0,
+            sessions: s.reclaimedSessions || 0,
+            worktrees: s.reclaimedWorktrees || 0,
+          }),
+          'success',
         );
       } else {
         showToast(
@@ -7183,7 +7233,19 @@ async function archiveWorkerAction(planId, workerName) {
     }
     const sc = res?.structuredContent || {};
     const loc = getLocale();
-    if (sc.skippedDirtyWorktree) {
+    const errs = Array.isArray(sc.errors) ? sc.errors : [];
+    if (sc.archived === false) {
+      throw new Error(errs.join('; ') || sc.partialError || 'Archive failed');
+    }
+    if (sc.partialError || errs.length > 0) {
+      showToast(
+        t(loc, 'toastWorkerArchivePartial', {
+          name: workerName,
+          error: sc.partialError || errs.join('; '),
+        }),
+        'warn',
+      );
+    } else if (sc.skippedDirtyWorktree) {
       showToast(t(loc, 'toastWorkerArchiveDirty', { name: workerName }), 'warn');
     } else {
       showToast(t(loc, 'toastWorkerArchived', { name: workerName }), 'success');

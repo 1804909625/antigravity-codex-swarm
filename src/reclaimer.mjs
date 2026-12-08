@@ -1483,15 +1483,24 @@ export class CodexResourceReclaimer {
           }
         }
 
-        // 3. Freeze & compact into permanent read-only historical snapshot
-        const frozenPatch = buildArchivedWorkerStatePatch(currentState, nowIso);
-        currentState = this.store.upsertWorkerState(pid, wName, frozenPatch);
+        // 3. Freeze & compact ONLY after all registered Codex sessions have been released
+        const remainingSessionIds = getUnreclaimedSessionIds(currentState);
+        let archived = false;
+        if (remainingSessionIds.length === 0) {
+          const frozenPatch = buildArchivedWorkerStatePatch(currentState, nowIso);
+          currentState = this.store.upsertWorkerState(pid, wName, frozenPatch);
+          archived = true;
+        } else if (errors.length > 0) {
+          currentState = this.store.upsertWorkerState(pid, wName, {
+            reclaimError: errors.join('; '),
+          });
+        }
 
         return {
-          archived: true,
+          archived,
           planId: pid,
           workerName: wName,
-          archivedAt: currentState.archivedAt,
+          archivedAt: currentState.archivedAt || null,
           releasedSession,
           removedWorktree,
           skippedDirtyWorktree,

@@ -840,9 +840,14 @@ export function createCodexSwarmServer({
       firstPlan.teamName || activePlan?.teamName || firstPlan.swarmTitle || activePlan?.swarmTitle || 'Codex Swarm',
     ).trim();
 
+    const currentTaskNumber = activePlan
+      ? turnNumberById.get(activePlan.id) || activePlan.taskNumber || allExecuted.length || 1
+      : allExecuted.length || 1;
+
     const historicalWorkers = [];
     let archivedWorkersCount = 0;
     let idleHistoricalWorkersCount = 0;
+    let activeOtherWorkersCount = 0;
 
     for (const p of allExecuted) {
       if (!p || !p.id || (activePlan && p.id === activePlan.id)) continue;
@@ -864,13 +869,21 @@ export function createCodexSwarmServer({
         }
       }
       const taskNumber = turnNumberById.get(p.id) || p.taskNumber || 1;
+      const isNewerThanCurrent = Boolean(activePlan && taskNumber > currentTaskNumber);
       for (const wName of orderedNames) {
         const wSpec = roster.find((w) => w?.name === wName) || {};
         const ws = stateByName.get(wName) || null;
-        const archived = Boolean(
-          ws?.archivedAt || ws?.memoryState === 'archived' || ws?.sessionReclaimedAt,
-        );
-        if (archived) archivedWorkersCount++;
+        const resolvedStatus = ws?.status || (p.status === 'launched' ? 'running' : 'completed');
+        const isActive =
+          resolvedStatus === 'running' ||
+          resolvedStatus === 'stopping' ||
+          resolvedStatus === 'pending' ||
+          !TERMINAL_STATUS_SET.has(resolvedStatus);
+        const archived =
+          !isActive &&
+          Boolean(ws?.archivedAt || ws?.memoryState === 'archived' || ws?.sessionReclaimedAt);
+        if (isActive) activeOtherWorkersCount++;
+        else if (archived) archivedWorkersCount++;
         else idleHistoricalWorkersCount++;
 
         const rawSummary = String(ws?.lastMessage || ws?.error || ws?.currentActivity || '')
@@ -887,7 +900,9 @@ export function createCodexSwarmServer({
           reasoningEffort: ws?.reasoningEffort || wSpec.reasoningEffort || '',
           sandbox: ws?.sandbox || wSpec.sandbox || 'workspace-write',
           workspace: ws?.workspace || wSpec.workspace || 'share',
-          status: ws?.status || 'completed',
+          status: resolvedStatus,
+          active: isActive,
+          isNewerThanCurrent,
           archived,
           archivedAt: ws?.archivedAt || ws?.sessionReclaimedAt || null,
           finishedAt: ws?.finishedAt || ws?.updatedAt || p.updatedAt || null,
@@ -902,10 +917,6 @@ export function createCodexSwarmServer({
       }
     }
 
-    const currentTaskNumber = activePlan
-      ? turnNumberById.get(activePlan.id) || activePlan.taskNumber || allExecuted.length || 1
-      : allExecuted.length || 1;
-
     return {
       teamId,
       teamName,
@@ -915,6 +926,7 @@ export function createCodexSwarmServer({
       historicalWorkers,
       archivedWorkersCount,
       idleHistoricalWorkersCount,
+      activeOtherWorkersCount,
     };
   }
 
@@ -2153,11 +2165,17 @@ export function createCodexSwarmServer({
             ? '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}`, output a concise 1-line launch status with `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` in the SAME turn, and follow the `autoWakeAvailable` result from `codex_swarm_run` (end turn if `true`, otherwise wait via `codex_swarm_wait{planId}`).'
             : '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}`, output a concise 1-line launch status with `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` in the SAME turn, and then wait via `codex_swarm_wait{planId}`.';
 
+      const pluginEntryActive = computePluginEntryActive({
+        activePlan: plan,
+        workerStates: [],
+        executedRawPlans: [],
+      });
       return {
         content: [{ type: 'text', text: md + warningsNote + nextStepNote }],
         structuredContent: {
           plan,
           conversationId: plan.conversationId || null,
+          pluginEntryActive,
           ...(resolved.warnings && resolved.warnings.length > 0
             ? {
                 warnings: resolved.warnings,
@@ -2538,6 +2556,18 @@ export function createCodexSwarmServer({
           : autoWakeAvailable
             ? `Approved & launched ${launched.workers.length} Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Sidecar auto-wake is ACTIVE — output a concise 1-line status with \`[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)\` and END YOUR TURN IMMEDIATELY (zero polling; Sidecar will automatically wake this conversation on any worker state change and when all workers settle).`
             : `Approved & launched ${launched.workers.length} Codex worker(s) for plan \`${launched.plan.id}\` ("${launched.plan.swarmTitle}"). Sidecar auto-wake is unavailable${armErrSuffix}; fall back to \`codex_swarm_wait{planId: "${launched.plan.id}"}\` to collect results.`;
+        const executedForEntry = launched.plan.conversationId
+          ? store.listPlansForConversation(launched.plan.conversationId, 0, {
+              executedOnly: true,
+            })
+          : [];
+        const pluginEntryActive =
+          !settledNow &&
+          computePluginEntryActive({
+            activePlan: launched.plan,
+            workerStates: store.listWorkerStates(launched.plan.id),
+            executedRawPlans: executedForEntry,
+          });
         return {
           content: [
             {
@@ -2549,6 +2579,7 @@ export function createCodexSwarmServer({
             ...launched,
             autoWakeAvailable,
             settled: settledNow,
+            pluginEntryActive,
             ...(armError ? { autoWakeError: armError } : {}),
           },
         };
@@ -3377,11 +3408,35 @@ export function createCodexSwarmServer({
           workerName: wName,
           forceDirtyWorktrees: Boolean(args.forceDirtyWorktrees),
         });
+        const errs = Array.isArray(result.errors) ? result.errors : [];
+        if (!result.archived) {
+          const errMsg =
+            errs.join('; ') ||
+            `Failed to release Codex session for worker "${wName}"; worker was not archived.`;
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `ARCHIVE_FAILED: ${errMsg}` }],
+            structuredContent: {
+              archived: false,
+              errorCode: 'ARCHIVE_FAILED',
+              planId: result.planId,
+              workerName: result.workerName,
+              archivedAt: result.archivedAt,
+              releasedSession: result.releasedSession,
+              removedWorktree: result.removedWorktree,
+              skippedDirtyWorktree: result.skippedDirtyWorktree,
+              errors: errs,
+            },
+          };
+        }
         return {
           content: [
             {
               type: 'text',
-              text: `Archived worker "${wName}" (history preserved, memory released).`,
+              text:
+                errs.length > 0
+                  ? `Archived worker "${wName}" with warnings: ${errs.join('; ')}`
+                  : `Archived worker "${wName}" (history preserved, memory released).`,
             },
           ],
           structuredContent: {
@@ -3392,7 +3447,8 @@ export function createCodexSwarmServer({
             releasedSession: result.releasedSession,
             removedWorktree: result.removedWorktree,
             skippedDirtyWorktree: result.skippedDirtyWorktree,
-            errors: result.errors,
+            errors: errs,
+            ...(errs.length > 0 ? { partialError: errs.join('; ') } : {}),
           },
         };
       } catch (err) {

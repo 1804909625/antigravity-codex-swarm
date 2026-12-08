@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | **English (Current)**
 
-> A minimal, direct-connect **Google Antigravity** multi-agent plugin (`v2.8.0`) powered directly by OpenAI's official open-source **`@openai/codex-sdk`** (driving the platform-native Rust `codex` binary with **zero native Swarm bridge and zero Gemini relay shell**). Features a **zero-click auto-bound right-side `aux_pane` Conversation Workbench powered by a built-in plugin Sidecar (short-lived `/api/rev` live sync, zero-polling per-worker state-change auto-wake, 4-view live dashboard, full Codex execution timeline, quota monitor & Settings center)**, **per-conversation independent memory and policy overrides**, a **zero-timeout inline approval & revision card (`✓ Approve & Launch` / `Reject (with revision notes)`)**, **strict fail-closed Git worktree isolation**, **live Codex account & quota monitoring**, and an **archive-first (`7d` default retention, collapsed Advanced drawer in Settings) worktree & session cleanup system**.
+> A minimal, direct-connect **Google Antigravity** multi-agent plugin (`v2.8.0`) powered directly by OpenAI's official open-source **`@openai/codex-sdk`** (driving the platform-native Rust `codex` binary with **zero native Swarm bridge and zero Gemini relay shell**). Features a **single persistent session team per conversation (dual-mode Create-Team / Add-Workers zero-timeout inline approval card with an active-only `Open Panel ↗` entry)**, a **zero-click auto-bound right-side `aux_pane` Sidecar Workbench (`/api/rev` live sync, zero-polling auto-wake, 4-view dashboard, and default-collapsed historical/archived workers)**, **3-layer coordinator anti-escape defense (`PreToolUse` hard deny + `rules/codex-swarm.md` + post-compaction `PreInvocation` reminder) & role-scoped anti-noise guardrails**, **strict fail-closed Git worktree isolation**, **live Codex quota monitoring**, and **global non-destructive Scheduled Auto-Archive (`7d` default idle freeze; executed history kept forever)**.
 
 ---
 
@@ -15,22 +15,26 @@
   - Resolves the exact same `plugin_data/codex-swarm` data directory as the MCP server via the shared `src/data-dir.mjs` helper, dispatches allowlisted UI actions through an in-process MCP bridge at `/api/tool`, syncs live updates via short-lived `/api/rev` revision polling (with bounded SSE `/api/events` and coordinator-side zero-polling auto-wake — the Sidecar runs a conditional 2s scan only while a plan is armed), and coordinates cross-process worker stops via persisted `stopRequestedAt` signals;
   - Also accessible directly via `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)`; click **`⚙ Settings`** (or the live quota pill) at any time to manage live Codex quotas, global defaults vs per-conversation overrides, and resource reclamation.
 - **4 Flicker-Free Sub-Views (WCAG AA `>= 4.5:1` Dark & Light Themes + 320px/420px Narrow-Pane Layout + `zh-CN` / `en`)**:
-  - **`Overview`**: Mission goal card, collapsible checklist, real worker status badges, and responsive team grid with click-to-inspect navigation;
-  - **`Live Feed`**: Native conversation bubble timeline + compact raw log mode with full expandable Codex command output (single command output capped at **8,000 chars** with Unicode/UTF-8-aware middle truncation and total UTF-8 byte count), reasoning traces, GFM markdown tables (single `agent_message` timeline event capped at **12,000 chars**; per-turn archived event payloads bounded by a **180 KiB** UTF-8 byte budget), smart auto-scroll to the latest message, and an inline single-worker **`Enter` to send (`Shift+Enter` for newline) follow-up composer** calling `codex_worker_send` (`resumeThread()`);
-  - **`Workers`**: Complete multi-turn conversation history (`prompt` & final `response` per turn capped at **40,000 chars**), clickable changed-file pills, and per-card single-worker stop controls (click a worker card header to expand multi-turn details, and click its Feed/Inspect button — **Open Chat Window** / **Follow up** — to open its single-worker Live Feed composer);
-  - **`Graph`**: Pure native SVG organic star constellation with 10 animated honeybee species avatars, drag & relayout controls, and viewport-clamped hover/focus tooltips.
+  - **`Overview`**: Mission goal card, collapsible checklist, active-task worker status badges, and team grid, with a default-collapsed **"Previous Tasks & Archived Subagents"** disclosure below for read-only snapshots and one-click per-worker archiving;
+  - **`Live Feed`**: Native conversation bubble timeline + compact raw log mode with full expandable Codex command output (single command output capped at **8,000 chars** with Unicode/UTF-8-aware middle truncation and total UTF-8 byte count), reasoning traces, GFM markdown tables (single `agent_message` timeline event capped at **12,000 chars**; per-turn archived event payloads bounded by a **180 KiB** UTF-8 byte budget), smart auto-scroll, and a single-worker **`Enter` to send (`Shift+Enter` for newline)** same-task follow-up composer (archived workers stay read-only);
+  - **`Workers`**: Current-task worker cards (complete multi-turn history up to **40,000 chars** per turn, clickable changed-file pills, per-card single-worker stop; click a worker card header to expand multi-turn details, and click **Open Chat Window** / **Follow up** to open its single-worker Live Feed composer), plus a default-collapsed historical/archived workers section below;
+  - **`Graph`**: Pure native SVG organic star constellation with 10 animated honeybee species avatars, **always focused strictly on the current task's workers** (automatically hiding prior/archived bees), with drag & relayout controls.
 
-### 2. Per-Conversation Independent Memory (`conversations/<cid>.json`) & Policy Overrides
+### 2. Persistent Session Team, Per-Conversation Memory (`conversations/<cid>.json`) & Anti-Escape Governance
+- **One Persistent Team Per Conversation (Fresh Workers Per New Task by Default)**: Each conversation owns one persistent team; subsequent tasks calling `codex_plan_create` automatically switch to **`add_workers`** mode to append fresh workers tailored to the new task (keeping prior history frozen/collapsed rather than reusing stale threads), while `codex_worker_send` is reserved for **same-task** follow-ups or rework.
 - **Strict Per-Conversation Isolation & Fail-Closed Settings**: Each conversation's execution history, memory summary, and policy overrides are persisted independently in `plugin_data/codex-swarm/conversations/<cid>.json`. If a conversation settings record is corrupt or unreadable, plan creation/update/approval **fails closed with a retryable error** rather than silently falling back to global `auto` approval.
-- **Executed-Turn Filtering & Memory Badges**:
-  - Unlaunched empty `0/N` drafts (`awaiting_approval` / `cancelled` / `revision_requested` with zero worker execution records) are excluded from conversation turn history, `memorySummary`, and the turn switcher (`#conv-plan-select`), so turn numbering reflects only genuinely executed turns;
-  - Executed turns display clear **`Resumable`** (valid `threadId` with intact working directory/worktree) or **`Archived`** (session reclaimed or directory removed) badges.
-- **Cross-Turn Memory Exposure**: A single preflight call to `codex_list_models({ conversationId })` returns the conversation's `effectiveSettings`, `overrideActive` state, and `conversationMemory` (prior goals, changed files, worker summaries, and `resumable` thread IDs), letting the coordinator directly resume an existing worker thread via `codex_worker_send` instead of repeating read-only exploration.
+- **Executed-Task Filtering & Context Memory**:
+  - Unlaunched empty `0/N` drafts are excluded from conversation memory and the task switcher (`#conv-plan-select`);
+  - Calling `codex_list_models({ conversationId })` exposes `effectiveSettings`, `overrideActive`, and `conversationMemory` (prior goals, changed files, and concise findings) so the coordinator writes accurate handoff briefs for fresh workers without repeating solved exploration.
+- **3-Layer Coordinator Anti-Escape & Role-Scoped Anti-Noise Guardrails (Under the Hood, Zero UI Clutter)**:
+  - `hooks.json` + `hooks/sync-approval.mjs` enforce a code-level `PreToolUse` hard deny against native `invoke_subagent` (exempting host-exclusive `browser` / `image-generator`) and native `swarm` tools whenever a conversation has an active Codex Swarm team;
+  - Always-on `rules/codex-swarm.md` plus a 1-time post-compaction `PreInvocation` reminder (`[CODEX_SWARM_SESSION_GUARD]` after `CHECKPOINT`) keep the coordinator strictly inside Codex Swarm even after 500k auto-compaction;
+  - `src/codex-runner.mjs` injects role-scoped anti-noise and minimal-root-cause discipline (requiring zero-finding PASS excellence and `file:line` real-path evidence for auditors/testers).
 - **Per-Conversation Policy Overrides & Safe Reset**: In the bound `aux_pane` Settings screen, toggle between **`Edit Global Defaults`** and **`Edit Session Overrides`** to customize approval mode, model selection mode, default model/effort, or whitelist/effort locks solely for that conversation, with a two-step inline confirmation for **`Reset Overrides`** showing the exact override count.
 
-### 3. Zero-Timeout Inline Approval & Revision Card (Replaces `ask_question`)
-- **Built-In Approve & Revision Controls**: `codex_plan_create` renders a live-saving inline roster card (editable worker names, models, reasoning efforts, workspace modes, and task briefs) with built-in action controls — **no `ask_question` prompts and zero waiting timeout**:
-  - **`✓ Approve & Launch`**: Flushes pending inline edits, calls `codex_plan_approve({ decision: "approve", launch: true })` to launch all Codex workers in `< 1s`, and wakes the coordinator;
+### 3. Dual-Mode Inline Approval Card (Create Team / Add Workers) & Active-Only Panel Entry
+- **Built-In Dual-Mode Approve & Revision Controls**: `codex_plan_create` automatically distinguishes **`New Team` (`create_team`)** vs **`Add Workers` (`add_workers`, showing the persistent team context strip)** on a live-saving inline roster card:
+  - **`✓ Approve & Create Team` / `✓ Approve & Add Workers`**: Flushes pending inline edits and calls `codex_plan_approve({ decision: "approve", launch: true })` to launch workers in `< 1s`; while the task is actively running, the footer shows a temporary **`Open Panel ↗`** button (`sidecar://codex-swarm/codex_swarm_board/`) that disappears automatically and stops polling once the task settles or is superseded;
   - **`Reject` (inline feedback drawer)**:
     - Leave blank and click **`Confirm Reject & Stop`**: Marks the plan `cancelled` locally with **zero extra turns and zero wasted tokens**;
     - Enter feedback and click **`Request Revision ↑`**: Persists `decision: "revise"` and notifies the coordinator to generate a revised roster card; if host message delivery fails, the decision stays safely locked and displays an explicit **`Retry Notify`** button (retrying delivery only without re-submitting approval).
@@ -44,13 +48,13 @@
   - **Never Silently Mutates the Main Repo**: If explicit `share`/`branch` worktree creation fails (for example due to Git `safe.directory` dubious ownership checks, an unborn repository with no commits, or a missing explicit `cwd` throwing `WORKING_DIRECTORY_MISSING`), the runner **refuses to run instead of silently falling back to the main working tree** and surfaces the exact Git stderr message.
 - **Multi-Instance Leases & Cross-Process Stop**: Per-worker `AbortController` + disk heartbeat leases allow `codex_swarm_wait` to recover expired dead-PID leases cleanly to `interrupted`, while cross-process `stopRequestedAt` signals let right-side Sidecar stops cleanly abort workers owned by another process.
 
-### 5. Archive-First Cleanup System (`7d` Default Retention + Default-Collapsed Advanced Drawer + Dirty-Tree Safety)
-- **Archive-First Retention Options**: **`1h` / `4h` / `24h` / `7d` (default)** (`1 / 4 / 24 / 168` hours), tucked inside a **default-collapsed `Advanced · Archive & Worktree Cleanup` drawer** at the bottom of Settings (showing a header badge only when unmerged worktrees exist to prevent accidental clicks), paired with 3s cold-start catch-up and 15-minute `.unref()` sweeps.
+### 5. Global Non-Destructive Scheduled Auto-Archive (`7d` Default Idle Freeze + Permanent History + Dirty-Tree Safety)
+- **Scheduled Auto-Archive (Never Deletes Executed History)**: Located inside the default-collapsed **`Scheduled Auto-Archive`** card in Settings (global schedule: **`1h` / `4h` / `24h` / `7d` (default)**, startup catch-up + 15-minute `.unref()` sweep). Scheduled sweeps, manual safe archiving, and per-worker archiving (`app_archive_worker`) release ledger-registered Codex sessions and clean/merged worktrees, compact verbose command logs, and stamp `archivedAt`/`memoryState: "archived"` while **permanently keeping all executed task and subagent history**.
 - **Ironclad Safety Guarantees**:
   - **Never scans `~/.codex/sessions`**: Serially executes native `codex delete --force <UUID>` only on valid ledger-registered UUIDs;
-  - **Reclaim-vs-Resume Mutex**: Acquires per-worker lease locks and re-reads fresh disk state before deleting any Codex session, worktree, or plan file so active or concurrently resumed workers are never touched;
-  - **Stale Unlaunched Draft Cleanup**: Automatically reclaims expired empty `0/N` drafts beyond TTL while protecting fresh drafts (< 15 min) and `protectPlanId`;
-  - **Dirty Worktree Protection & Flag Validation**: Protects worktrees with uncommitted changes or unmerged commits by default (`reclaimSkipDirtyWorktrees: true`); supports targeted dirty-only cleanup (`dirtyWorktreesOnly: true`, two-step UI confirmation) and explicitly rejects conflicting `dirtyWorktreesOnly: true` + `forceAllFinished: true` (`CONFLICTING_RECLAIM_FLAGS`).
+  - **Archive-vs-Resume Mutex**: Acquires per-worker lease locks before archiving so active or concurrently resumed workers are never touched, and `claimWorkerLease` strictly blocks resuming archived workers (`WORKER_ARCHIVED`);
+  - **0-Worker Abandoned Draft Convergence**: Expired unlaunched empty drafts / 0-worker ghost launches past TTL still converge cleanly while fresh drafts (< 15 min) and active tasks remain protected;
+  - **Dirty Worktree Protection & Flag Validation**: Protects worktrees with uncommitted changes or unmerged commits by default (`reclaimSkipDirtyWorktrees: true`); explicit force-clean requires `dirtyWorktreesOnly: true` + `confirmedDirtyTargets` with two-step UI confirmation and rejects conflicting `dirtyWorktreesOnly: true` + `forceAllFinished: true` (`CONFLICTING_RECLAIM_FLAGS`).
 
 ---
 
@@ -68,7 +72,7 @@
 | `codex_worker_status` | Query live status, activity, `threadId`, token usage, worktree branch, and changed files |
 | `codex_reclaim_resources` | Reclaim finished Codex sessions, clean worktrees, stale unlaunched drafts, or dirty worktrees (`dirtyWorktreesOnly: true`) |
 
-> Additional tools include `codex_get_settings` / `codex_set_settings` (supporting `scope: "global" | "conversation"` and `resetConversationOverrides: true`), `codex_plan_update` (live inline roster autosave), and internal UI state tools (`app_get_dashboard_state`, `app_get_plan_status`, `app_refresh_codex_status`).
+> Additional tools include `codex_get_settings` / `codex_set_settings` (supporting `scope: "global" | "conversation"` and `resetConversationOverrides: true`), `codex_plan_update` (live inline roster autosave), and internal UI tools (`app_get_dashboard_state`, `app_get_plan_status`, `app_refresh_codex_status`, `app_archive_worker`).
 
 ---
 
@@ -140,12 +144,12 @@ node scripts/sync-plugin.mjs --target ~/.gemini/config/plugins/codex-swarm
 
 1. **Configure Defaults, Session Overrides & Monitor Quota in Right-Side Settings**:
    - Open **`Codex Swarm`** in the right auxiliary pane and click **`⚙ Settings`** (or the topbar quota pill) to inspect Codex plan status and `5h`/`7d` + model-specific quota windows;
-   - Switch between **`Edit Global Defaults`** and **`Edit Session Overrides`** to configure **Launch Approval** (`Confirm | Auto-Run`), **Model Strategy** (`Unified Model | Agent Auto`), per-model reasoning efforts, and UI locale (`EN / ZH`), or expand **`Advanced · Archive & Worktree Cleanup`** when needed (`1h / 4h / 24h / 7d (default)`).
+   - Switch between **`Edit Global Defaults`** and **`Edit Session Overrides`** to configure **Launch Approval** (`Confirm | Auto-Run`), **Model Strategy** (`Unified Model | Agent Auto`), per-model reasoning efforts, and UI locale (`EN / ZH`), or expand **`Scheduled Auto-Archive`** when needed (`1h / 4h / 24h / 7d (default)`).
 2. **Confirm Mode (Default)**:
    ```text
    /codex-swarm Refactor auth middleware and add integration tests
    ```
-   Review or edit workers inline on the live-saving roster card, then click **`✓ Approve & Launch`** to start immediately or **`Reject`** to either stop cleanly or send revision feedback.
+   Review or edit workers inline on the live-saving roster card (Create Team or Add Workers to the conversation's persistent team), then click **`✓ Approve & Create Team`** / **`✓ Approve & Add Workers`** to start immediately or **`Reject`** to either stop cleanly or send revision feedback.
 3. **Zero-Click Conversation Workbench in the Right Sidecar Pane**:
    - Open the right auxiliary **`Codex Swarm`** pane to bind automatically to the current conversation: monitor `Overview`, `Live Feed` (with single-worker `Enter` follow-ups / `Shift+Enter` newline), `Workers`, and `Graph`, switch across executed turns (`Resumable` / `Archived`), or configure conversation-specific policy overrides in Settings.
 4. **Auto-Run Mode**:
@@ -161,8 +165,9 @@ node scripts/sync-plugin.mjs --target ~/.gemini/config/plugins/codex-swarm
 antigravity-codex-swarm/
 ├── plugin.json                            # Antigravity plugin manifest (v2.8.0)
 ├── mcp_config.json                        # stdio MCP server configuration (9 eager core tools)
-├── hooks.json                             # SessionStart / PreInvocation / PostToolUse active-conversation hook
-├── hooks/sync-approval.mjs                # Records last-active-conversation.json + full reverse-stream approval sync
+├── hooks.json                             # SessionStart / PreToolUse / PreInvocation / PostToolUse session guard & sync hooks
+├── hooks/sync-approval.mjs                # Active conversation tracking, PreToolUse anti-escape deny, post-compaction guard & approval sync
+├── rules/codex-swarm.md                   # Always-on coordinator boundary rule (survives 500k compaction; scoped to active-team chats)
 ├── sidecars/codex_swarm_board/
 │   ├── sidecar.json                       # Right-side aux_pane Sidecar manifest (SIDECAR_UI_ENTRYPOINT_AUX_PANE)
 │   └── main.mjs                           # Sidecar HTTP server, /api/rev revision sync, auto-wake, bounded SSE /api/events & /api/tool bridge
@@ -187,7 +192,7 @@ antigravity-codex-swarm/
 ├── ui/                                    # Prebuilt self-contained single-file HTML bundles (strict CSP safe)
 ├── scripts/
 │   ├── build-ui.mjs                       # esbuild single-file HTML bundler
-│   └── sync-plugin.mjs                    # Same-volume atomic staged sync, SHA-256/syntax preflight & manifest cleanup
+│   └── sync-plugin.mjs                    # os.tmpdir() atomic staged sync, SHA-256/syntax preflight & manifest cleanup
 └── tests/                                 # Backend concurrency/isolation/Sidecar & Chrome visual/contrast/overflow E2E suite
 ```
 
