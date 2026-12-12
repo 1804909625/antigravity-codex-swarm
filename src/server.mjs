@@ -2305,7 +2305,7 @@ export function createCodexSwarmServer({
     {
       title: 'Approve or Cancel Codex Swarm Plan',
       description:
-        'Idempotently approve, reject/cancel, or return for revision ("revise") a Codex Swarm plan. Omit `workers` to preserve live card edits. Set `launch: true` with decision="approve" to approve and immediately start all Codex workers in one step.',
+        'Idempotently approve, reject/cancel, or return for revision ("revise") a Codex Swarm plan. Omit `workers` to preserve live card edits. Set `launch: true` with decision="approve" to approve and immediately start all workers through the native Codex CLI, preferring the version bundled with Codex Desktop.',
       inputSchema: {
         conversationId: z.string().optional(),
         planId: z.string(),
@@ -2316,7 +2316,7 @@ export function createCodexSwarmServer({
           .boolean()
           .optional()
           .describe(
-            'When true and decision="approve", immediately launch all workers via @openai/codex-sdk in the background and return in <1s.',
+            'When true and decision="approve", launch all workers in the background via the native Codex CLI (Codex Desktop preferred) and return in <1s.',
           ),
         expectedUpdatedAt: z
           .string()
@@ -2573,7 +2573,7 @@ export function createCodexSwarmServer({
     {
       title: 'Run Approved Codex Swarm',
       description:
-        'Validate that a plan is approved, allocate isolated git worktrees for share/branch workers, and immediately launch all Codex workers concurrently via @openai/codex-sdk in the background (returns in <1s). When autoWakeAvailable is true, END YOUR TURN IMMEDIATELY and let Sidecar auto-wake this conversation on any worker state change or final settlement; otherwise fall back to codex_swarm_wait.',
+        'Validate that a plan is approved, allocate isolated git worktrees for share/branch workers, and launch all workers concurrently in the background via the native Codex CLI (Codex Desktop preferred). Returns in <1s. When autoWakeAvailable is true, END YOUR TURN IMMEDIATELY and let Sidecar auto-wake this conversation on any worker state change or final settlement. Otherwise fall back to codex_swarm_wait.',
       inputSchema: {
         conversationId: z.string().optional(),
         planId: z.string().describe('Approved plan ID from codex_plan_create'),
@@ -2768,7 +2768,7 @@ export function createCodexSwarmServer({
     {
       title: 'Send Follow-Up to Codex Worker',
       description:
-        'Resume an existing Codex worker thread via official codex.resumeThread(threadId) to send follow-up instructions or review feedback. Starts in background and returns immediately; when autoWakeAvailable is true, end your turn and let Sidecar auto-wake on completion (otherwise fall back to codex_swarm_wait).',
+        'Resume an existing worker thread via the native Codex CLI (Codex Desktop preferred) to send follow-up instructions or review feedback. Starts in the background and returns immediately. When autoWakeAvailable is true, end your turn and let Sidecar auto-wake on completion (otherwise fall back to codex_swarm_wait).',
       inputSchema: {
         conversationId: z.string().optional(),
         planId: z.string().describe('Plan ID'),

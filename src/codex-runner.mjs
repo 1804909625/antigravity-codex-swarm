@@ -2,9 +2,9 @@ import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'node:path';
-import { Codex } from '@openai/codex-sdk';
+import { resolveCodexBinaryInfo, resolveNativeCodexBinary } from './codex-binary.mjs';
+import { NativeCodexClient } from './codex-exec-client.mjs';
 import { AUTO_EFFORT, findCodexModel, pickNearestEffort } from './models.mjs';
 import { pickEffortForRole } from './router.mjs';
 import {
@@ -15,6 +15,9 @@ import {
   isWorkerLeaseAlive,
   isWorkerWorkingDirResumable,
 } from './store.mjs';
+
+export { resolveNativeCodexBinary, resolveCodexBinaryInfo };
+export { resolveCodexPathOverride } from './codex-binary.mjs';
 
 export const MAX_RECENT_EVENTS = 200;
 export const MAX_TURN_EVENTS = 200;
@@ -39,8 +42,6 @@ const DEFAULT_STOP_POLL_INTERVAL_MS = 400;
 const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 const MAX_FAILED_PERSIST_CACHE = 64;
-
-const moduleRequire = createRequire(import.meta.url);
 
 function generateRunId() {
   if (typeof crypto.randomUUID === 'function') {
@@ -306,44 +307,6 @@ export function trimEventsToByteBudget(
   return copy;
 }
 
-/**
- * Resolve the platform-native Rust codex binary bundled with @openai/codex
- * (or CODEX_PATH_OVERRIDE if explicitly set to an executable), falling back to PATH.
- */
-export function resolveNativeCodexBinary(env = process.env) {
-  const override = resolveCodexPathOverride(env);
-  if (override) return override;
-
-  const targetByPlatform = {
-    'win32:x64': ['x86_64-pc-windows-msvc', '@openai/codex-win32-x64'],
-    'win32:arm64': ['aarch64-pc-windows-msvc', '@openai/codex-win32-arm64'],
-    'darwin:x64': ['x86_64-apple-darwin', '@openai/codex-darwin-x64'],
-    'darwin:arm64': ['aarch64-apple-darwin', '@openai/codex-darwin-arm64'],
-    'linux:x64': ['x86_64-unknown-linux-musl', '@openai/codex-linux-x64'],
-    'linux:arm64': ['aarch64-unknown-linux-musl', '@openai/codex-linux-arm64'],
-  };
-  const pair = targetByPlatform[`${process.platform}:${process.arch}`];
-  if (pair) {
-    const [triple, pkgName] = pair;
-    const binName = process.platform === 'win32' ? 'codex.exe' : 'codex';
-    try {
-      const codexPkgJson = moduleRequire.resolve('@openai/codex/package.json');
-      const codexReq = createRequire(codexPkgJson);
-      const platPkgJson = codexReq.resolve(`${pkgName}/package.json`);
-      const vendorRoot = path.join(path.dirname(platPkgJson), 'vendor', triple);
-      for (const candidate of [
-        path.join(vendorRoot, 'bin', binName),
-        path.join(vendorRoot, 'codex', binName),
-      ]) {
-        if (fs.existsSync(candidate)) return candidate;
-      }
-    } catch {
-      // fall back to PATH
-    }
-  }
-  return process.platform === 'win32' ? 'codex.exe' : 'codex';
-}
-
 function compactText(text, maxLen = 120) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (clean.length <= maxLen) return clean;
@@ -368,24 +331,6 @@ function addUsage(base, delta) {
     if (Number.isFinite(val)) acc[k] += val;
   }
   return acc;
-}
-
-/**
- * Only accept CODEX_PATH_OVERRIDE when explicitly set to an existing native executable
- * (never pass codex.js / .mjs / .cjs — let @openai/codex-sdk auto-resolve native codex.exe).
- */
-export function resolveCodexPathOverride(env = process.env) {
-  const raw = String(env?.CODEX_PATH_OVERRIDE || '').trim();
-  if (!raw) return undefined;
-  if (/\.(m|c)?js$/i.test(raw)) return undefined;
-  try {
-    if (fs.statSync(raw).isFile()) {
-      return raw;
-    }
-  } catch {
-    // ignore invalid path
-  }
-  return undefined;
 }
 
 function runGit(args, cwd, timeoutMs = 15000) {
@@ -1849,7 +1794,7 @@ export class CodexSwarmRunner {
    * @param {object} opts
    * @param {import('./store.mjs').CodexSwarmStore} opts.store
    * @param {() => object} [opts.getCatalog]
-   * @param {(codexOptions: object) => Codex} [opts.createCodexClient]
+   * @param {(codexOptions: object) => NativeCodexClient} [opts.createCodexClient]
    * @param {string} [opts.ownerInstanceId]
    * @param {number} [opts.leaseMs]
    * @param {number} [opts.heartbeatIntervalMs]
@@ -1865,8 +1810,7 @@ export class CodexSwarmRunner {
   }) {
     this.store = store;
     this.getCatalog = getCatalog;
-    this.createCodexClient =
-      createCodexClient || ((codexOptions) => new Codex(codexOptions));
+    this.createCodexClient = createCodexClient;
     this.ownerInstanceId = ownerInstanceId || generateInstanceId();
     this.leaseMs =
       Number.isFinite(Number(leaseMs)) && Number(leaseMs) > 0
@@ -2280,14 +2224,20 @@ export class CodexSwarmRunner {
 
   buildCodexClient(serviceTier) {
     const codexOptions = {};
-    const pathOverride = resolveCodexPathOverride(process.env);
-    if (pathOverride) {
-      codexOptions.codexPathOverride = pathOverride;
+    try {
+      const binInfo = resolveCodexBinaryInfo();
+      codexOptions.codexPathOverride = binInfo.executablePath;
+      codexOptions.pathDirs = binInfo.pathDirs;
+    } catch (err) {
+      // Injected clients can run without a local Codex installation.
+      if (!this.createCodexClient) throw err;
     }
     if (serviceTier && serviceTier !== 'default') {
       codexOptions.config = { service_tier: serviceTier };
     }
-    return this.createCodexClient(codexOptions);
+    return this.createCodexClient
+      ? this.createCodexClient(codexOptions)
+      : new NativeCodexClient(codexOptions);
   }
 
   /**
@@ -3392,7 +3342,7 @@ export class CodexSwarmRunner {
             signal: controller.signal,
           });
 
-          // Race iterator.next() with abort signal so stop returns promptly and triggers SDK cleanup
+          // Race iterator.next() with abort so stop returns promptly and triggers CLI cleanup.
           const iterator = streamed.events[Symbol.asyncIterator]();
           const abortPromise = new Promise((_, reject) => {
             if (controller.signal.aborted) {

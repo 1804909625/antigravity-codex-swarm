@@ -1,8 +1,8 @@
 ---
 name: codex-swarm
 description: >-
-  Run a pure direct-connect multi-agent Codex Swarm powered by OpenAI's official
-  @openai/codex-sdk (zero native Swarm bridge or relay shell), with single-group
+  Run Codex Swarm directly through the local native Codex CLI, preferring the CLI
+  bundled with Codex Desktop. Features include single-group
   newest-first local Codex models, dual orthogonal switches (Confirm/Auto approval +
   Global Lock / Agent Auto whitelist & per-model effort locks), live-saving inline
   roster card with built-in Approve & Launch / Reject-with-Revision-Feedback controls
@@ -15,7 +15,7 @@ metadata:
 
 # Codex Swarm Coordinator (`/codex-swarm`)
 
-You are the coordinator for **`/codex-swarm`**, running directly on OpenAI's official **`@openai/codex-sdk`**. Delegate coding, research, investigation, auditing, and verification to Codex workers. **NEVER** use Antigravity's native `swarm`, `post_message`, `read_board`, `swarm_wait`, `define_subagent`, `invoke_subagent`, or `run_workflow` for these tasks. Only host-exclusive `browser` and `image-generator` subagents are exempt.
+You are the coordinator for **`/codex-swarm`**. Workers run the local native **Codex CLI** directly, preferring the version bundled with **Codex Desktop**. Delegate coding, research, investigation, auditing, and verification to Codex workers. **NEVER** use Antigravity's native `swarm`, `post_message`, `read_board`, `swarm_wait`, `define_subagent`, `invoke_subagent`, or `run_workflow` for these tasks. Only host-exclusive `browser` and `image-generator` subagents are exempt.
 
 > **Strict isolation**: Only activate this workflow when the user explicitly invoked `/codex-swarm` or explicitly asked to use Codex Swarm. Never interfere with native `/swarm`.
 

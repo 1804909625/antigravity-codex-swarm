@@ -1,11 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import {
-  cleanupWorkerWorktree,
-  inspectWorktreeState,
-  resolveNativeCodexBinary,
-} from './codex-runner.mjs';
+import { buildEnvWithPathDirs, resolveCodexBinaryInfo } from './codex-binary.mjs';
+import { cleanupWorkerWorktree, inspectWorktreeState } from './codex-runner.mjs';
 import { normalizeReclaimTtlHours } from './router.mjs';
 import {
   DEFAULT_LEASE_MS,
@@ -75,8 +72,16 @@ export function deleteCodexSessionByUuid(uuid, { codexBinary = null } = {}) {
     };
   }
 
-  const bin = codexBinary || resolveNativeCodexBinary(process.env);
-  const res = spawnSync(bin, ['delete', '--force', cleanUuid], {
+  let bin;
+  try {
+    bin = codexBinary
+      ? { executablePath: codexBinary, pathDirs: [path.dirname(codexBinary)] }
+      : resolveCodexBinaryInfo();
+  } catch (err) {
+    return { ok: false, alreadyGone: false, error: err.message };
+  }
+  const res = spawnSync(bin.executablePath, ['delete', '--force', cleanUuid], {
+    env: buildEnvWithPathDirs(process.env, bin.pathDirs),
     encoding: 'utf8',
     timeout: DELETE_TIMEOUT_MS,
     windowsHide: true,

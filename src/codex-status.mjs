@@ -1,7 +1,7 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveNativeCodexBinary } from './codex-runner.mjs';
+import { buildEnvWithPathDirs, compareSemver, resolveCodexBinaryInfo } from './codex-binary.mjs';
 import { getDefaultCodexHome } from './models.mjs';
 
 const DEFAULT_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
@@ -479,6 +479,19 @@ export function computeCodexAlerts(statusObj) {
     });
   }
 
+  const { cliVersion, cliSource = null, modelsCacheClientVersion: cacheClientVersion } = statusObj?.device || {};
+  if (cliVersion && cacheClientVersion && compareSemver(cliVersion, cacheClientVersion) < 0) {
+    alerts.push({
+      id: 'cli_version_behind',
+      code: 'cli_version_behind',
+      severity: 'warn',
+      cliVersion,
+      cacheClientVersion,
+      cliSource,
+      message: `当前 Codex CLI ${cliVersion} 低于生成模型缓存的版本 ${cacheClientVersion}，请重启或更新 Codex 桌面端。`,
+    });
+  }
+
   const DISK_LOW_THRESHOLD_BYTES = 5 * 1024 * 1024 * 1024;
   const diskFree = statusObj?.device?.diskFreeBytes;
   if (
@@ -506,10 +519,15 @@ export function computeCodexAlerts(statusObj) {
   return alerts;
 }
 
+export { computeCodexAlerts as buildCodexAlerts };
+
 export function readLocalCodexSnapshot({
   codexHome = null,
   modelsCachePath = null,
-  cliVersion = null,
+  cliInfo = null,
+  cliVersion = cliInfo?.version ?? null,
+  cliSource = cliInfo?.source ?? null,
+  cliPath = cliInfo?.executablePath ?? null,
 } = {}) {
   const resolvedHome = codexHome || getDefaultCodexHome();
   const cachePath = modelsCachePath || path.join(resolvedHome, 'models_cache.json');
@@ -555,6 +573,9 @@ export function readLocalCodexSnapshot({
     quota,
     device: {
       cliVersion: cliVersion || cacheJson?.client_version || null,
+      cliSource,
+      cliPath,
+      modelsCacheClientVersion: cacheJson?.client_version || null,
       modelsCacheExists: Boolean(cacheJson),
       modelsCacheFetchedAt: cacheJson?.fetched_at || null,
       modelsCount: Array.isArray(cacheJson?.models) ? cacheJson.models.length : 0,
@@ -573,17 +594,19 @@ export function readLocalCodexSnapshot({
 
 export function queryLiveCodexAppServer({
   codexBinary = null,
+  pathDirs = null,
   codexHome = null,
   timeoutMs = LIVE_RPC_TIMEOUT_MS,
 } = {}) {
   return new Promise((resolve) => {
-    const bin = codexBinary || resolveNativeCodexBinary(process.env);
-    const spawnEnv = codexHome
-      ? { ...process.env, CODEX_HOME: codexHome }
-      : process.env;
     let child;
     try {
-      child = spawn(bin, ['app-server'], {
+      const bin = codexBinary
+        ? { executablePath: codexBinary, pathDirs: pathDirs ?? [path.dirname(codexBinary)] }
+        : resolveCodexBinaryInfo();
+      const spawnEnv = buildEnvWithPathDirs(process.env, bin.pathDirs);
+      if (codexHome) spawnEnv.CODEX_HOME = codexHome;
+      child = spawn(bin.executablePath, ['app-server'], {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         shell: false,
@@ -648,6 +671,8 @@ export function queryLiveCodexAppServer({
     child.on('error', (err) => {
       finish({ ok: false, error: err?.message || String(err) });
     });
+
+    child.stdin.on('error', (err) => finish({ ok: false, error: err.message }));
 
     child.on('exit', (code) => {
       if (!settled) {
@@ -789,7 +814,6 @@ export class CodexDeviceStatusService {
     this.codexBinary = codexBinary;
     this.cacheTtlMs = cacheTtlMs;
     this.liveFetcher = liveFetcher || ((opts) => queryLiveCodexAppServer(opts));
-    this.cachedCliVersion = null;
     this.cachedLive = null;
     this.lastLiveAt = 0;
     this.lastAttemptAt = 0;
@@ -811,30 +835,27 @@ export class CodexDeviceStatusService {
     return cachePath;
   }
 
-  resolveCliVersionOnce() {
-    if (this.cachedCliVersion !== null) return this.cachedCliVersion;
+  resolveCliInfo() {
     try {
-      const bin = this.codexBinary || resolveNativeCodexBinary(process.env);
-      const res = spawnSync(bin, ['--version'], {
-        encoding: 'utf8',
-        timeout: 3000,
-        windowsHide: true,
-        shell: false,
-      });
-      const out = String(res.stdout || res.stderr || '').trim();
-      const m = out.match(/(\d+\.\d+\.\d+[^\s]*)/);
-      this.cachedCliVersion = m ? m[1] : '';
+      return resolveCodexBinaryInfo(this.codexBinary
+        ? { ...process.env, CODEX_PATH_OVERRIDE: this.codexBinary }
+        : process.env);
     } catch {
-      this.cachedCliVersion = '';
+      return null;
     }
-    return this.cachedCliVersion;
   }
 
   getCachedOrSnapshot({ triggerBackgroundRefresh = true } = {}) {
     const now = Date.now();
+    // A Store update can remove the CLI while the live quota cache is still fresh.
+    const cliInfo = this.resolveCliInfo();
+    const device = this.cachedLive?.device;
     const isFresh =
       Boolean(this.cachedLive) &&
       !this.lastError &&
+      device.cliPath === (cliInfo?.executablePath ?? null) &&
+      device.cliSource === (cliInfo?.source ?? null) &&
+      device.cliVersion === (cliInfo?.version || device.modelsCacheClientVersion) &&
       now - this.lastLiveAt < this.cacheTtlMs;
 
     if (
@@ -857,7 +878,7 @@ export class CodexDeviceStatusService {
     const snap = readLocalCodexSnapshot({
       codexHome: resolvedHome,
       modelsCachePath: this.resolveModelsCachePath(resolvedHome),
-      cliVersion: this.cachedCliVersion || null,
+      cliInfo,
     });
     snap.refreshing = Boolean(this.inFlight);
     if (this.lastError || this.lastQuotaError) {
@@ -883,17 +904,18 @@ export class CodexDeviceStatusService {
     const task = (async () => {
       const resolvedHome = this.resolveCodexHome();
       const resolvedCachePath = this.resolveModelsCachePath(resolvedHome);
-      const cliVer = this.resolveCliVersionOnce() || null;
+      const cliInfo = this.resolveCliInfo();
       const localSnap = readLocalCodexSnapshot({
         codexHome: resolvedHome,
         modelsCachePath: resolvedCachePath,
-        cliVersion: cliVer,
+        cliInfo,
       });
 
       let live;
       try {
         live = await this.liveFetcher({
-          codexBinary: this.codexBinary,
+          codexBinary: cliInfo?.executablePath ?? this.codexBinary,
+          pathDirs: cliInfo?.pathDirs,
           codexHome: resolvedHome,
           timeoutMs: LIVE_RPC_TIMEOUT_MS,
         });

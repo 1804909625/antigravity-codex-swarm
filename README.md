@@ -2,7 +2,9 @@
 
 **简体中文（当前）** | [English](./README.en.md)
 
-> 极简、纯直连的 **Google Antigravity** 多代理插件（`v2.8.0`）：直接基于 OpenAI 官方开源的 **`@openai/codex-sdk`** 驱动本机官方 Rust `codex` 二进制并发执行多代理任务（**零原生 Swarm 桥接层、零 Gemini 传话壳**）。内置 **单会话常驻持久化团队（首次建团 / 增量加人双模式零超时行内审批卡）**、**右侧 `aux_pane` Sidecar 对话工作台（零点击自动绑定、`/api/rev` 实时同步、零轮询自动唤醒、四视图看板与折叠式往期/已归档成员区）**、**三层主控防脱离守卫（`PreToolUse` 硬拦截 + 常驻 `rules/codex-swarm.md` + 压缩后单次 `PreInvocation` 提醒）与角色级反噪声护栏**、**严格 Git Worktree 隔离**、**Codex 实时配额监控**，以及 **全局非破坏式定时自动归档系统（默认 `7d` 闲置冻结、历史永久保留不删除）**。
+> **Google Antigravity** 多代理插件（`v2.8.0`）通过零依赖的 `NativeCodexClient` 直连本机原生 **Codex CLI**，默认优先使用 **Codex 桌面端**内置的 CLI，无需额外安装 Codex SDK 或第二份 CLI。
+>
+> 内置 **单会话常驻持久化团队（首次建团 / 增量加人双模式零超时行内审批卡）**、**右侧 `aux_pane` Sidecar 对话工作台（零点击自动绑定、`/api/rev` 实时同步、零轮询自动唤醒、四视图看板与折叠式往期/已归档成员区）**、**三层主控防脱离守卫（`PreToolUse` 硬拦截 + 常驻 `rules/codex-swarm.md` + 压缩后单次 `PreInvocation` 提醒）与角色级反噪声护栏**、**严格 Git Worktree 隔离**、**Codex 实时配额监控**，以及 **全局非破坏式定时自动归档系统（默认 `7d` 闲置冻结、历史永久保留不删除）**。
 
 ---
 
@@ -40,8 +42,10 @@
     - 填写修改意见并点击 **`按意见修改并重新申请 ↑`**：提交 `decision: "revise"` 并自动将修改意见回传主对话重新生成修订版审批卡片；若宿主消息回传失败，卡片锁定已记录状态并显示 **`重试通知`** 按钮（仅重试通知，绝不重复审批）。
 - **乐观并发保护与原子锁**：`codex_plan_update` 与 `codex_plan_approve` 共享单计划文件锁（`withPlanLock`）并校验 `expectedUpdatedAt`（冲突时返回 `PLAN_REVISION_CONFLICT`）；发起拒绝/修订时立即取消并作废在途自动保存请求，防止迟到的保存响应误将已拒绝卡片翻回待审批态。
 
-### 4. 纯直连 `@openai/codex-sdk` 引擎与严格 Git Worktree 隔离
-- **官方直连**：直接通过 `@openai/codex-sdk` 调用本机原生 Rust `codex` 二进制（Windows 自动直连 `codex.exe`），精确透传 `model`、`modelReasoningEffort`、`sandboxMode`、`workingDirectory`、`approvalPolicy: "never"` 与非默认 `service_tier`。
+### 4. 直连原生 Codex CLI 与严格 Git Worktree 隔离
+- **CLI 选择**默认始终优先使用 Codex 桌面端内置的 CLI。Windows Store 自动更新导致安装路径变化时，插件会自动刷新路径缓存，后续调用切换到新版本。未安装桌面端时，插件自动回退到系统 `PATH` 中的 `codex`。
+- **设置页的 Codex 状态卡**显示生效的 CLI 版本和来源（Codex 桌面端、环境变量覆盖或系统 PATH）。悬停在版本标签上可查看可执行文件路径。若 CLI 版本落后于本地模型目录版本，状态卡会列出两个版本，并提示更新或重启 Codex 桌面端，以免部分新模型不可用。
+- **`NativeCodexClient`** 直接运行本机 `codex`（Windows 上为 `codex.exe`），透传每个成员的 `model`、`modelReasoningEffort`、`sandboxMode`、`workingDirectory`、`approvalPolicy: "never"` 与非默认 `service_tier`。
 - **严格 Git Worktree 隔离（绝不静默回退污染主仓）**：
   - `workspace: "inherit"`（只读调研/代码审查）直接在 `cwd` 运行；
   - `workspace: "share"` / `"branch"`（需要修改文件的 Author）在 Git 仓库中创建独立工作树（`codex-swarm/<planShort>-<workerName>`）并记录 `worktreePath` 与 `branch`；
@@ -80,7 +84,7 @@
 
 - **Google Antigravity**（支持 Plugins、MCP Apps 与 Plugin Sidecars）
 - **Node.js** `>= 20`（推荐 `v22+` / `v24+`）
-- **OpenAI Codex CLI** 已登录（`codex login`，本机存在 `~/.codex/models_cache.json` 与有效凭据）
+- 已登录 **Codex 桌面端**，或已在系统 `PATH` 中安装 **Codex CLI** 并执行 `codex login`。本机应有有效凭据和 `~/.codex/models_cache.json`。
 
 ---
 
@@ -177,8 +181,10 @@ antigravity-codex-swarm/
 │   ├── models.mjs                         # models_cache.json 最新到最旧单分组解析与容错校验
 │   ├── router.mjs                         # global_fixed / agent_auto 白名单、推理等级锁与默认 7d 归档策略
 │   ├── store.mjs                          # PID 感知锁与心跳续期、故障关闭持久化、独立记忆/覆盖与计划/Worker 锁
-│   ├── codex-runner.mjs                   # @openai/codex-sdk 直连执行器、严格 Git Worktree、UTF-8 归档预算与跨进程中止
-│   ├── codex-status.mjs                   # 本机 Codex 账号、5h/7d 与 extraLimits 配额状态服务
+│   ├── codex-binary.mjs                   # 优先定位桌面端 CLI，自动刷新路径缓存并支持系统 PATH 回退
+│   ├── codex-exec-client.mjs              # 零依赖 NativeCodexClient，直连本机 Codex CLI
+│   ├── codex-runner.mjs                   # 成员执行、严格 Git Worktree、UTF-8 归档预算与跨进程中止
+│   ├── codex-status.mjs                   # CLI 来源与版本滞后告警、Codex 账号、5h/7d 与 extraLimits 配额
 │   ├── reclaimer.mjs                      # 防呆资源清理器（锁内重算 TTL、默认 7d 归档保留、过期空草稿/0-worker 收敛与脏树保护）
 │   └── server.mjs                         # MCP Server、工具集与行内审批卡片 MCP App 资源注册
 ├── ui-src/

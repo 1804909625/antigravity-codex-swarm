@@ -3,7 +3,7 @@
   "version": "2.8.0",
   "type": "module",
   "license": "MIT",
-  "description": "Direct-connect Codex multi-agent Antigravity plugin powered by @openai/codex-sdk, with a zero-click auto-bound right-side Sidecar 4-view Kanban dashboard (Overview/Feed/Workers/Graph), inline follow-ups, Git worktree isolation, and foolproof scheduled + one-click resource reclamation.",
+  "description": "Multi-agent plugin for Antigravity that runs the local native Codex CLI directly, preferring the CLI bundled with Codex Desktop. No extra Codex SDK or CLI dependency. Includes a four-view Sidecar dashboard, inline follow-ups, Git worktree isolation, and scheduled or one-click cleanup.",
   "homepage": "https://github.com/1804909625/antigravity-codex-swarm",
   "repository": {
     "type": "git",
@@ -14,7 +14,6 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "latest",
-    "@openai/codex-sdk": "^0.174.0",
     "zod": "^4.2.0"
   },
   "devDependencies": {

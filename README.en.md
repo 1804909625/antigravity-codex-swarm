@@ -2,7 +2,9 @@
 
 [简体中文](./README.md) | **English (Current)**
 
-> A minimal, direct-connect **Google Antigravity** multi-agent plugin (`v2.8.0`) powered directly by OpenAI's official open-source **`@openai/codex-sdk`** (driving the platform-native Rust `codex` binary with **zero native Swarm bridge and zero Gemini relay shell**). Features a **single persistent session team per conversation (dual-mode Create-Team / Add-Workers zero-timeout inline approval card)**, a **zero-click auto-bound right-side `aux_pane` Sidecar Workbench (`/api/rev` live sync, zero-polling auto-wake, 4-view dashboard, and default-collapsed historical/archived workers)**, **3-layer coordinator anti-escape defense (`PreToolUse` hard deny + `rules/codex-swarm.md` + post-compaction `PreInvocation` reminder) & role-scoped anti-noise guardrails**, **strict fail-closed Git worktree isolation**, **live Codex quota monitoring**, and **global non-destructive Scheduled Auto-Archive (`7d` default idle freeze; executed history kept forever)**.
+> This **Google Antigravity** multi-agent plugin (`v2.8.0`) uses the dependency-free `NativeCodexClient` to run the local native **Codex CLI** directly. It prefers the CLI bundled with **Codex Desktop** and requires no extra Codex SDK or second CLI installation.
+>
+> Features a **single persistent session team per conversation (dual-mode Create-Team / Add-Workers zero-timeout inline approval card)**, a **zero-click auto-bound right-side `aux_pane` Sidecar Workbench (`/api/rev` live sync, zero-polling auto-wake, 4-view dashboard, and default-collapsed historical/archived workers)**, **3-layer coordinator anti-escape defense (`PreToolUse` hard deny + `rules/codex-swarm.md` + post-compaction `PreInvocation` reminder) & role-scoped anti-noise guardrails**, **strict fail-closed Git worktree isolation**, **live Codex quota monitoring**, and **global non-destructive Scheduled Auto-Archive (`7d` default idle freeze; executed history kept forever)**.
 
 ---
 
@@ -40,8 +42,10 @@
     - Enter feedback and click **`Request Revision ↑`**: Persists `decision: "revise"` and notifies the coordinator to generate a revised roster card; if host message delivery fails, the decision stays safely locked and displays an explicit **`Retry Notify`** button (retrying delivery only without re-submitting approval).
 - **Optimistic Concurrency & Plan File Locking**: Both `codex_plan_update` and `codex_plan_approve` are serialized under a per-plan file lock (`withPlanLock`) with optimistic `expectedUpdatedAt` checks (`PLAN_REVISION_CONFLICT`), and initiating reject/revise immediately invalidates any in-flight draft autosave so stale saves can never reopen a settled card.
 
-### 4. Direct `@openai/codex-sdk` Engine & Strict Git Worktree Isolation
-- **Official Direct Execution**: Drives the platform-native Rust `codex` binary (`codex.exe` on Windows) directly via `@openai/codex-sdk`, forwarding each worker's `model`, `modelReasoningEffort`, `sandboxMode`, `workingDirectory`, `approvalPolicy: "never"`, and non-default `service_tier`.
+### 4. Native Codex CLI & Strict Git Worktree Isolation
+- **CLI selection** always prefers the CLI bundled with Codex Desktop by default. If a Windows Store auto-update changes the installation path, the plugin refreshes its cached path and uses the new version on subsequent calls. On machines without Codex Desktop, it automatically falls back to `codex` on the system `PATH`.
+- **The Codex status card in Settings** shows the active CLI version and source (Codex Desktop, Env Override, or System PATH). Hover over the version label to see the executable path. If the CLI is older than the version recorded in the local models cache, the card shows both versions and recommends updating or restarting Codex Desktop because some new models may be unavailable.
+- **`NativeCodexClient`** runs the local `codex` binary (`codex.exe` on Windows) directly, forwarding each worker's `model`, `modelReasoningEffort`, `sandboxMode`, `workingDirectory`, `approvalPolicy: "never"`, and non-default `service_tier`.
 - **Fail-Closed Git Worktree Isolation**:
   - `workspace: "inherit"` (read-only research/review) runs directly in `cwd`;
   - `workspace: "share"` / `"branch"` (file-editing authors) creates dedicated Git worktrees (`codex-swarm/<planShort>-<workerName>`) and persists `worktreePath` and `branch`;
@@ -80,7 +84,7 @@
 
 - **Google Antigravity** (with Plugins, MCP Apps, and Plugin Sidecars support)
 - **Node.js** `>= 20` (`v22+` / `v24+` recommended)
-- **OpenAI Codex CLI** authenticated (`codex login`, populating `~/.codex/models_cache.json`)
+- Sign in to **Codex Desktop** or install the **Codex CLI** on your system `PATH` and run `codex login`. The plugin expects valid local credentials and `~/.codex/models_cache.json`.
 
 ---
 
@@ -177,8 +181,10 @@ antigravity-codex-swarm/
 │   ├── models.mjs                         # Newest-first version sorting & fault-tolerant single-group catalog loader
 │   ├── router.mjs                         # Global lock, agent_auto whitelist, effort locks & 7d archive-first default TTL
 │   ├── store.mjs                          # PID-aware locks w/ heartbeat renewal, fail-closed JSON reads & plan/worker locks
-│   ├── codex-runner.mjs                   # Official @openai/codex-sdk runner, strict worktrees, 180 KiB UTF-8 budget & cross-PID stop
-│   ├── codex-status.mjs                   # Local Codex auth, 5h/7d & extraLimits quota telemetry service
+│   ├── codex-binary.mjs                   # Desktop-first CLI lookup, automatic path cache refresh & system PATH fallback
+│   ├── codex-exec-client.mjs              # Dependency-free NativeCodexClient for direct Codex CLI execution
+│   ├── codex-runner.mjs                   # Worker execution, strict worktrees, 180 KiB UTF-8 budget & cross-PID stop
+│   ├── codex-status.mjs                   # CLI source & version lag alerts, local Codex auth, 5h/7d & extraLimits quotas
 │   ├── reclaimer.mjs                      # Archive-first reclaimer (in-lock TTL recompute, 0-worker convergence & dirty protection)
 │   └── server.mjs                         # MCP server, toolset & inline approval card MCP App resource
 ├── ui-src/

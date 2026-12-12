@@ -2,7 +2,7 @@
   "name": "codex-swarm",
   "displayName": "Codex Swarm",
   "version": "2.8.0",
-  "description": "Direct-connect Codex multi-agent plugin for Antigravity powered by @openai/codex-sdk, featuring a zero-click auto-bound right-side Sidecar 4-view visual dashboard (Overview/Feed/Workers/Graph), inline follow-ups, Git worktree isolation, and foolproof scheduled + one-click resource reclamation.",
+  "description": "Run Codex agents in Antigravity through the local native Codex CLI, preferring the CLI bundled with Codex Desktop. Track workers in the four-view Sidecar dashboard, send inline follow-ups, isolate changes in Git worktrees, and schedule cleanup or run it with one click.",
   "author": {
     "name": "1804909625",
     "url": "https://github.com/1804909625"

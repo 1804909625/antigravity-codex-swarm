@@ -6360,6 +6360,13 @@ function patchCodexStatusCard() {
           });
         } else if (a.code === 'models_cache_missing') {
           msg = t(loc, 'codexAlertCacheMissing');
+        } else if (a.code === 'cli_version_behind' || a.id === 'cli_version_behind') {
+          msg = a.cliVersion && a.cacheClientVersion
+            ? t(loc, 'codexAlertCliVersionBehind', {
+                cliVersion: a.cliVersion,
+                cacheClientVersion: a.cacheClientVersion,
+              })
+            : a.message;
         } else if (a.code === 'disk_low') {
           msg = t(loc, 'codexAlertDiskLow', { gb: a.freeGb ?? 0 });
         } else if (a.code === 'offline_fallback') {
@@ -6372,7 +6379,19 @@ function patchCodexStatusCard() {
 
   // Compact Device & Runtime Pills
   const pills = [];
-  if (dev.cliVersion) pills.push(t(loc, 'codexCliLabel', { ver: dev.cliVersion }));
+  let cliPath;
+  if (dev.cliVersion) {
+    let sourceLabel = '';
+    if (dev.cliSource === 'codex_desktop') sourceLabel = t(loc, 'codexCliSourceDesktop');
+    else if (dev.cliSource === 'env_override') sourceLabel = t(loc, 'codexCliSourceEnv');
+    else if (dev.cliSource === 'system_path') sourceLabel = t(loc, 'codexCliSourceSystem');
+    pills.push(
+      sourceLabel
+        ? t(loc, 'codexCliLabelWithSource', { ver: dev.cliVersion, source: sourceLabel })
+        : t(loc, 'codexCliLabel', { ver: dev.cliVersion }),
+    );
+    if (sourceLabel) cliPath = dev.cliPath;
+  }
   if (dev.modelsCacheExists) {
     const mcTime = formatPlanTimeShort(dev.modelsCacheFetchedAt);
     pills.push(
@@ -6417,6 +6436,7 @@ function patchCodexStatusCard() {
   dom.codexDevicePills.innerHTML = pills
     .map((p) => `<span class="meta-pill">${escapeHtml(p)}</span>`)
     .join('');
+  if (cliPath) dom.codexDevicePills.firstElementChild.title = cliPath;
 }
 
 async function refreshCodexStatusAction(isManual = true) {
