@@ -96,32 +96,46 @@ export function resolveCodexPathOverride(env = process.env, exists = isFile) {
 }
 
 function windowsDesktop(exec, exists, inspect) {
-  const query = (...args) => {
+  const query = (file, args) => {
     try {
-      return String(exec('reg.exe', ['query', ...args], {
+      return String(exec(file, args, {
         encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
       }));
     } catch {
       return '';
     }
   };
-  const keys = parseWindowsAppModelPackagesOutput(query(PACKAGES_KEY, '/f', 'OpenAI.Codex_', '/k'));
   let best = null;
   let bestPackage = '';
-  for (const key of keys) {
-    const value = query(key, '/v', 'PackageRootFolder');
-    const root = value.match(/^\s*PackageRootFolder\s+REG_SZ\s+(.+?)\s*$/im)?.[1];
-    if (!root) continue;
+  const consider = (root, key = root) => {
+    if (!root) return;
     const exe = path.win32.join(root, 'app', 'resources', 'codex.exe');
-    if (!exists(exe)) continue;
+    if (!exists(exe)) return;
     const info = inspect(exe, 'codex_desktop');
-    // Store package numbers are not CLI versions. Only use them for ordering.
-    const packageVersion = path.win32.basename(key).split('_')[1];
-    const order = best && compareSemver(info.version, best.version);
-    if (!best || order > 0 || (!order && packageVersion.localeCompare(bestPackage, 'en', { numeric: true }) > 0)) {
-      best = info;
-      bestPackage = packageVersion;
+    if (!info.runnable) return;
+    // Prefer a known CLI version. Store package numbers only break ties.
+    const packageVersion = path.win32.basename(key).split('_')[1] || '';
+    if (best) {
+      const order = info.version && best.version
+        ? compareSemver(info.version, best.version)
+        : Number(info.version !== null) - Number(best.version !== null);
+      if (order < 0 || (!order && packageVersion.localeCompare(bestPackage, 'en', { numeric: true }) <= 0)) return;
     }
+    best = info;
+    bestPackage = packageVersion;
+  };
+
+  const keys = query('reg.exe', ['query', PACKAGES_KEY, '/f', 'OpenAI.Codex_', '/k']);
+  for (const key of parseWindowsAppModelPackagesOutput(keys)) {
+    const value = query('reg.exe', ['query', key, '/v', 'PackageRootFolder']);
+    consider(value.match(/^\s*PackageRootFolder\s+REG_SZ\s+(.+?)\s*$/im)?.[1], key);
+  }
+  if (!best) {
+    const roots = query('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-Command',
+      "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Get-AppxPackage -Name 'OpenAI.Codex' | ForEach-Object { $_.InstallLocation }",
+    ]);
+    for (const root of roots.split(/\r?\n/)) consider(root.trim());
   }
   return best;
 }
@@ -185,7 +199,7 @@ function systemBinary(searchPath, platform, exists, readFile, inspect) {
 export function resolveCodexBinaryInfo(env = process.env, opts = {}) {
   const platform = opts.platform ?? process.platform;
   const paths = platform === 'win32' ? path.win32 : path.posix;
-  const searchPath = env[pathKey(env, platform)] || env.Path || '';
+  let searchPath = env[pathKey(env, platform)] || env.Path || '';
   const key = JSON.stringify([platform, String(env.CODEX_PATH_OVERRIDE || '').trim(), searchPath]);
   const now = typeof opts.now === 'function' ? opts.now() : opts.now ?? Date.now();
   const exists = opts.existsSync ?? fs.existsSync;
@@ -198,16 +212,18 @@ export function resolveCodexBinaryInfo(env = process.env, opts = {}) {
   function inspect(executablePath, source, extraDirs = []) {
     const pathDirs = [paths.dirname(executablePath), ...extraDirs];
     let version = null;
+    let runnable;
     try {
       const result = (opts.spawnSync ?? spawnSync)(executablePath, ['--version'], {
         encoding: 'utf8', timeout: 4000, windowsHide: true, shell: false,
         env: buildEnvWithPathDirs(env, pathDirs, platform),
       });
-      if (!result.error && !result.signal && (result.status === 0 || result.status === undefined)) {
-        version = parseCodexVersionOutput(result.stdout || result.stderr);
-      }
-    } catch { /* version detection is best effort */ }
-    return { executablePath, pathDirs, source, version };
+      runnable = Boolean(result && !result.error && !result.signal && (result.status === 0 || result.status === undefined));
+      if (runnable) version = parseCodexVersionOutput(result.stdout || result.stderr);
+    } catch {
+      runnable = false;
+    }
+    return { executablePath, pathDirs, source, version, runnable };
   }
 
   const override = resolveCodexPathOverride(env, opts.existsSync);
@@ -224,11 +240,15 @@ export function resolveCodexBinaryInfo(env = process.env, opts = {}) {
         break;
       }
     }
+    if (!info) {
+      searchPath = [...new Set([...searchPath.split(':'), '/opt/homebrew/bin', '/usr/local/bin'])].join(':');
+    }
   }
   info ??= systemBinary(searchPath, platform, exists, opts.readFileSync ?? fs.readFileSync, inspect);
   if (!info) {
     throw new Error('未找到原生 Codex CLI。请安装 OpenAI Codex Desktop App，确保系统 PATH 中有 codex，或将 CODEX_PATH_OVERRIDE 设为有效的原生可执行文件（不支持 JS 入口）。');
   }
+  delete info.runnable;
   if (!opts.bypassCache) cache.set(key, { at: now, info });
   return info;
 }

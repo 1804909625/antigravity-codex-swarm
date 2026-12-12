@@ -44,14 +44,18 @@ function windowsHost(packages = [], system = null) {
     [winPath(systemExe), '0.200.0'],
   ]);
   const host = {
-    packages, system, registryReads: 0, probes: [], now: Date.now(),
+    packages, system, registryReads: 0, powershellCalls: [], probes: [], now: Date.now(),
     env: { PATH: system ? path.win32.dirname(system) : '', ProgramFiles: 'C:\\Program Files' },
   };
-  const run = (file, args) => {
+  const run = (file, args, options) => {
     const command = path.win32.basename(file).toLowerCase();
     if (/^reg(?:\.exe)?$/.test(command)) {
       host.registryReads++;
       return registryOutput(host.packages, args);
+    }
+    if (command === 'powershell.exe') {
+      host.powershellCalls.push({ args, options });
+      return host.installLocations || '';
     }
     if (/^where(?:\.exe)?$/.test(command)) return host.system ? host.system + '\r\n' : '';
     if (args.includes('--version')) {
@@ -122,6 +126,67 @@ test('v2.8.2 native Codex discovery', async t => {
     assert.ok(info.pathDirs.map(winPath).includes(winPath(path.win32.dirname(info.executablePath))));
     assert.ok(!host.probes.includes(winPath(desktop(runtime))));
     assert.equal(winPath(resolveNativeCodexBinary(host.env, host.opts)), winPath(desktop(v2)));
+    assert.equal(host.powershellCalls.length, 0);
+  });
+
+  await t.test('an inaccessible newer Store package does not hide a runnable older one', () => {
+    const host = windowsHost([v2, v1], systemExe);
+    const spawn = host.opts.spawnSync;
+    host.opts.spawnSync = (file, args) => file === desktop(v2)
+      ? { error: Object.assign(new Error('access denied'), { code: 'EACCES' }) }
+      : spawn(file, args);
+    const info = resolveCodexBinaryInfo(host.env, host.opts);
+    assert.deepEqual(info, {
+      executablePath: desktop(v1), pathDirs: [path.win32.dirname(desktop(v1))],
+      source: 'codex_desktop', version: '0.174.0',
+    });
+    assert.deepEqual(resolveCodexBinaryInfo(host.env, host.opts), info);
+    assert.equal(host.powershellCalls.length, 0);
+  });
+
+  await t.test('a sole Store package with a nonzero exit falls back to PATH', () => {
+    const host = windowsHost([v2], systemExe);
+    const spawn = host.opts.spawnSync;
+    host.opts.spawnSync = (file, args) => file === desktop(v2) ? { status: 1 } : spawn(file, args);
+    const info = resolveCodexBinaryInfo(host.env, host.opts);
+    assert.equal(info.source, 'system_path');
+    assert.equal(info.executablePath, systemExe);
+    assert.equal(host.powershellCalls.length, 1);
+  });
+
+  await t.test('a valid CLI semver beats an unknown version in either Store package order', () => {
+    for (const packages of [[v1, v2], [v2, v1]]) {
+      const { env, opts } = windowsHost(packages, systemExe);
+      opts.spawnSync = file => ({ status: 0, stdout: file === desktop(v1) ? 'codex-cli 0.177.1' : 'codex-cli' });
+      const info = resolveCodexBinaryInfo(env, { ...opts, bypassCache: true });
+      assert.equal(info.executablePath, desktop(v1));
+      assert.equal(info.version, '0.177.1');
+    }
+  });
+
+  await t.test('failed or empty registry lookup uses one UTF-8 Appx query for a non-default drive', () => {
+    const root = path.win32.join('D:\\应用商店\\WindowsApps', v2);
+    const exe = path.win32.join(root, 'app', 'resources', 'codex.exe');
+    for (const denied of [true, false]) {
+      const host = windowsHost([], systemExe);
+      host.installLocations = '\r\n  ' + root + '  \r\n';
+      const { existsSync, execFileSync, spawnSync } = host.opts;
+      host.opts.existsSync = file => file === exe || existsSync(file);
+      host.opts.spawnSync = (file, args) => file === exe ? { status: 0, stdout: 'codex-cli 0.177.1' } : spawnSync(file, args);
+      host.opts.execFileSync = (file, ...args) => {
+        if (denied && file === 'reg.exe') throw Object.assign(new Error('access denied'), { code: 'EACCES' });
+        return execFileSync(file, ...args);
+      };
+      const info = resolveCodexBinaryInfo(host.env, { ...host.opts, bypassCache: true });
+      assert.equal(info.source, 'codex_desktop');
+      assert.equal(info.executablePath, exe);
+      assert.equal(info.version, '0.177.1');
+      assert.equal(host.powershellCalls.length, 1);
+      const [{ args, options }] = host.powershellCalls;
+      assert.deepEqual(args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-Command']);
+      assert.match(args[3], /OutputEncoding=.*UTF8Encoding.*Get-AppxPackage -Name 'OpenAI\.Codex'.*InstallLocation/);
+      assert.deepEqual(options, { timeout: 5000, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    }
   });
 
   await t.test('a vanished Store binary invalidates a warm 60s cache immediately', () => {
@@ -160,6 +225,27 @@ test('v2.8.2 native Codex discovery', async t => {
     });
     assert.equal(info.source, 'codex_desktop');
     assert.equal(info.executablePath.replaceAll('\\', '/'), bin);
+  });
+
+  await t.test('macOS searches Homebrew and /usr/local/bin after the user PATH without duplicates', () => {
+    const brew = '/opt/homebrew/bin/codex';
+    const local = '/usr/local/bin/codex';
+    const custom = '/custom/bin/codex';
+    for (const [PATH, available, expected] of [
+      ['/usr/bin:/bin', [brew, local], brew],
+      ['/usr/bin:/bin:/opt/homebrew/bin', [local], local],
+      ['/usr/bin:/custom/bin:/bin', [custom, brew, local], custom],
+    ]) {
+      const checked = [];
+      const info = resolveCodexBinaryInfo({ PATH }, {
+        platform: 'darwin', homedir: '/Users/fixture',
+        existsSync(file) { checked.push(file); return available.includes(file); },
+        spawnSync: () => ({ status: 0, stdout: 'codex-cli 0.177.1' }),
+      });
+      assert.equal(info.source, 'system_path');
+      assert.equal(info.executablePath, expected);
+      assert.equal(checked.filter(file => file === brew).length, expected === custom ? 0 : 1);
+    }
   });
 
   await t.test('without Desktop a global npm codex.cmd expands to the native exe and companion path', t => {
