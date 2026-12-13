@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -12,7 +13,7 @@ isolateGitEnvironment();
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const root = process.env.SWARM_E2E_ROOT || path.dirname(testDir);
 const load = name => import(pathToFileURL(path.join(root, 'src', name + '.mjs')).href);
-const { prepareWorkerWorkspace } = await load('codex-runner');
+const { buildInitialWorkerPrompt, cleanupWorkerWorktree, prepareWorkerWorkspace } = await load('codex-runner');
 const { CodexResourceReclaimer, inspectWorktreeState } = await load('reclaimer');
 const { CodexSwarmStore } = await load('store');
 const sessionId = '00000000-0000-4000-8000-000000000001';
@@ -48,7 +49,7 @@ test('Git isolation ignores inherited repo, index, system and global config over
 });
 
 test('share and branch isolate worker edits; inherit uses the nested plan cwd', t => {
-  const { spaces, cwd, workers, prepare } = setup(t, [
+  const { spaces, cwd, workers, prepare, plan } = setup(t, [
     ['alice', 'share'], ['bob', 'branch'], ['reader', 'inherit'],
   ]);
   assert.notEqual(spaces.alice.branch, spaces.bob.branch);
@@ -60,6 +61,9 @@ test('share and branch isolate worker edits; inherit uses the nested plan cwd', 
   }
   assert.equal(spaces.reader.worktreePath, null);
   assert.equal(spaces.reader.workingDirectory, cwd);
+  assert.match(buildInitialWorkerPrompt(plan, workers[0], spaces.alice),
+    /Isolated Git Worktree Branch:.*\n- Worktree Safety: .*NTFS junctions or symlinks/);
+  assert.doesNotMatch(buildInitialWorkerPrompt(plan, workers[2], spaces.reader), /Worktree Safety:/);
   fs.writeFileSync(path.join(spaces.alice.workingDirectory, 'seed'), 'alice only\n');
   for (const dir of [cwd, spaces.bob.workingDirectory]) {
     assert.equal(fs.readFileSync(path.join(dir, 'seed'), 'utf8').trim(), 'seed');
@@ -86,6 +90,136 @@ test('nested plan cwd through a directory alias remains nested inside the worker
   } finally {
     // Only unlink this test's alias; never recurse through it.
     fs.unlinkSync(alias);
+  }
+});
+
+function setupJunctionFixture(t, { addWorktree = true } = {}) {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-junction-'));
+  const links = [];
+  t.after(() => {
+    assert.equal(path.dirname(fs.realpathSync(temp)), fs.realpathSync(os.tmpdir()));
+    assert.match(path.basename(temp), /^swarm-junction-[a-zA-Z0-9]+$/);
+    // A refused cleanup can leave live or dangling links. Remove only their shells first.
+    for (const link of links) {
+      if (fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(link);
+    }
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  });
+  const repoRoot = path.join(temp, 'repo');
+  const worktreesRoot = path.join(temp, 'worktrees');
+  const worktreePath = path.join(worktreesRoot, 'worker');
+  const branch = 'codex-swarm/junction-test';
+  const target = path.join(temp, 'external_target');
+  fs.mkdirSync(repoRoot);
+  fs.mkdirSync(target);
+  git(repoRoot, 'init', '-q');
+  fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'node_modules\n');
+  git(repoRoot, 'add', '.gitignore');
+  git(repoRoot, '-c', 'user.name=E2E', '-c', 'user.email=e2e@example.invalid', 'commit', '-qm', 'seed');
+  git(repoRoot, 'branch', branch);
+  if (addWorktree) git(repoRoot, 'worktree', 'add', '-q', worktreePath, branch);
+  const linkDir = (link, dest = target) => {
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(dest, link, process.platform === 'win32' ? 'junction' : 'dir');
+    links.push(link);
+    assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+  };
+  return { options: { repoRoot, worktreesRoot, worktreePath, branch }, target, linkDir };
+}
+
+test('cleanup preserves external files behind root and nested node_modules junctions', async t => {
+  for (const force of [true, false]) {
+    await t.test(`force=${force}`, t => {
+      const { options, target, linkDir } = setupJunctionFixture(t);
+      const sentinel = path.join(target, 'sentinel.txt');
+      const subpkg = path.join(target, 'subpkg');
+      const deep = path.join(subpkg, 'deep.txt');
+      fs.mkdirSync(subpkg);
+      fs.writeFileSync(sentinel, 'keep root\n');
+      fs.writeFileSync(deep, 'keep package\n');
+      linkDir(path.join(options.worktreePath, 'node_modules'));
+      linkDir(path.join(options.worktreePath, 'sub', 'node_modules', 'pkg'), subpkg);
+      assert.equal(git(options.worktreePath, 'status', '--porcelain'), '');
+
+      const result = cleanupWorkerWorktree({ ...options, force });
+      assert.deepEqual(
+        [sentinel, deep].map(file => fs.existsSync(file) && fs.readFileSync(file, 'utf8')),
+        ['keep root\n', 'keep package\n'],
+      );
+      assert.deepEqual(result.errors, []);
+      assert.equal(result.worktreeRemoved, true);
+      assert.equal(result.branchDeleted, true);
+      assert.equal(fs.lstatSync(options.worktreePath, { throwIfNoEntry: false }), undefined);
+    });
+  }
+});
+
+test('cleanup removes dangling junction shells inside a worktree and at its root', async t => {
+  for (const atRoot of [false, true]) {
+    await t.test(atRoot ? 'worktree root' : 'internal junction', t => {
+      const { options, target, linkDir } = setupJunctionFixture(t, { addWorktree: !atRoot });
+      const link = atRoot ? options.worktreePath : path.join(options.worktreePath, 'node_modules');
+      linkDir(link);
+      fs.rmdirSync(target);
+      assert.equal(fs.existsSync(link), false);
+      assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+
+      const calls = [];
+      const result = cleanupWorkerWorktree({
+        ...options,
+        _runGit(args, cwd) {
+          calls.push(args);
+          assert.equal(fs.lstatSync(link, { throwIfNoEntry: false }), undefined);
+          return { status: 0, stdout: git(cwd, ...args) };
+        },
+      });
+      assert.deepEqual(result.errors, []);
+      assert.equal(result.worktreeRemoved, true);
+      assert.equal(result.branchDeleted, true);
+      assert.equal(fs.lstatSync(link, { throwIfNoEntry: false }), undefined);
+      assert.equal(fs.lstatSync(options.worktreePath, { throwIfNoEntry: false }), undefined);
+      if (atRoot) assert.deepEqual(calls, [['worktree', 'prune'], ['branch', '-d', options.branch]]);
+    });
+  }
+});
+
+test('cleanup fails closed before Git on link, scan or realpath safety failures', async t => {
+  const detach = process.platform === 'win32' ? 'rmdirSync' : 'unlinkSync';
+  for (const [operation, code] of [
+    [detach, 'EBUSY'], [detach, 'EPERM'],
+    ['readdirSync', 'EACCES'], ['lstatSync', 'EACCES'], ['realpathSync', 'EACCES'],
+    ['lstatSync', 'escape'],
+  ]) {
+    await t.test(`${operation} ${code}`, t => {
+      const { options, target, linkDir } = setupJunctionFixture(t);
+      const sentinel = path.join(target, 'sentinel.txt');
+      fs.writeFileSync(sentinel, 'untouched\n');
+      const sub = path.join(options.worktreePath, 'sub');
+      const link = path.join(sub, 'node_modules');
+      linkDir(link);
+      const faultPath = operation === detach || code === 'escape' ? link : sub;
+      const calls = [];
+      const result = cleanupWorkerWorktree({
+        ...options, force: true,
+        _fsOps: {
+          ...fs,
+          [operation](file, ...args) {
+            if (file !== faultPath) return fs[operation](file, ...args);
+            // Emulate an unrecognized directory reparse point, keeping its real external path.
+            if (code === 'escape') return fs.statSync(file);
+            throw Object.assign(new Error(`${code}: ${file}`), { code });
+          },
+        },
+        _runGit(args) { calls.push(args); return { status: 0 }; },
+      });
+      assert.equal(result.worktreeRemoved, false);
+      assert.equal(result.branchDeleted, false);
+      assert.ok(result.errors.length > 0);
+      assert.match(result.errors[0], code === 'escape' ? /directory escapes worktree root/ : new RegExp(code));
+      assert.deepEqual(calls, [], 'must not remove, prune or delete the branch after a failed check');
+      assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+      assert.equal(fs.readFileSync(sentinel, 'utf8'), 'untouched\n');
+    });
   }
 });
 

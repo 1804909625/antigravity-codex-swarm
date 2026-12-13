@@ -729,8 +729,8 @@ function resolveSubdirInsideWorktree(planCwd, worktreePath) {
   return fs.existsSync(nested) ? nested : worktreePath;
 }
 
-function isRegisteredWorktree(gitRoot, targetPath) {
-  const listRes = runGit(['worktree', 'list', '--porcelain'], gitRoot, 5000);
+function isRegisteredWorktree(gitRoot, targetPath, git) {
+  const listRes = git(['worktree', 'list', '--porcelain'], gitRoot, 5000);
   if (listRes.error || listRes.status !== 0) {
     // Conservative: assume still registered if git cannot list worktrees
     return true;
@@ -750,17 +750,96 @@ function tryRemoveSafeOrphanStub(targetPath, worktreesRoot) {
   if (!worktreesRoot || !isPathInsideDir(targetPath, worktreesRoot)) {
     return false;
   }
-  if (fs.existsSync(path.join(targetPath, '.git'))) {
-    return false;
-  }
   try {
     const st = fs.lstatSync(targetPath);
-    if (!st.isDirectory()) return false;
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (fs.existsSync(path.join(targetPath, '.git'))) return false;
     if (fs.readdirSync(targetPath).length !== 0) return false;
     fs.rmdirSync(targetPath);
     return true;
   } catch {
     return false;
+  }
+}
+
+function detachLinkShell(linkPath, fsOps) {
+  if (process.platform === 'win32') {
+    try {
+      fsOps.rmdirSync(linkPath);
+      return;
+    } catch (err) {
+      if (err.code === 'ENOENT') return;
+      // Only a file symlink should fall through to unlink.
+      if (err.code !== 'ENOTDIR' && err.code !== 'EINVAL') throw err;
+    }
+  }
+  try {
+    fsOps.unlinkSync(linkPath);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+}
+
+// Git for Windows can recurse through junctions even in a clean, ignored node_modules.
+export function detachWorktreeReparsePoints(rootDir, { fsOps = fs } = {}) {
+  const result = { ok: true, missing: false, rootDetached: false, detachedCount: 0 };
+  let rootStat;
+  try {
+    rootStat = fsOps.lstatSync(rootDir);
+    if (rootStat.isSymbolicLink()) {
+      detachLinkShell(rootDir, fsOps);
+      return { ...result, rootDetached: true, detachedCount: 1 };
+    }
+    if (!rootStat.isDirectory()) return result;
+
+    const realRoot = fsOps.realpathSync(rootDir);
+    const dirs = [rootDir];
+    while (dirs.length) {
+      const dir = dirs.pop();
+      let names;
+      try {
+        names = fsOps.readdirSync(dir);
+      } catch (err) {
+        if (err.code === 'ENOENT') continue;
+        throw err;
+      }
+      for (const name of names) {
+        const fullPath = path.join(dir, name);
+        try {
+          const st = fsOps.lstatSync(fullPath);
+          if (dir === rootDir && name === '.git' && st.isFile()) continue;
+          if (st.isSymbolicLink()) {
+            detachLinkShell(fullPath, fsOps);
+            result.detachedCount++;
+          } else if (st.isDirectory()) {
+            const realChild = fsOps.realpathSync(fullPath);
+            if (!isPathInsideDir(realChild, realRoot)) {
+              throw new Error(
+                `Refusing to clean worktree: directory escapes worktree root via reparse/mount point: ${fullPath} -> ${realChild}`,
+              );
+            }
+            dirs.push(fullPath);
+          }
+        } catch (err) {
+          if (err.code !== 'ENOENT') throw err;
+        }
+      }
+    }
+    return result;
+  } catch (err) {
+    if (!rootStat && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+      return { ...result, missing: true };
+    }
+    return { ...result, ok: false, error: err.message || String(err) };
+  }
+}
+
+function isWorktreePathMissing(targetPath, fsOps) {
+  try {
+    fsOps.lstatSync(targetPath);
+    return false;
+  } catch (err) {
+    return err.code === 'ENOENT' || err.code === 'ENOTDIR';
   }
 }
 
@@ -770,6 +849,8 @@ export function cleanupWorkerWorktree({
   branch,
   worktreesRoot = null,
   force = false,
+  _fsOps = fs,
+  _runGit = runGit,
 }) {
   const result = {
     worktreeRemoved: false,
@@ -792,20 +873,27 @@ export function cleanupWorkerWorktree({
     return result;
   }
 
+  const detachRes = detachWorktreeReparsePoints(resolvedWt, { fsOps: _fsOps });
+  if (!detachRes.ok) {
+    result.errors.push(
+      `Refusing to run git worktree remove after reparse-point safety check failed: ${detachRes.error}`,
+    );
+    return result;
+  }
+  result.worktreeRemoved = detachRes.missing || detachRes.rootDetached;
+
   if (gitRoot) {
-    if (!fs.existsSync(resolvedWt)) {
-      result.worktreeRemoved = true;
-    } else {
+    if (!result.worktreeRemoved) {
       const rmArgs = force
         ? ['worktree', 'remove', '--force', resolvedWt]
         : ['worktree', 'remove', resolvedWt];
-      const rmRes = runGit(rmArgs, gitRoot, 15000);
+      const rmRes = _runGit(rmArgs, gitRoot, 15000);
       if (!rmRes.error && rmRes.status === 0) {
         result.worktreeRemoved = true;
-      } else if (!fs.existsSync(resolvedWt)) {
+      } else if (isWorktreePathMissing(resolvedWt, _fsOps)) {
         result.worktreeRemoved = true;
       } else if (
-        !isRegisteredWorktree(gitRoot, resolvedWt) &&
+        !isRegisteredWorktree(gitRoot, resolvedWt, _runGit) &&
         tryRemoveSafeOrphanStub(resolvedWt, worktreesRoot)
       ) {
         result.worktreeRemoved = true;
@@ -817,22 +905,21 @@ export function cleanupWorkerWorktree({
         result.errors.push(`git worktree remove refused: ${reason}`);
       }
     }
-    runGit(['worktree', 'prune'], gitRoot, 5000);
+    _runGit(['worktree', 'prune'], gitRoot, 5000);
 
     if (result.worktreeRemoved && branch && String(branch).startsWith('codex-swarm/')) {
-      const delRes = runGit(['branch', force ? '-D' : '-d', branch], gitRoot, 5000);
+      const delRes = _runGit(['branch', force ? '-D' : '-d', branch], gitRoot, 5000);
       if (!delRes.error && delRes.status === 0) {
         result.branchDeleted = true;
       }
     }
-  } else if (!fs.existsSync(resolvedWt)) {
-    result.worktreeRemoved = true;
-  } else if (tryRemoveSafeOrphanStub(resolvedWt, worktreesRoot)) {
-    result.worktreeRemoved = true;
-  } else {
-    result.errors.push(
-      'Cannot safely remove worktree: git repository root is missing or unreachable',
-    );
+  } else if (!result.worktreeRemoved) {
+    result.worktreeRemoved = tryRemoveSafeOrphanStub(resolvedWt, worktreesRoot);
+    if (!result.worktreeRemoved) {
+      result.errors.push(
+        'Cannot safely remove worktree: git repository root is missing or unreachable',
+      );
+    }
   }
 
   // Remove empty parent plan worktree folder only when safe
@@ -894,6 +981,9 @@ export function buildInitialWorkerPrompt(plan, worker, workspaceInfo) {
     workspaceInfo?.branch
       ? `- Isolated Git Worktree Branch: \`${workspaceInfo.branch}\` (${workspaceInfo.workingDirectory})`
       : `- Working Directory: ${workspaceInfo?.workingDirectory || plan.cwd || process.cwd()}`,
+    workspaceInfo?.branch
+      ? "- Worktree Safety: Never mount the main repo's `node_modules` or external directories into this worktree via NTFS junctions or symlinks (if temporarily required, detach the link itself before finishing)."
+      : null,
     worker.ownedPaths?.length
       ? `- Owned paths (stay strictly within scope): ${worker.ownedPaths.join(', ')}`
       : `- Scope: stay focused on your assigned task and avoid editing unrelated files.`,
