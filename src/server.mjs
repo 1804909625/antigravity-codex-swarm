@@ -416,6 +416,7 @@ export function createCodexSwarmServer({
   createCodexClient,
   deleteSessionFn,
   disableScheduler = false,
+  enableStatusBackgroundRefresh = null,
   nowFn,
   ownerInstanceId,
   leaseMs,
@@ -564,11 +565,14 @@ export function createCodexSwarmServer({
   const statusService = new CodexDeviceStatusService({
     modelsCachePath,
   });
-  if (!disableScheduler) {
-    runner.events.on('worker:settled', () => {
-      statusService.invalidateAndRefreshBackground();
-    });
-  }
+  const resolvedStatusBackgroundRefresh =
+    typeof enableStatusBackgroundRefresh === 'boolean'
+      ? enableStatusBackgroundRefresh
+      : !disableScheduler;
+  runner.events.on('worker:settled', ({ state } = {}) => {
+    if (state?.worktreePath) reclaimer.invalidateWorktreeCache(state.worktreePath);
+    if (resolvedStatusBackgroundRefresh) statusService.invalidateAndRefreshBackground();
+  });
 
   /**
    * STRICT conversation isolation & pinned planId resolution:
@@ -904,7 +908,7 @@ export function createCodexSwarmServer({
       includeHidden: true,
     });
     const codexStatus = statusService.getCachedOrSnapshot({
-      triggerBackgroundRefresh: !disableScheduler,
+      triggerBackgroundRefresh: resolvedStatusBackgroundRefresh,
     });
 
     // Single-request in-memory snapshot caches to prevent redundant disk reads and worktree scans
@@ -2492,6 +2496,7 @@ export function createCodexSwarmServer({
       if (args.decision === 'approve' && args.launch === true) {
         let launched;
         try {
+          reclaimer.invalidateWorktreeCache();
           launched = runner.startPlan(updated.id);
         } catch (err) {
           // V12 + D14: Re-read authoritative disk plan so partial launches that already
@@ -2601,6 +2606,7 @@ export function createCodexSwarmServer({
       }
       let launched;
       try {
+        reclaimer.invalidateWorktreeCache();
         launched = runner.startPlan(args.planId, {
           retryFailedWorkers: args.retryFailedWorkers ?? false,
         });
@@ -2804,6 +2810,7 @@ export function createCodexSwarmServer({
       }
       let workerSummary;
       try {
+        reclaimer.invalidateWorktreeCache();
         workerSummary = runner.sendWorkerMessage(
           args.planId,
           args.workerName,
@@ -2915,6 +2922,8 @@ export function createCodexSwarmServer({
           content: [{ type: 'text', text: err.message }],
           ...(err?.code ? { structuredContent: { errorCode: err.code } } : {}),
         };
+      } finally {
+        reclaimer.invalidateWorktreeCache();
       }
 
       if (!isSidecarBridge) {
@@ -3270,12 +3279,14 @@ export function createCodexSwarmServer({
           content: [{ type: 'text', text: err?.message || String(err) }],
           ...(err?.code ? { structuredContent: { errorCode: err.code } } : {}),
         };
+      } finally {
+        reclaimer.invalidateWorktreeCache();
       }
       let reclaimStats;
       if (useConversationScope) {
         reclaimStats = reclaimer.computeStatsForPlans(
           store.listPlansForDisplayConversation(cid, 0),
-          { protectedPlanIds, scope: 'conversation' },
+          { protectedPlanIds, scope: 'conversation', bypassWorktreeCache: true },
         );
       } else if (usePlanScopeWithoutCid) {
         let scopedPlan = null;
@@ -3286,7 +3297,7 @@ export function createCodexSwarmServer({
         }
         const rawPlanStats = reclaimer.computeStatsForPlans(
           scopedPlan ? [scopedPlan] : [],
-          { protectedPlanIds, scope: 'plan' },
+          { protectedPlanIds, scope: 'plan', bypassWorktreeCache: true },
         );
         reclaimStats = {
           ...rawPlanStats,
@@ -3294,7 +3305,7 @@ export function createCodexSwarmServer({
           scopedPlanId: scopedPlan?.id || requestedPlanId,
         };
       } else {
-        reclaimStats = reclaimer.getReclaimStats({ protectedPlanIds });
+        reclaimStats = reclaimer.getReclaimStats({ protectedPlanIds, bypassWorktreeCache: true });
       }
 
       if (result.skipped) {
@@ -3368,6 +3379,7 @@ export function createCodexSwarmServer({
         }
       }
       try {
+        reclaimer.invalidateWorktreeCache();
         const result = reclaimer.archiveWorker({
           planId: pid,
           workerName: wName,

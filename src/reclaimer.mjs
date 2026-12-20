@@ -216,6 +216,33 @@ export function buildArchivedWorkerStatePatch(currentState, nowIso) {
   return patch;
 }
 
+// Only dashboard previews may use these timestamps. In-place edits of tracked
+// files need not touch the directory or index, so cleanup always checks Git.
+function worktreeFingerprint(worktreePath, dir, repoRoot, previous) {
+  const stat = (file) => fs.statSync(file, { throwIfNoEntry: false });
+  const dotGit = path.join(worktreePath, '.git');
+  const git = stat(dotGit);
+  const gitStamp = git && `${git.mtimeMs}:${git.size}`;
+  let gitDir = git?.isDirectory() ? dotGit : null;
+  if (git?.isFile() && git.size <= 4096) {
+    if (previous?.gitStamp === gitStamp) {
+      gitDir = previous.gitDir;
+    } else {
+      const pointer = /^gitdir:\s*(.+)$/i.exec(fs.readFileSync(dotGit, 'utf8').trim());
+      if (pointer) gitDir = path.resolve(worktreePath, pointer[1]);
+    }
+  }
+  const fingerprint = [
+    dir.mtimeMs,
+    gitStamp,
+    gitDir && stat(path.join(gitDir, 'index'))?.mtimeMs,
+    gitDir && stat(path.join(gitDir, 'HEAD'))?.mtimeMs,
+    repoRoot && stat(path.join(repoRoot, '.git', 'HEAD'))?.mtimeMs,
+    repoRoot && stat(path.join(repoRoot, '.git', 'packed-refs'))?.mtimeMs,
+  ].join('|');
+  return { fingerprint, gitStamp, gitDir };
+}
+
 export class CodexResourceReclaimer {
   /**
    * @param {object} opts
@@ -225,6 +252,7 @@ export class CodexResourceReclaimer {
    * @param {() => number} [opts.nowFn]
    * @param {string} [opts.ownerInstanceId]
    * @param {number} [opts.leaseMs]
+   * @param {number} [opts.worktreeStatsCacheTtlMs]
    */
   constructor({
     store,
@@ -233,12 +261,15 @@ export class CodexResourceReclaimer {
     nowFn = null,
     ownerInstanceId = null,
     leaseMs = DEFAULT_LEASE_MS,
+    worktreeStatsCacheTtlMs = 15_000,
   }) {
     this.store = store;
     this.runner = runner;
     this.deleteSessionFn =
       deleteSessionFn || ((uuid) => deleteCodexSessionByUuid(uuid));
     this.nowFn = nowFn || (() => Date.now());
+    this.worktreeStatsCacheTtlMs = worktreeStatsCacheTtlMs;
+    this.worktreeStateCache = new Map();
     this.ownerInstanceId = ownerInstanceId || null;
     this.leaseMs =
       Number.isFinite(Number(leaseMs)) && Number(leaseMs) > 0
@@ -392,6 +423,50 @@ export class CodexResourceReclaimer {
     return acquireAt(0);
   }
 
+  invalidateWorktreeCache(worktreePath = null) {
+    if (worktreePath === null) this.worktreeStateCache.clear();
+    else this.worktreeStateCache.delete(worktreePath);
+  }
+
+  #inspectWorktreeCached(worktreePath, opts, { bypassCache = false } = {}) {
+    if (bypassCache || this.worktreeStatsCacheTtlMs <= 0) {
+      return inspectWorktreeState(worktreePath, opts);
+    }
+    const { repoRoot, branch } = opts;
+    const cache = this.worktreeStateCache;
+    const entry = cache.get(worktreePath);
+    let dir;
+    try {
+      dir = fs.statSync(worktreePath, { throwIfNoEntry: false });
+      if (!dir) {
+        cache.delete(worktreePath);
+        return { exists: false, state: 'missing', dirty: false };
+      }
+      if (
+        entry && this.nowFn() - entry.at < this.worktreeStatsCacheTtlMs &&
+        entry.repoRoot === repoRoot && entry.branch === branch &&
+        entry.fingerprint === worktreeFingerprint(worktreePath, dir, repoRoot, entry).fingerprint
+      ) {
+        return entry.result;
+      }
+    } catch {
+      cache.delete(worktreePath);
+      return inspectWorktreeState(worktreePath, opts);
+    }
+    const result = inspectWorktreeState(worktreePath, opts);
+    cache.delete(worktreePath);
+    if (!result.exists || result.reason === 'outside_managed_root') return result;
+    try {
+      // git status can itself rewrite the index. Record its post-inspection mtime.
+      const stamp = worktreeFingerprint(worktreePath, dir, repoRoot, entry);
+      if (cache.size >= 256) cache.delete(cache.keys().next().value);
+      cache.set(worktreePath, { ...stamp, at: this.nowFn(), repoRoot, branch, result });
+    } catch {
+      // Unreadable metadata cannot validate a later cache hit.
+    }
+    return result;
+  }
+
   /**
    * Shared canonical reclaim stats calculator used by both getReclaimStats() and
    * dashboard/reclaim snapshots in server.mjs so preview counts never drift from reclaim().
@@ -402,6 +477,7 @@ export class CodexResourceReclaimer {
       protectedPlanIds = [],
       getWorkerStates = (id) => this.store.listWorkerStates(id),
       scope = 'global',
+      bypassWorktreeCache = false,
     } = {},
   ) {
     const protectedSet = new Set(
@@ -498,11 +574,11 @@ export class CodexResourceReclaimer {
           reclaimableSessions += unreclaimedSessions.length;
         }
         if (st.worktreePath && !st.worktreeReclaimedAt) {
-          const wt = inspectWorktreeState(st.worktreePath, {
+          const wt = this.#inspectWorktreeCached(st.worktreePath, {
             repoRoot: st.repoRoot,
             branch: st.branch,
             worktreesRoot: this.store.worktreesDir,
-          });
+          }, { bypassCache: bypassWorktreeCache });
           if (wt.exists) {
             if (wt.dirty) {
               dirtyWorktrees++;
@@ -577,7 +653,7 @@ export class CodexResourceReclaimer {
   /**
    * Compute live counts for the Home Page "History & Cleanup" panel.
    */
-  getReclaimStats({ protectedPlanIds = [] } = {}) {
+  getReclaimStats({ protectedPlanIds = [], bypassWorktreeCache = false } = {}) {
     let planIds = [];
     try {
       planIds = this.#listPlanIdsFailClosed();
@@ -595,6 +671,7 @@ export class CodexResourceReclaimer {
     }
     return this.computeStatsForPlans(plans, {
       protectedPlanIds,
+      bypassWorktreeCache,
       scope: 'global',
     });
   }
@@ -623,6 +700,7 @@ export class CodexResourceReclaimer {
     protectPlanId = null,
     protectedPlanIds = [],
   } = {}) {
+    this.invalidateWorktreeCache();
     if (dirtyWorktreesOnly === true && forceAllFinished === true) {
       const err = new Error(
         'Cannot combine dirtyWorktreesOnly=true with forceAllFinished=true',
@@ -903,11 +981,11 @@ export class CodexResourceReclaimer {
                   if (!fresh.worktreePath || fresh.worktreeReclaimedAt) {
                     return;
                   }
-                  const wt = inspectWorktreeState(fresh.worktreePath, {
+                  const wt = this.#inspectWorktreeCached(fresh.worktreePath, {
                     repoRoot: fresh.repoRoot,
                     branch: fresh.branch,
                     worktreesRoot: this.store.worktreesDir,
-                  });
+                  }, { bypassCache: true });
                   if (!wt.exists || !wt.dirty) {
                     return;
                   }
@@ -936,6 +1014,7 @@ export class CodexResourceReclaimer {
                     worktreesRoot: this.store.worktreesDir,
                     force: true,
                   });
+                  this.invalidateWorktreeCache(fresh.worktreePath);
                   if (fresh.repoRoot) reposToPrune.add(fresh.repoRoot);
                   if (cleanRes.worktreeRemoved) {
                     this.store.upsertWorkerState(plan.id, workerName, {
@@ -1100,11 +1179,11 @@ export class CodexResourceReclaimer {
 
                 // Step B: Reclaim Worktree (protecting uncommitted changes, unmerged commits, & unknown states unless forceDirtyWorktrees)
                 if (currentState.worktreePath && !currentState.worktreeReclaimedAt) {
-                  const wt = inspectWorktreeState(currentState.worktreePath, {
+                  const wt = this.#inspectWorktreeCached(currentState.worktreePath, {
                     repoRoot: currentState.repoRoot,
                     branch: currentState.branch,
                     worktreesRoot: this.store.worktreesDir,
-                  });
+                  }, { bypassCache: true });
                   const isConfirmedManagedDirty = wt.state === 'dirty';
                   const isUnknownState = wt.state === 'unknown';
                   const canForceDirty = Boolean(
@@ -1132,6 +1211,7 @@ export class CodexResourceReclaimer {
                       worktreesRoot: this.store.worktreesDir,
                       force: canForceDirty,
                     });
+                    this.invalidateWorktreeCache(currentState.worktreePath);
                     if (currentState.repoRoot) reposToPrune.add(currentState.repoRoot);
                     if (cleanRes.worktreeRemoved) {
                       currentState = this.store.upsertWorkerState(plan.id, workerName, {
@@ -1405,6 +1485,7 @@ export class CodexResourceReclaimer {
         summary,
       };
     } finally {
+      this.invalidateWorktreeCache();
       this.isRunning = false;
     }
   }
@@ -1487,11 +1568,12 @@ export class CodexResourceReclaimer {
 
         // 2. Clean merged/clean worktree (strictly protect dirty/unmerged worktrees)
         if (currentState.worktreePath && !currentState.worktreeReclaimedAt) {
-          const wt = inspectWorktreeState(currentState.worktreePath, {
+          this.invalidateWorktreeCache(currentState.worktreePath);
+          const wt = this.#inspectWorktreeCached(currentState.worktreePath, {
             repoRoot: currentState.repoRoot,
             branch: currentState.branch,
             worktreesRoot: this.store.worktreesDir,
-          });
+          }, { bypassCache: true });
           if (!wt.exists) {
             repoToPrune = currentState.repoRoot || null;
             currentState = this.store.upsertWorkerState(pid, wName, {
@@ -1509,6 +1591,7 @@ export class CodexResourceReclaimer {
               worktreesRoot: this.store.worktreesDir,
               force: Boolean(forceDirtyWorktrees),
             });
+            this.invalidateWorktreeCache(currentState.worktreePath);
             repoToPrune = currentState.repoRoot || null;
             if (cleanRes.worktreeRemoved) {
               removedWorktree = true;

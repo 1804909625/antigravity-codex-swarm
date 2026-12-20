@@ -115,9 +115,9 @@ export async function openSidecarApp({
       calls.push({ name, arguments: args || {} });
       return { content: [], ...await onTool(name, args || {}) };
     });
-    await page.exposeFunction('__sidecarGetRev', async () => {
+    await page.exposeFunction('__sidecarGetRev', async (url) => {
       if (typeof onRev !== 'function') return { status: 404, body: null };
-      const out = await onRev();
+      const out = await onRev(url);
       if (out && typeof out === 'object' && 'status' in out) return out;
       return { status: 200, body: out };
     });
@@ -152,8 +152,9 @@ export async function openSidecarApp({
                 async text() { return JSON.stringify(res); },
               };
             }
-            if (url === '/api/rev' || String(url).endsWith('/api/rev')) {
-              const revRes = await window.__sidecarGetRev();
+            const pathname = String(url || '').split('?')[0];
+            if (pathname === '/api/rev' || pathname.endsWith('/api/rev')) {
+              const revRes = await window.__sidecarGetRev(url);
               const st = Number(revRes?.status) || 404;
               return {
                 ok: st >= 200 && st < 300,

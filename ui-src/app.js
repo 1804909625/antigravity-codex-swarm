@@ -706,6 +706,11 @@ function applySidecarConversationChange(nextCidRaw, { allowNull = true } = {}) {
   setBusy(false);
   bumpContextGeneration();
   state.boundConversationId = nextCid;
+  state.lastSeenSidecarRev = null;
+  state.lastAppliedSidecarRev = null;
+  state.pendingSidecarRev = null;
+  if (sidecarStateSyncTimer) clearTimeout(sidecarStateSyncTimer);
+  sidecarStateSyncTimer = null;
   state.selectedPlanId = null;
   state.boundPlanId = null;
   state.userPinnedOldPlan = false;
@@ -861,8 +866,10 @@ async function pollSidecarRevOnce() {
   try {
     const fetchOpts = { method: 'GET', cache: 'no-store' };
     if (controller) fetchOpts.signal = controller.signal;
-    const resp = await window.sidecar.fetch('/api/rev', fetchOpts);
-    if (sidecarLiveStopped || controller?.signal?.aborted) return;
+    const cid = state.boundConversationId;
+    const revUrl = cid ? `/api/rev?conversationId=${encodeURIComponent(cid)}` : '/api/rev';
+    const resp = await window.sidecar.fetch(revUrl, fetchOpts);
+    if (cid !== state.boundConversationId || sidecarLiveStopped || controller?.signal?.aborted) return;
     if (!resp) return;
     if (resp.status === 405 || resp.status === 501) {
       sidecarRevUnsupported = true;
@@ -887,6 +894,7 @@ async function pollSidecarRevOnce() {
       const txt = await resp.text();
       data = txt ? JSON.parse(txt) : null;
     }
+    if (cid !== state.boundConversationId) return;
     if (Number.isFinite(data?.rev)) {
       if (typeof data.bootId === 'string' && data.bootId) {
         const previousBoot = state.lastSeenSidecarBootId;

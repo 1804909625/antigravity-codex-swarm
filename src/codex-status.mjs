@@ -347,7 +347,16 @@ function readDiskFreeBytes(targetPath) {
   return null;
 }
 
-function readLatestSessionRateLimits(codexHome) {
+const MAX_SESSION_CHUNK = 256 * 1024;
+const MAX_SESSION_BYTES = 1024 * 1024;
+
+export function readLatestSessionRateLimits(
+  codexHome,
+  { chunkBytes = MAX_SESSION_CHUNK, maxBytesPerFile = MAX_SESSION_BYTES } = {},
+) {
+  const chunkSize = Math.min(Math.floor(chunkBytes), MAX_SESSION_CHUNK);
+  const budget = Math.min(Math.floor(maxBytesPerFile), MAX_SESSION_BYTES);
+  if (!(chunkSize > 0 && budget > 0)) return null;
   const sessDir = path.join(codexHome, 'sessions');
   if (!fs.existsSync(sessDir)) return null;
 
@@ -376,28 +385,60 @@ function readLatestSessionRateLimits(codexHome) {
   walk(sessDir);
   files.sort((a, b) => b.m - a.m);
 
+  // Reuse one bounded buffer for the current chunk and the next line's UTF-8 suffix.
+  const buf = Buffer.allocUnsafe(Math.min(budget, chunkSize + MAX_SESSION_CHUNK));
   for (const f of files.slice(0, 12)) {
-    let lines;
+    let fd;
     try {
-      lines = fs.readFileSync(f.p, 'utf8').trim().split(/\r?\n/);
-    } catch {
-      continue;
-    }
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
-      if (!line.includes('rate_limits')) continue;
-      try {
-        const obj = JSON.parse(line);
-        const rl = obj?.payload?.rate_limits;
-        if (rl && typeof rl === 'object') {
-          return {
-            ts: obj.timestamp || new Date(f.m).toISOString(),
-            rateLimits: normalizeRateLimitsPayload(rl),
-          };
+      fd = fs.openSync(f.p, 'r');
+      let pos = fs.fstatSync(fd).size;
+      const floor = Math.max(0, pos - budget);
+      let carry = 0;
+      let oversized = false;
+      while (pos > floor) {
+        const len = Math.min(chunkSize, pos - floor);
+        pos -= len;
+        if (fs.readSync(fd, buf, 0, len, pos) !== len) break;
+        const chunk = buf.subarray(0, len);
+        // If a suffix was too large to retain, skip that entire record.
+        const end = oversized ? chunk.lastIndexOf(10) : len + carry;
+        if (end < 0) continue;
+        const data = buf.subarray(0, end);
+        // Search bytes first. Only decode complete lines containing the key.
+        let cursor = end;
+        while (cursor > 0) {
+          const key = data.lastIndexOf('"rate_limits"', cursor - 1);
+          if (key < 0) break;
+          const start = data.lastIndexOf(10, key) + 1;
+          if (start === 0 && pos > 0) break;
+          const newline = data.indexOf(10, key);
+          cursor = start;
+          try {
+            const obj = JSON.parse(data.toString('utf8', start, newline < 0 ? end : newline));
+            const rl = obj?.payload?.rate_limits;
+            if (rl && typeof rl === 'object' && !Array.isArray(rl)) {
+              return {
+                ts: obj.timestamp || new Date(f.m).toISOString(),
+                rateLimits: normalizeRateLimitsPayload(rl),
+              };
+            }
+          } catch {
+            // Ignore malformed or concurrently appended lines.
+          }
         }
-      } catch {
-        // ignore malformed line
+        if (pos === floor) break;
+        const firstNewline = chunk.indexOf(10);
+        carry = firstNewline < 0 ? end : firstNewline;
+        oversized = carry > MAX_SESSION_CHUNK;
+        if (!oversized && carry) {
+          // Leave space for the preceding chunk, which may be shorter at the limit.
+          buf.copyWithin(Math.min(chunkSize, pos - floor), 0, carry);
+        }
       }
+    } catch {
+      // A session can disappear between the directory scan and open/read.
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
     }
   }
   return null;
@@ -797,12 +838,18 @@ export function queryLiveCodexAppServer({
   });
 }
 
+function snapshotFileStamp(filePath) {
+  const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+  return stat ? `${stat.mtimeMs}:${stat.size}` : null;
+}
+
 export class CodexDeviceStatusService {
   constructor({
     codexHome = null,
     modelsCachePath = null,
     codexBinary = null,
     cacheTtlMs = DEFAULT_CACHE_TTL_MS,
+    localSnapshotTtlMs = 10_000,
     liveFetcher = null,
   } = {}) {
     this.explicitCodexHome = codexHome || null;
@@ -813,6 +860,9 @@ export class CodexDeviceStatusService {
       path.join(this.codexHome, 'models_cache.json');
     this.codexBinary = codexBinary;
     this.cacheTtlMs = cacheTtlMs;
+    this.localSnapshotTtlMs = localSnapshotTtlMs;
+    this.localSnapshot = null;
+    this.lastLocalSnapAt = 0;
     this.liveFetcher = liveFetcher || ((opts) => queryLiveCodexAppServer(opts));
     this.cachedLive = null;
     this.lastLiveAt = 0;
@@ -845,17 +895,57 @@ export class CodexDeviceStatusService {
     }
   }
 
+  #snapshotInputs() {
+    const codexHome = this.resolveCodexHome();
+    const modelsCachePath = this.resolveModelsCachePath(codexHome);
+    const cliInfo = this.resolveCliInfo();
+    let fingerprint = null;
+    try {
+      fingerprint = JSON.stringify([
+        codexHome, modelsCachePath, cliInfo?.executablePath, cliInfo?.source, cliInfo?.version,
+        snapshotFileStamp(path.join(codexHome, 'auth.json')),
+        snapshotFileStamp(modelsCachePath),
+        snapshotFileStamp(path.join(codexHome, 'config.toml')),
+      ]);
+    } catch {
+      // An unreadable input must not validate a previous account's cached status.
+    }
+    return { codexHome, modelsCachePath, cliInfo, fingerprint };
+  }
+
+  #readLocalSnapshot(inputs) {
+    const now = Date.now();
+    let fingerprint = null;
+    if (this.localSnapshotTtlMs > 0 && inputs.fingerprint) {
+      try {
+        const sessions = snapshotFileStamp(path.join(inputs.codexHome, 'sessions'));
+        fingerprint = `${inputs.fingerprint}:${sessions}`;
+      } catch {
+        // Fall through to a best-effort uncached read.
+      }
+    }
+    if (
+      fingerprint &&
+      this.localSnapshot?.fingerprint === fingerprint &&
+      now - this.lastLocalSnapAt < this.localSnapshotTtlMs
+    ) {
+      return { ...this.localSnapshot.value };
+    }
+    const value = readLocalCodexSnapshot(inputs);
+    this.localSnapshot = fingerprint ? { fingerprint, value } : null;
+    this.lastLocalSnapAt = now;
+    // Request-specific errors and in-flight flags must never mutate the cached base.
+    return { ...value };
+  }
+
   getCachedOrSnapshot({ triggerBackgroundRefresh = true } = {}) {
     const now = Date.now();
-    // A Store update can remove the CLI while the live quota cache is still fresh.
-    const cliInfo = this.resolveCliInfo();
-    const device = this.cachedLive?.device;
+    const inputs = this.#snapshotInputs();
     const isFresh =
       Boolean(this.cachedLive) &&
       !this.lastError &&
-      device.cliPath === (cliInfo?.executablePath ?? null) &&
-      device.cliSource === (cliInfo?.source ?? null) &&
-      device.cliVersion === (cliInfo?.version || device.modelsCacheClientVersion) &&
+      inputs.fingerprint !== null &&
+      this.liveFingerprint === inputs.fingerprint &&
       now - this.lastLiveAt < this.cacheTtlMs;
 
     if (
@@ -874,12 +964,7 @@ export class CodexDeviceStatusService {
       };
     }
 
-    const resolvedHome = this.resolveCodexHome();
-    const snap = readLocalCodexSnapshot({
-      codexHome: resolvedHome,
-      modelsCachePath: this.resolveModelsCachePath(resolvedHome),
-      cliInfo,
-    });
+    const snap = this.#readLocalSnapshot(inputs);
     snap.refreshing = Boolean(this.inFlight);
     if (this.lastError || this.lastQuotaError) {
       snap.liveError = this.lastError || this.lastQuotaError;
@@ -890,6 +975,7 @@ export class CodexDeviceStatusService {
   }
 
   invalidateAndRefreshBackground() {
+    this.localSnapshot = null;
     this.lastLiveAt = 0;
     this.lastAttemptAt = 0;
     if (!this.inFlight) {
@@ -898,18 +984,14 @@ export class CodexDeviceStatusService {
   }
 
   async refreshNow() {
+    this.localSnapshot = null;
     if (this.inFlight) return this.inFlight;
     this.lastAttemptAt = Date.now();
 
     const task = (async () => {
-      const resolvedHome = this.resolveCodexHome();
-      const resolvedCachePath = this.resolveModelsCachePath(resolvedHome);
-      const cliInfo = this.resolveCliInfo();
-      const localSnap = readLocalCodexSnapshot({
-        codexHome: resolvedHome,
-        modelsCachePath: resolvedCachePath,
-        cliInfo,
-      });
+      const inputs = this.#snapshotInputs();
+      const { codexHome: resolvedHome, cliInfo } = inputs;
+      const localSnap = this.#readLocalSnapshot(inputs);
 
       let live;
       try {
@@ -975,6 +1057,7 @@ export class CodexDeviceStatusService {
         merged.alerts = computeCodexAlerts(merged);
         if (!isDegraded) {
           this.cachedLive = merged;
+          this.liveFingerprint = inputs.fingerprint;
           this.lastLiveAt = Date.now();
           this.lastError = null;
           this.lastQuotaError = null;

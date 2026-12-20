@@ -99,6 +99,7 @@ function safeReaddir(dirPath) {
 function safeStatSignature(filePath) {
   try {
     const st = fs.statSync(filePath);
+    if (st.isDirectory()) return 'dir';
     return `${st.size}:${Math.trunc(st.mtimeMs)}`;
   } catch {
     return null;
@@ -115,7 +116,10 @@ export class DataDirWatcher {
     dataDir,
     {
       debounceMs = DEFAULT_WATCH_DEBOUNCE_MS,
-      statPollIntervalMs = DEFAULT_WATCH_STAT_INTERVAL_MS,
+      statPollIntervalMs,
+      recursiveStatPollIntervalMs = 5000,
+      resolvePlanConversations = null,
+      resolveConversationScope = null,
       nowFn = null,
     } = {},
   ) {
@@ -124,13 +128,15 @@ export class DataDirWatcher {
       Number.isFinite(Number(debounceMs)) && Number(debounceMs) >= 0
         ? Number(debounceMs)
         : DEFAULT_WATCH_DEBOUNCE_MS;
-    this.statPollIntervalMs =
-      Number.isFinite(Number(statPollIntervalMs)) && Number(statPollIntervalMs) > 0
-        ? Number(statPollIntervalMs)
-        : DEFAULT_WATCH_STAT_INTERVAL_MS;
+    this.resolvePlanConversations = resolvePlanConversations;
+    this.resolveConversationScope = resolveConversationScope;
     this.nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
 
     this.rev = 1;
+    this.globalBroadcastRev = 1;
+    this.conversationRevs = new Map();
+    this.pendingScopeGlobal = false;
+    this.pendingConversationIds = new Set();
     this.changedAt = new Date(this.nowFn()).toISOString();
     this.kind = 'init';
     this.closed = false;
@@ -143,6 +149,13 @@ export class DataDirWatcher {
     this.lastFingerprints = this.#captureBucketFingerprints();
 
     this.#attachWatchers();
+    const pollMs = Number(
+      statPollIntervalMs === undefined && this.usingRecursive
+        ? recursiveStatPollIntervalMs
+        : statPollIntervalMs,
+    );
+    this.statPollIntervalMs =
+      Number.isFinite(pollMs) && pollMs > 0 ? pollMs : DEFAULT_WATCH_STAT_INTERVAL_MS;
     this.#startStatFallback();
   }
 
@@ -155,6 +168,16 @@ export class DataDirWatcher {
     };
   }
 
+  getStateForConversation(conversationId = '') {
+    const cid = normalizeConversationId(conversationId);
+    if (!cid) return this.getState();
+    return {
+      ...this.getState(),
+      rev: this.globalBroadcastRev + (this.conversationRevs.get(cid) || 0),
+      globalRev: this.rev,
+    };
+  }
+
   subscribe(listener) {
     if (typeof listener !== 'function') return () => {};
     if (this.closed) return () => {};
@@ -164,8 +187,14 @@ export class DataDirWatcher {
     };
   }
 
-  bump(kind = 'data', { immediate = false } = {}) {
+  bump(kind = 'data', { immediate = false, conversationIds } = {}) {
     if (this.closed) return this.getState();
+    const ids = conversationIds?.map(normalizeConversationId).filter(Boolean);
+    if (ids?.length) {
+      for (const cid of ids) this.pendingConversationIds.add(cid);
+    } else {
+      this.pendingScopeGlobal = true;
+    }
     if (immediate) {
       if (this.debounceTimer) {
         clearTimeout(this.debounceTimer);
@@ -179,6 +208,39 @@ export class DataDirWatcher {
     return this.getState();
   }
 
+  #resolveFileScope(rel) {
+    try {
+      const plan = /^plans\/([^/]+)\.json$/.exec(rel) || /^workers\/([^/]+)(?:\/|$)/.exec(rel);
+      if (plan) return this.resolvePlanConversations?.(plan[1]);
+      const conversation = /^conversations\/([^/]+)\.json$/.exec(rel);
+      if (conversation) {
+        const cid = conversation[1];
+        return this.resolveConversationScope ? this.resolveConversationScope(cid) : [cid];
+      }
+    } catch {
+      // A deleted or unreadable record without a known owner must reach everyone.
+    }
+    return null;
+  }
+
+  #onWatchEvent(eventType, filename, fallbackKind = 'data') {
+    if (this.closed) return;
+    const rel = String(filename || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    // Windows also reports parent directory mtime changes for atomic file writes.
+    if (eventType === 'change' && WATCHED_SUBDIRS.includes(rel)) return;
+    const kind = classifyWatchKind(rel, fallbackKind);
+    if (!kind) return;
+    if (!rel) {
+      // A native event overflow loses filenames. Don't replay this broadcast at the next poll.
+      this.lastFingerprints = this.#captureBucketFingerprints();
+    } else if (!WATCHED_SUBDIRS.includes(rel)) {
+      const sig = safeStatSignature(path.join(this.dataDir, rel));
+      if (sig) this.lastFingerprints[kind].set(rel, sig);
+      else this.lastFingerprints[kind].delete(rel);
+    }
+    this.bump(kind, { conversationIds: this.#resolveFileScope(rel) });
+  }
+
   #attachWatchers() {
     if (this.closed) return;
     if (!fs.existsSync(this.dataDir)) return;
@@ -189,15 +251,7 @@ export class DataDirWatcher {
         const recursiveWatcher = fs.watch(
           this.dataDir,
           { recursive: true, persistent: false },
-          (_eventType, filename) => {
-            if (this.closed) return;
-            const kind = filename
-              ? classifyWatchKind(String(filename), 'data')
-              : 'data';
-            if (kind) {
-              this.#scheduleBump(kind);
-            }
-          },
+          (eventType, filename) => this.#onWatchEvent(eventType, filename),
         );
         recursiveWatcher.on('error', () => {
           this.#dropWatcher(this.dataDir);
@@ -215,15 +269,10 @@ export class DataDirWatcher {
           const rootWatcher = fs.watch(
             this.dataDir,
             { persistent: false },
-            (_eventType, filename) => {
+            (eventType, filename) => {
               if (this.closed) return;
               this.#attachSubdirWatchers();
-              const kind = filename
-                ? classifyWatchKind(String(filename), 'data')
-                : 'data';
-              if (kind) {
-                this.#scheduleBump(kind);
-              }
+              this.#onWatchEvent(eventType, filename);
             },
           );
           rootWatcher.on('error', () => {
@@ -256,14 +305,8 @@ export class DataDirWatcher {
         const subWatcher = fs.watch(
           subPath,
           { persistent: false },
-          (_eventType, filename) => {
-            if (this.closed) return;
-            const rel = filename ? `${sub}/${String(filename)}` : sub;
-            const kind = classifyWatchKind(rel, sub);
-            if (kind) {
-              this.#scheduleBump(kind);
-            }
-          },
+          (eventType, filename) =>
+            this.#onWatchEvent(eventType, filename ? `${sub}/${filename}` : '', sub),
         );
         subWatcher.on('error', () => {
           this.#dropWatcher(subPath);
@@ -288,17 +331,15 @@ export class DataDirWatcher {
 
   #captureBucketFingerprints() {
     const buckets = {
-      plans: [],
-      workers: [],
-      conversations: [],
-      settings: [],
-      reclaim: [],
-      data: [],
+      workers: new Map(),
+      plans: new Map(),
+      conversations: new Map(),
+      settings: new Map(),
+      reclaim: new Map(),
+      data: new Map(),
     };
 
-    if (!fs.existsSync(this.dataDir)) {
-      return Object.fromEntries(Object.keys(buckets).map((k) => [k, '']));
-    }
+    if (!fs.existsSync(this.dataDir)) return buckets;
 
     for (const entry of safeReaddir(this.dataDir)) {
       if (!entry.isFile()) continue;
@@ -307,7 +348,7 @@ export class DataDirWatcher {
       const sig = safeStatSignature(path.join(this.dataDir, name));
       if (!sig) continue;
       const bucket = classifyWatchKind(name, 'data') || 'data';
-      (buckets[bucket] || buckets.data).push(`${name}=${sig}`);
+      buckets[bucket].set(name, sig);
     }
 
     for (const sub of ['plans', 'conversations']) {
@@ -316,37 +357,29 @@ export class DataDirWatcher {
         if (!entry.isFile()) continue;
         if (isIgnoredWatchFile(`${sub}/${entry.name}`)) continue;
         const sig = safeStatSignature(path.join(subDir, entry.name));
-        if (sig) buckets[sub].push(`${entry.name}=${sig}`);
+        if (sig) buckets[sub].set(`${sub}/${entry.name}`, sig);
       }
     }
 
     const workersRoot = path.join(this.dataDir, 'workers');
     for (const planDir of safeReaddir(workersRoot)) {
       const planDirPath = path.join(workersRoot, planDir.name);
+      const rel = `workers/${planDir.name}`;
       if (planDir.isDirectory()) {
-        const dirEntries = safeReaddir(planDirPath);
-        if (dirEntries.length === 0) {
-          buckets.workers.push(`${planDir.name}/`);
-          continue;
-        }
-        for (const wf of dirEntries) {
+        buckets.workers.set(rel, 'dir');
+        for (const wf of safeReaddir(planDirPath)) {
           if (!wf.isFile()) continue;
-          if (isIgnoredWatchFile(`workers/${planDir.name}/${wf.name}`)) continue;
+          if (isIgnoredWatchFile(`${rel}/${wf.name}`)) continue;
           const sig = safeStatSignature(path.join(planDirPath, wf.name));
-          if (sig) buckets.workers.push(`${planDir.name}/${wf.name}=${sig}`);
+          if (sig) buckets.workers.set(`${rel}/${wf.name}`, sig);
         }
-      } else if (planDir.isFile() && !isIgnoredWatchFile(`workers/${planDir.name}`)) {
+      } else if (planDir.isFile() && !isIgnoredWatchFile(rel)) {
         const sig = safeStatSignature(planDirPath);
-        if (sig) buckets.workers.push(`${planDir.name}=${sig}`);
+        if (sig) buckets.workers.set(rel, sig);
       }
     }
 
-    const result = {};
-    for (const [k, list] of Object.entries(buckets)) {
-      list.sort();
-      result[k] = list.join('|');
-    }
-    return result;
+    return buckets;
   }
 
   #startStatFallback() {
@@ -356,24 +389,20 @@ export class DataDirWatcher {
       try {
         this.#attachWatchers();
         const nextFp = this.#captureBucketFingerprints();
-        let changedKind = null;
-        for (const key of [
-          'workers',
-          'plans',
-          'conversations',
-          'settings',
-          'reclaim',
-          'data',
-        ]) {
-          if (nextFp[key] !== this.lastFingerprints[key]) {
-            changedKind = key;
-            break;
+        for (const [kind, files] of Object.entries(nextFp)) {
+          const prev = this.lastFingerprints[kind];
+          for (const [rel, sig] of files) {
+            if (prev.get(rel) !== sig) {
+              this.bump(kind, { conversationIds: this.#resolveFileScope(rel) });
+            }
+          }
+          for (const rel of prev.keys()) {
+            if (!files.has(rel)) {
+              this.bump(kind, { conversationIds: this.#resolveFileScope(rel) });
+            }
           }
         }
-        if (changedKind) {
-          this.lastFingerprints = nextFp;
-          this.#scheduleBump(changedKind);
-        }
+        this.lastFingerprints = nextFp;
       } catch {
         // never crash sidecar on transient stat error
       }
@@ -400,12 +429,16 @@ export class DataDirWatcher {
     if (this.closed) return;
     const nextKind = this.pendingKind || 'data';
     this.pendingKind = null;
-    try {
-      this.lastFingerprints = this.#captureBucketFingerprints();
-    } catch {
-      // ignore
-    }
     this.rev += 1;
+    if (this.pendingScopeGlobal || !this.pendingConversationIds.size) {
+      this.globalBroadcastRev += 1;
+    } else {
+      for (const cid of this.pendingConversationIds) {
+        this.conversationRevs.set(cid, (this.conversationRevs.get(cid) || 0) + 1);
+      }
+    }
+    this.pendingScopeGlobal = false;
+    this.pendingConversationIds.clear();
     this.changedAt = new Date(this.nowFn()).toISOString();
     this.kind = nextKind;
     const payload = this.getState();
@@ -1296,11 +1329,12 @@ export async function createCodexSwarmSidecarBridge({
   createCodexClient,
   deleteSessionFn,
   disableScheduler = true,
+  enableStatusBackgroundRefresh = false,
   nowFn,
   ownerInstanceId,
   leaseMs,
   watchDebounceMs = DEFAULT_WATCH_DEBOUNCE_MS,
-  watchStatIntervalMs = DEFAULT_WATCH_STAT_INTERVAL_MS,
+  watchStatIntervalMs,
   enableAutoWake = false,
   sendMessageFn = null,
   getConversationMetadataFn = null,
@@ -1328,16 +1362,42 @@ export async function createCodexSwarmSidecarBridge({
     createCodexClient,
     deleteSessionFn,
     disableScheduler,
+    enableStatusBackgroundRefresh,
     nowFn,
     ownerInstanceId: sidecarInstanceId,
     isSidecarBridge: true,
     ...(leaseMs !== undefined ? { leaseMs } : {}),
   });
 
+  const planConvCache = new Map();
   const watcher = new DataDirWatcher(resolvedDataDir, {
     debounceMs: watchDebounceMs,
     statPollIntervalMs: watchStatIntervalMs,
     nowFn,
+    resolvePlanConversations(planId) {
+      const cached = planConvCache.get(planId);
+      if (cached) return cached;
+      const plan = serverBundle.store.getPlan(planId);
+      const ids = [plan?.conversationId, plan?.parentConversationId].filter(Boolean);
+      if (ids.length) {
+        if (planConvCache.size >= 512) planConvCache.delete(planConvCache.keys().next().value);
+        planConvCache.set(planId, ids);
+      }
+      return ids;
+    },
+    resolveConversationScope(cid) {
+      // Mixed-case and non-ASCII IDs are stored under hashed filenames.
+      const file = path.join(serverBundle.store.conversationsDir, `${cid}.json`);
+      const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const ids = [record.conversationId || cid, record.parentConversationId].filter(Boolean);
+      // /btw can link an existing plan after worker events have cached its owner.
+      if (record.parentConversationId) {
+        for (const [planId, cached] of planConvCache) {
+          if (cached[0] === ids[0] && cached[1] !== ids[1]) planConvCache.set(planId, ids);
+        }
+      }
+      return ids;
+    },
   });
 
   const autoWakeActive = Boolean(
@@ -1490,7 +1550,9 @@ export async function createCodexSwarmSidecarBridge({
 
     try {
       const revBeforeCall =
-        toolName === 'app_get_dashboard_state' ? watcher.getState()?.rev : null;
+        toolName === 'app_get_dashboard_state'
+          ? watcher.getStateForConversation(trustedCid)?.rev
+          : null;
       const res = await mcpClient.callTool(callParams);
       const sc =
         toolName === 'app_get_dashboard_state' &&
@@ -1591,7 +1653,7 @@ export async function createCodexSwarmSidecarBridge({
     server: serverBundle.server,
     watcher,
     autoWake,
-    getRev: () => watcher.getState(),
+    getRev: (conversationId = '') => watcher.getStateForConversation(conversationId),
     subscribeChanges: (listener) => watcher.subscribe(listener),
     onClose,
     renderIndexHtml,
@@ -1823,6 +1885,7 @@ async function startSidecarServer() {
     dataDir,
     pluginRoot: DEFAULT_PLUGIN_ROOT,
     enableAutoWake: true,
+    enableStatusBackgroundRefresh: true,
     sendMessageFn: (conversationId, message, opts) =>
       app.sendMessage(conversationId, message, opts),
     getConversationMetadataFn: (conversationId) =>
@@ -1849,12 +1912,14 @@ async function startSidecarServer() {
 
   app.api(
     '/api/rev',
-    async () =>
-      new Response(JSON.stringify(bridge.getRev()), {
+    async (data = {}) => {
+      const cid = normalizeConversationId(data?.conversationId || '');
+      return new Response(JSON.stringify(bridge.getRev(cid)), {
         contentType: 'application/json',
         status: 200,
         headers: { 'Cache-Control': 'no-store' },
-      }),
+      });
+    },
     'GET',
   );
 
