@@ -2348,7 +2348,7 @@ export class CodexSwarmRunner {
       if (!this.createCodexClient) throw err;
     }
     if (serviceTier && serviceTier !== 'default') {
-      codexOptions.config = { service_tier: serviceTier };
+      codexOptions.config = { service_tier: serviceTier === 'off' ? '' : serviceTier };
     }
     return this.createCodexClient
       ? this.createCodexClient(codexOptions)
@@ -3246,6 +3246,8 @@ export class CodexSwarmRunner {
         let turnUsage = null;
         let totalUsage = existing.totalUsage || emptyUsage();
         let turnError = null;
+        let turnFailed = false;
+        let turnCompleted = false;
         let currentActivity = resumeThreadId ? 'Resuming thread...' : 'Starting Codex thread...';
         let timelineRev =
           Number.isInteger(existing.timelineRev) && existing.timelineRev >= 0
@@ -3654,11 +3656,15 @@ export class CodexSwarmRunner {
                 turnUsage = summary.usage;
                 totalUsage = addUsage(totalUsage, summary.usage);
               }
-              if (
-                summary.error &&
-                (summary.type === 'turn.failed' || summary.type === 'error')
-              ) {
+              if (summary.type === 'turn.failed') {
+                turnFailed = true;
                 turnError = summary.error;
+              } else if (summary.type === 'error' && !turnFailed) {
+                turnError = summary.error;
+              } else if (summary.type === 'turn.completed') {
+                turnCompleted = true;
+                // A recovered stream can emit errors before completing successfully.
+                if (!turnFailed) turnError = null;
               }
               if (summary.text) {
                 pushEvent(summary);
@@ -3678,6 +3684,7 @@ export class CodexSwarmRunner {
             }
             throw iterErr;
           }
+          if (!turnCompleted && !turnError) turnError = 'Codex stream ended before turn.completed';
           if (!threadId && thread.id) threadId = thread.id;
         } catch (err) {
           if (idleTimedOut && !threadId && thread?.id) threadId = thread.id;

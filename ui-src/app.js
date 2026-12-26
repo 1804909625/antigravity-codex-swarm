@@ -49,12 +49,20 @@ const WORKER_GUARDS = [
   { key: 'workerContextBlockPct', values: [0, 80, 90, 95], unit: '%', fallback: 80 },
 ];
 
+const SERVICE_TIER_LABELS = {
+  default: 'serviceTierDefault',
+  off: 'serviceTierOff',
+  priority: 'serviceTierPriority',
+  ultrafast: 'serviceTierUltrafast',
+};
+
 const CONVERSATION_OVERRIDABLE_KEYS = new Set([
   ...WORKER_GUARDS.map(({ key }) => key),
   'defaultApprovalMode',
   'modelSelectionMode',
   'defaultCodexModel',
   'defaultCodexEffort',
+  'defaultCodexServiceTier',
   'agentAllowedModels',
   'agentModelEfforts',
 ]);
@@ -2040,6 +2048,17 @@ function mountShellOnce() {
           </div>
 
           <div id="models-body-wrap" class="models-card-body">
+            <div class="settings-card-row service-tier-row">
+              <div>
+                <div class="eyebrow" id="lbl-service-tier"></div>
+                <div class="settings-card-desc" id="lbl-service-tier-desc"></div>
+              </div>
+              <div class="pill-seg" role="group" aria-labelledby="lbl-service-tier" aria-describedby="lbl-service-tier-desc">
+                ${Object.keys(SERVICE_TIER_LABELS).map((tier) => `
+                  <button type="button" class="pill-seg-btn dala-trans" data-service-tier="${tier}" data-busy-lock="1"></button>
+                `).join('')}
+              </div>
+            </div>
             <div id="models-empty" class="tiny" style="text-align:center;padding:18px;" hidden></div>
             <div id="models-surface" hidden style="display:flex;flex-direction:column;gap:12px;">
               <div class="models-toolbar">
@@ -2266,6 +2285,7 @@ function mountShellOnce() {
   dom.cardApproval = document.getElementById('card-policy-approval');
   dom.tagScopeApproval = document.getElementById('tag-scope-approval');
   dom.cardModels = document.getElementById('card-policy-models');
+  dom.serviceTierButtons = dom.cardModels.querySelectorAll('[data-service-tier]');
   dom.tagScopeModels = document.getElementById('tag-scope-models');
   dom.cardGuards = document.getElementById('card-worker-guards');
   dom.tagScopeGuards = document.getElementById('tag-scope-guards');
@@ -2978,6 +2998,15 @@ function bindEventsOnce() {
     });
   });
 
+  dom.serviceTierButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tier = btn.dataset.serviceTier;
+      saveSettingsPatch({ defaultCodexServiceTier: tier }, (loc) =>
+        t(loc, 'toastServiceTierSaved', { tier: t(loc, SERVICE_TIER_LABELS[tier]) }),
+      );
+    });
+  });
+
   dom.cardGuards.addEventListener('click', (event) => {
     const btn = event.target.closest('button[data-guard-value]');
     if (!btn) return;
@@ -3265,6 +3294,8 @@ function patchStaticI18n() {
   dom.lblApprovalDesc.textContent = t(loc, 'settingsApprovalDesc');
   dom.lblStrategyModels.textContent = t(loc, 'settingsStrategyModelsTitle');
   dom.lblStrategyModelsDesc.textContent = t(loc, 'settingsStrategyModelsDesc');
+  document.getElementById('lbl-service-tier').textContent = t(loc, 'serviceTierTitle');
+  document.getElementById('lbl-service-tier-desc').textContent = t(loc, 'serviceTierDesc');
 
   dom.lblReclaimTitle.textContent = t(loc, 'reclaimCardTitle');
   dom.lblReclaimCollapsedHint.textContent = t(loc, 'reclaimCollapsedHint');
@@ -6657,6 +6688,19 @@ function patchSettingsView(animateModels = false) {
   dom.btnSelectionGlobal.textContent = `${selection === 'global_fixed' ? '✓ ' : ''}${t(loc, 'selectionGlobal')}`;
   dom.btnSelectionAgent.className = `pill-seg-btn dala-trans${selection === 'agent_auto' ? ' active-iris' : ''}`;
   dom.btnSelectionAgent.textContent = `${selection === 'agent_auto' ? '✓ ' : ''}${t(loc, 'selectionAgent')}`;
+
+  const serviceTier = s.defaultCodexServiceTier || 'default';
+  const showUltrafast = serviceTier === 'ultrafast' || state.dashboard.catalog?.allModels?.some(
+    (model) => model.visibility === 'list' && model.serviceTiers?.some(({ id }) => id === 'ultrafast'),
+  );
+  for (const btn of dom.serviceTierButtons) {
+    const tier = btn.dataset.serviceTier;
+    const active = tier === serviceTier;
+    btn.hidden = tier === 'ultrafast' && !showUltrafast;
+    btn.classList.toggle('active-iris', active);
+    btn.setAttribute('aria-pressed', String(active));
+    btn.textContent = `${active ? '✓ ' : ''}${t(loc, SERVICE_TIER_LABELS[tier])}`;
+  }
 
   document.getElementById('lbl-worker-guards').textContent = t(loc, 'workerGuardsTitle');
   for (const { key, values, unit, fallback } of WORKER_GUARDS) {

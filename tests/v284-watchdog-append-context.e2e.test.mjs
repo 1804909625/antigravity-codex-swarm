@@ -582,3 +582,121 @@ test('v2.8.4 5C inline approval through MCP keeps the merged card and wakes the 
   assert.ok(JSON.stringify(messages[0]).includes(planId), 'wake did not identify the live plan');
   await complete();
 });
+
+test('v2.8.4 6A CLI tiers distinguish inheriting config.toml from explicitly disabling speed', async t => {
+  const ctx = fixture(t);
+  const { buildExecArgs } = await load('src/codex-exec-client.mjs');
+  const runner = new CodexSwarmRunner({
+    store: new CodexSwarmStore(ctx.dataDir), createCodexClient: options => options,
+  });
+  ctx.close = () => runner.shutdownAll();
+  const follow = runner.buildCodexClient('default');
+  assert.ok(!Object.hasOwn(follow.config || {}, 'service_tier'));
+  assert.ok(!buildExecArgs(follow).some(arg => arg.startsWith('service_tier=')));
+  for (const [tier, value] of [['priority', 'priority'], ['off', '']]) {
+    const options = runner.buildCodexClient(tier);
+    assert.deepEqual(options.config, { service_tier: value });
+    const args = buildExecArgs(options);
+    const index = args.indexOf(`service_tier="${value}"`);
+    assert.equal(args[index - 1], '--config', args.join(' '));
+  }
+});
+
+test('v2.8.4 6B codex_set_settings isolates an off override and resets it to the global tier', async t => {
+  const { call, store, complete } = await livePlan(t);
+  await complete();
+  const { CONVERSATION_OVERRIDABLE_KEYS } = await load('src/store.mjs');
+  const scope = 'conversation';
+  const saved = await call('codex_set_settings', { scope, defaultCodexServiceTier: 'off' });
+  assert.ok(CONVERSATION_OVERRIDABLE_KEYS.includes('defaultCodexServiceTier'));
+  assert.equal(saved.settingsOverride.defaultCodexServiceTier, 'off');
+  const tier = cid => store.getEffectiveSettings(cid).settings.defaultCodexServiceTier;
+  assert.equal(tier(conversationId), 'off');
+  assert.equal(tier('other-conversation'), 'default');
+  assert.equal(store.getSettings().defaultCodexServiceTier, 'default');
+  await call('codex_set_settings', { scope, resetConversationOverrides: true });
+  assert.equal(tier(conversationId), 'default');
+});
+
+for (const [scenario, terminal, expected] of [
+  ['turn.completed', { type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 2 } }, 'completed'],
+  ['turn.failed', { type: 'turn.failed', error: { message: 'Retries exhausted' } }, 'failed'],
+  ['end of stream', null, 'failed'],
+]) {
+  test('v2.8.4 6C Reconnecting followed by ' + scenario, async t => {
+    const ctx = fixture(t);
+    const store = new CodexSwarmStore(ctx.dataDir);
+    const plan = store.createPlan({ ...task(ctx.cwd), approvalMode: 'auto' });
+    const message = 'Reconnecting... 1/5 (stream disconnected before completion)';
+    async function* events() {
+      yield { type: 'thread.started', thread_id: randomUUID() };
+      yield { type: 'error', message };
+      if (terminal) yield terminal;
+    }
+    const runner = new CodexSwarmRunner({
+      store, createCodexClient: () => ({ startThread: () => ({ runStreamed: () => ({ events: events() }) }) }),
+    });
+    ctx.close = () => runner.shutdownAll();
+    runner.startPlan(plan.id);
+    const state = () => store.getWorkerState(plan.id, 'worker-a');
+    await until(() => state()?.finishedAt, 'worker did not settle');
+    const final = state();
+    assert.equal(final.status, expected);
+    assert.equal(final.error, terminal ? terminal.error?.message ?? null : message);
+  });
+}
+
+test('v2.8.4 6D Sidecar saves speed by scope and restores the selection after reload and reset', async t => {
+  const ctx = fixture(t);
+  const { openSidecarApp } = await import('./helpers/browser-host.mjs');
+  const globalSettings = { locale: 'zh-CN', defaultCodexServiceTier: 'default' };
+  let settingsOverride = {};
+  const host = await openSidecarApp({
+    htmlPath: path.join(uiDir, 'app.html'), conversationId,
+    onTool: async (name, args) => {
+      if (name === 'codex_set_settings') {
+        if (args.resetConversationOverrides) settingsOverride = {};
+        else if (args.scope === 'conversation') settingsOverride.defaultCodexServiceTier = args.defaultCodexServiceTier;
+        else globalSettings.defaultCodexServiceTier = args.defaultCodexServiceTier;
+      }
+      const settings = { ...globalSettings, ...settingsOverride };
+      return { structuredContent: {
+        surface: 'aux_pane', boundConversationId: conversationId, unboundSession: false,
+        settings, effectiveSettings: settings, globalSettings, settingsOverride, catalog,
+        overrideActive: Boolean(settingsOverride.defaultCodexServiceTier),
+      } };
+    },
+  });
+  const { page, calls, errors } = host;
+  ctx.close = async () => { await host.close(); assert.deepEqual(errors, []); };
+  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+  const button = tier => page.locator(`button[data-service-tier="${tier}"]`);
+  async function selected(tier) {
+    await page.locator(`[data-service-tier="${tier}"].active-iris[aria-pressed="true"]`).waitFor();
+    assert.equal(await page.locator('[data-service-tier].active-iris').count(), 1);
+    await checkWidth(page);
+  }
+  await page.locator('#btn-open-settings').click();
+  await selected('default');
+  assert.equal(await button('ultrafast').isVisible(), false);
+  await button('off').click();
+  await selected('off');
+  await page.locator('#btn-scope-conversation').click();
+  await button('priority').click();
+  await selected('priority');
+  const saves = calls.filter(c => c.name === 'codex_set_settings').map(c => c.arguments);
+  assert.deepEqual(saves.map(s => s.defaultCodexServiceTier), ['off', 'priority']);
+  assert.equal(saves[0].scope, undefined);
+  assert.equal(saves[1].scope, 'conversation');
+  assert.equal(saves[1].conversationId, conversationId);
+  await page.reload();
+  await page.locator('#btn-open-settings').click();
+  await selected('priority');
+  await page.locator('#btn-scope-global').click();
+  await selected('off');
+  await page.locator('#btn-scope-conversation').click();
+  await selected('priority');
+  await page.locator('#btn-reset-conv-overrides').click();
+  await page.locator('#btn-reset-conv-confirm').click();
+  await selected('off');
+});

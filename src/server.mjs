@@ -345,6 +345,7 @@ function formatWorkersSummaryText(header, workers) {
       `status=${w.status}`,
       `model=${w.modelDisplayName || w.model} (${w.reasoningEffort})`,
     ];
+    if (w.serviceTier) parts.push(`tier=${w.serviceTier}`);
     if (w.threadId) parts.push(`threadId=${w.threadId}`);
     if (w.branch) parts.push(`branch=${w.branch}`);
     if (w.changedFiles?.length) parts.push(`files=${w.changedFiles.length}`);
@@ -1551,7 +1552,7 @@ export function createCodexSwarmServer({
     {
       title: 'Update Codex Swarm Settings',
       description:
-        'Persist Codex Swarm settings globally (default scope="global") or per conversation (scope="conversation" with conversationId; supports resetConversationOverrides: true). Overridable policy keys: defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort, agentAllowedModels, agentModelEfforts and worker timeout, warning and context thresholds (0 disables each). Global-only keys (locale, autoReclaimEnabled, reclaimTtlHours, reclaimSkipDirtyWorktrees, showHiddenModels, defaultCodexServiceTier, roleOverrides) always save to global settings.',
+        'Persist Codex Swarm settings globally (default scope="global") or per conversation (scope="conversation" with conversationId; supports resetConversationOverrides: true). Overridable policy keys: defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort, defaultCodexServiceTier (default/off/priority/ultrafast), agentAllowedModels, agentModelEfforts and worker timeout, warning and context thresholds (0 disables each). Global-only keys (locale, autoReclaimEnabled, reclaimTtlHours, reclaimSkipDirtyWorktrees, showHiddenModels, roleOverrides) always save to global settings.',
       inputSchema: {
         scope: z.enum(['global', 'conversation']).optional(),
         conversationId: z.string().optional(),
@@ -1560,7 +1561,9 @@ export function createCodexSwarmServer({
         modelSelectionMode: z.enum(['global_fixed', 'agent_auto']).optional(),
         defaultCodexModel: z.string().optional(),
         defaultCodexEffort: z.string().optional(),
-        defaultCodexServiceTier: z.string().optional(),
+        defaultCodexServiceTier: z.string().optional().describe(
+          'Global or per-conversation service tier: default follows local config, off disables acceleration, priority and ultrafast apply to supported models.',
+        ),
         agentAllowedModels: z.array(z.string()).optional(),
         resetAgentAllowedModels: z.boolean().optional(),
         agentModelEfforts: z.record(z.string(), z.string()).optional(),
@@ -1585,6 +1588,25 @@ export function createCodexSwarmServer({
           .filter((key) => args[key] !== undefined)
           .map((key) => [key, args[key]]),
       );
+      const preferredTier = args.defaultCodexServiceTier?.trim().toLowerCase();
+      function validateTierPreference(catalog, current) {
+        if (preferredTier === undefined || preferredTier === 'default' || preferredTier === 'off') {
+          return null;
+        }
+        // A preference can apply to another model selected later by agent_auto.
+        const target = findCodexModel(catalog, args.defaultCodexModel || current.defaultCodexModel);
+        if (
+          (preferredTier === 'priority' || preferredTier === 'ultrafast') &&
+          catalog.models.some((model) =>
+            (model === target || model.visibility === 'list') &&
+            model.serviceTiers.some((tier) => tier.id.toLowerCase() === preferredTier),
+          )
+        ) return null;
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Unsupported Codex service tier "${preferredTier}".` }],
+        };
+      }
       if (scope === 'conversation') {
         if (!cid) {
           return {
@@ -1621,33 +1643,6 @@ export function createCodexSwarmServer({
             cachePath: modelsCachePath,
             includeHidden: true,
           });
-          if (args.defaultCodexServiceTier !== undefined) {
-            const currentGlobal = store.getSettings();
-            const matchedGlobalModel = resetCatalog?.ok
-              ? findCodexModel(resetCatalog, currentGlobal.defaultCodexModel)
-              : null;
-            if (resetCatalog?.ok && matchedGlobalModel) {
-              const tierCheck = validateCodexSelection(resetCatalog, {
-                model: matchedGlobalModel.slug,
-                reasoningEffort: currentGlobal.defaultCodexEffort,
-                serviceTier: args.defaultCodexServiceTier,
-                allowAutoEffort: true,
-              });
-              if (!tierCheck.ok) {
-                return {
-                  isError: true,
-                  content: [{ type: 'text', text: tierCheck.errors.join('\n') }],
-                };
-              }
-              globalPatch.defaultCodexServiceTier = tierCheck.normalized.serviceTier;
-            } else {
-              const normTier = String(args.defaultCodexServiceTier || '')
-                .trim()
-                .toLowerCase();
-              globalPatch.defaultCodexServiceTier =
-                !normTier || normTier === 'standard' ? 'default' : normTier;
-            }
-          }
           if (Object.keys(globalPatch).length > 0) {
             store.updateSettings(globalPatch);
           }
@@ -1676,9 +1671,7 @@ export function createCodexSwarmServer({
           };
         }
 
-        const currentEff = store.getEffectiveSettings(cid);
-        const current = currentEff.settings;
-        const currentGlobal = currentEff.globalSettings;
+        const current = store.getEffectiveSettings(cid).settings;
         const convPatch = workerPolicyPatch;
 
         if (args.defaultApprovalMode !== undefined) {
@@ -1794,11 +1787,10 @@ export function createCodexSwarmServer({
           }
         }
 
-        if (
-          args.defaultCodexModel !== undefined ||
-          args.defaultCodexEffort !== undefined ||
-          args.defaultCodexServiceTier !== undefined
-        ) {
+        const tierError = validateTierPreference(fullCatalog, current);
+        if (tierError) return tierError;
+        if (preferredTier !== undefined) convPatch.defaultCodexServiceTier = preferredTier;
+        if (args.defaultCodexModel !== undefined || args.defaultCodexEffort !== undefined) {
           if (fullCatalog?.ok) {
             const check = validateCodexSelection(fullCatalog, {
               model: args.defaultCodexModel || current.defaultCodexModel,
@@ -1806,8 +1798,6 @@ export function createCodexSwarmServer({
                 args.defaultCodexEffort !== undefined
                   ? args.defaultCodexEffort
                   : current.defaultCodexEffort,
-              serviceTier:
-                args.defaultCodexServiceTier || currentGlobal.defaultCodexServiceTier,
               allowAutoEffort: true,
             });
             if (!check.ok) {
@@ -1822,18 +1812,12 @@ export function createCodexSwarmServer({
             if (args.defaultCodexEffort !== undefined) {
               convPatch.defaultCodexEffort = check.normalized.reasoningEffort;
             }
-            if (args.defaultCodexServiceTier !== undefined) {
-              globalPatch.defaultCodexServiceTier = check.normalized.serviceTier;
-            }
           } else {
             if (args.defaultCodexModel !== undefined) {
               convPatch.defaultCodexModel = args.defaultCodexModel;
             }
             if (args.defaultCodexEffort !== undefined) {
               convPatch.defaultCodexEffort = args.defaultCodexEffort;
-            }
-            if (args.defaultCodexServiceTier !== undefined) {
-              globalPatch.defaultCodexServiceTier = args.defaultCodexServiceTier;
             }
           }
         }
@@ -2010,11 +1994,10 @@ export function createCodexSwarmServer({
         }
       }
 
-      if (
-        args.defaultCodexModel !== undefined ||
-        args.defaultCodexEffort !== undefined ||
-        args.defaultCodexServiceTier !== undefined
-      ) {
+      const tierError = validateTierPreference(fullCatalog, current);
+      if (tierError) return tierError;
+      if (preferredTier !== undefined) patch.defaultCodexServiceTier = preferredTier;
+      if (args.defaultCodexModel !== undefined || args.defaultCodexEffort !== undefined) {
         if (fullCatalog?.ok) {
           const check = validateCodexSelection(fullCatalog, {
             model: args.defaultCodexModel || current.defaultCodexModel,
@@ -2022,8 +2005,6 @@ export function createCodexSwarmServer({
               args.defaultCodexEffort !== undefined
                 ? args.defaultCodexEffort
                 : current.defaultCodexEffort,
-            serviceTier:
-              args.defaultCodexServiceTier || current.defaultCodexServiceTier,
             allowAutoEffort: true,
           });
           if (!check.ok) {
@@ -2034,13 +2015,9 @@ export function createCodexSwarmServer({
           }
           patch.defaultCodexModel = check.normalized.model;
           patch.defaultCodexEffort = check.normalized.reasoningEffort;
-          patch.defaultCodexServiceTier = check.normalized.serviceTier;
         } else {
           if (args.defaultCodexModel) patch.defaultCodexModel = args.defaultCodexModel;
           if (args.defaultCodexEffort) patch.defaultCodexEffort = args.defaultCodexEffort;
-          if (args.defaultCodexServiceTier) {
-            patch.defaultCodexServiceTier = args.defaultCodexServiceTier;
-          }
         }
       }
 
@@ -2085,7 +2062,7 @@ export function createCodexSwarmServer({
     complexity: z.enum(['low', 'medium', 'high', 'critical']).optional(),
     model: z.string().optional().describe('Codex model slug (e.g. gpt-6.2-sol)'),
     reasoningEffort: z.string().optional().describe('Concrete Codex reasoning effort (low/medium/high/xhigh/max/ultra)'),
-    serviceTier: z.string().optional().describe('Optional Codex service tier (default/priority/ultrafast)'),
+    serviceTier: z.string().optional().describe('Optional Codex service tier (default/off/priority/ultrafast)'),
     workspace: z.enum(['inherit', 'share', 'branch', '']).nullish(),
     sandbox: z.enum(['read-only', 'workspace-write']).optional(),
     ownedPaths: z.array(z.string()).optional(),
@@ -3276,9 +3253,10 @@ export function createCodexSwarmServer({
         selection: settings.modelSelectionMode,
         model: settings.defaultCodexModel,
         effort: settings.defaultCodexEffort,
+        serviceTier: settings.defaultCodexServiceTier,
         allowedModels: settings.agentAllowedModels,
       };
-      const settingsSummary = `\n\nEffective settings — approval=${effectiveSettings.approval}, selection=${effectiveSettings.selection}, model=${effectiveSettings.model}, effort=${effectiveSettings.effort}, allowedModels=${effectiveSettings.allowedModels.join(', ') || 'all visible'}.`;
+      const settingsSummary = `\n\nEffective settings — approval=${effectiveSettings.approval}, selection=${effectiveSettings.selection}, model=${effectiveSettings.model}, effort=${effectiveSettings.effort}, tier=${effectiveSettings.serviceTier}, allowedModels=${effectiveSettings.allowedModels.join(', ') || 'all visible'}.`;
       if (!plan) {
         return {
           content: [

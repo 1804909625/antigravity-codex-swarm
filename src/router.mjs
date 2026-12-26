@@ -538,6 +538,7 @@ export function pickAutoCodexModel(
 
 function resolveServiceTierSafe(modelEntry, desiredTier) {
   const t = String(desiredTier || 'default').trim().toLowerCase();
+  if (t === 'off') return 'off';
   if (!t || t === 'default' || t === 'standard') return 'default';
   const match = (modelEntry?.serviceTiers || []).find(
     (x) => x.id.toLowerCase() === t || x.name.toLowerCase() === t,

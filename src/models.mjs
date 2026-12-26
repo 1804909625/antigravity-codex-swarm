@@ -333,16 +333,16 @@ export function validateCodexSelection(
   if (resolvedTier === 'standard' || resolvedTier === '') {
     resolvedTier = 'default';
   }
-  if (resolvedTier !== 'default') {
+  if (resolvedTier !== 'default' && resolvedTier !== 'off') {
     const tierMatch = found.serviceTiers.find(
       (t) =>
         t.id.toLowerCase() === resolvedTier ||
         t.name.toLowerCase() === resolvedTier,
     );
     if (!tierMatch) {
-      const allowed = ['default', ...found.serviceTiers.map((t) => t.id)];
+      const allowed = new Set(['default', 'off', ...found.serviceTiers.map((t) => t.id)]);
       errors.push(
-        `Model "${found.slug}" does not support service tier "${serviceTier}". Supported: ${allowed.join(', ')}`,
+        `Model "${found.slug}" does not support service tier "${serviceTier}". Supported: ${[...allowed].join(', ')}`,
       );
     } else {
       resolvedTier = tierMatch.id;

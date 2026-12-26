@@ -232,6 +232,7 @@ export const CONVERSATION_OVERRIDABLE_KEYS = Object.freeze([
   'modelSelectionMode',
   'defaultCodexModel',
   'defaultCodexEffort',
+  'defaultCodexServiceTier',
   'agentAllowedModels',
   'agentModelEfforts',
   ...Object.keys(WORKER_POLICY_NORMALIZERS),
@@ -868,9 +869,10 @@ function sanitizeOverridableField(key, value) {
     case 'defaultCodexModel':
       return String(value || '').trim() || DEFAULT_SETTINGS.defaultCodexModel;
     case 'defaultCodexEffort':
+    case 'defaultCodexServiceTier':
       return (
         String(value || '').trim().toLowerCase() ||
-        DEFAULT_SETTINGS.defaultCodexEffort
+        DEFAULT_SETTINGS[key]
       );
     case 'agentAllowedModels':
       return normalizeSlugList(value);

@@ -2880,6 +2880,15 @@ body[data-theme="light"] .step-commentary {
   flex-direction: column;
   gap: 14px;
 }
+.service-tier-row {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border-1);
+  overflow-wrap: anywhere;
+}
+.service-tier-row .pill-seg-btn { flex: 1 1 auto; padding-inline: 9px; }
+@media (max-width: 460px) {
+  .service-tier-row .pill-seg { width: 100%; }
+}
 .models-toolbar {
   display: flex;
   flex-wrap: wrap;
