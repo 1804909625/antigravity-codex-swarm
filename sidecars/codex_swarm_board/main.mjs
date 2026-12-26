@@ -42,6 +42,7 @@ export const UI_ALLOWED_TOOLS = new Set([
   'app_get_plan_status',
   'app_retry_auto_wake',
   'app_archive_worker',
+  'codex_plan_add_workers',
   'codex_swarm_run',
   'codex_set_settings',
   'codex_reclaim_resources',
@@ -504,7 +505,7 @@ export function formatPlanAutoWakeMessage(
   plan,
   workerStates = [],
   locale = 'zh-CN',
-  { changedWorkers = [], allSettled = true, settings } = {},
+  { changedWorkers = [], newlyWarned = [], allSettled = true, settings } = {},
 ) {
   const isEn = String(locale || '').toLowerCase().startsWith('en');
   const workers = Array.isArray(plan?.workers) ? plan.workers : [];
@@ -531,12 +532,29 @@ export function formatPlanAutoWakeMessage(
     .filter((c) => c && c.workerName)
     .map((c) => `@${c.workerName} ${formatWorkerStatusLabel(c.status, isEn)}`);
   const nextStage = isEn
-    ? 'For the next stage, use codex_plan_create to add fresh Codex workers to this team. Never use native invoke_subagent, swarm, or run_workflow for this work or write production code as coordinator.'
-    : '如有下一阶段，请用 codex_plan_create 向当前团队增派新的 Codex Worker。严禁改用原生 invoke_subagent、swarm 或 run_workflow，也严禁主控直接编写生产代码。';
+    ? 'Use codex_plan_add_workers for extra workers during a run. Use codex_plan_create for a new stage after all workers settle. Never use native invoke_subagent, swarm, or run_workflow for this work or write production code as coordinator.'
+    : '运行中增派请用 codex_plan_add_workers，全部结束后再用 codex_plan_create 开启下一阶段。严禁改用原生 invoke_subagent、swarm 或 run_workflow，也严禁主控直接编写生产代码。';
   const settingsLine = settings
     ? `${isEn ? 'Current conversation settings' : '当前会话生效设置'} · approval=${settings.defaultApprovalMode}, selection=${settings.modelSelectionMode}, model=${settings.defaultCodexModel}, effort=${settings.defaultCodexEffort}`
     : (isEn ? 'Current conversation settings are unavailable.' : '当前会话设置暂不可用。');
-  const footer = `\n${nextStage}\n${settingsLine}`;
+  let footer = `\n${nextStage}\n${settingsLine}`;
+
+  if (newlyWarned.length) {
+    const lines = [isEn
+      ? '⚠️ Run warning (process still running, not stopped)'
+      : '⚠️ 运行巡检预警（进程仍在运行，未中止）'];
+    for (const { kind, workerName, runMin, idleMin, activity } of newlyWarned) {
+      const commandIdle = kind === 'cmd_idle';
+      lines.push(isEn
+        ? `@${workerName} · ${commandIdle ? 'Silent command' : 'Long-running turn'} · running ${runMin} min · idle ${idleMin} min · ${activity}`
+        : `@${workerName} · ${commandIdle ? '本地命令长静默' : '单轮超长运行'} · 已运行 ${runMin} 分钟 · 静默 ${idleMin} 分钟 · ${activity}`);
+    }
+    lines.push(isEn
+      ? `Call codex_worker_status{planId: "${plan.id}"} now to check progress and decide whether to keep waiting or stop the worker via codex_worker_stop.`
+      : `请立即调用 codex_worker_status{planId: "${plan.id}"} 核查进展，决定继续等待或用 codex_worker_stop 停止该子代理。`);
+    footer = `\n${lines.join('\n')}${footer}`;
+    if (!changedList.length) return `Codex Swarm · ${title}${footer}`;
+  }
 
   if (!allSettled) {
     if (isEn) {
@@ -590,6 +608,8 @@ export class PlanAutoWakeManager {
     retryDelaysMs = DEFAULT_AUTOWAKE_RETRY_DELAYS_MS,
     maxAttempts = DEFAULT_AUTOWAKE_MAX_ATTEMPTS,
     maxArmedAgeMs = DEFAULT_AUTOWAKE_MAX_ARMED_AGE_MS,
+    cmdIdleWarnMs,
+    longRunWarnMs,
     leaseMs,
     deliveryLeaseMs = 15_000,
     deliveryRenewIntervalMs = 5_000,
@@ -616,6 +636,9 @@ export class PlanAutoWakeManager {
         ? Number(maxArmedAgeMs)
         : DEFAULT_AUTOWAKE_MAX_ARMED_AGE_MS;
     this.leaseMs = leaseMs;
+    this.cmdIdleWarnMs = cmdIdleWarnMs;
+    this.longRunWarnMs = longRunWarnMs;
+    this.localWarnings = new Map();
     this.deliveryLeaseMs =
       Number.isFinite(Number(deliveryLeaseMs)) && Number(deliveryLeaseMs) >= 1000
         ? Number(deliveryLeaseMs)
@@ -800,6 +823,16 @@ export class PlanAutoWakeManager {
       return null;
     }
     const stateMap = new Map(rawStates.map((s) => [s.workerName, s]));
+    let settings;
+    try {
+      settings = this.store.getEffectiveSettings(plan.conversationId, { strict: true }).settings;
+    } catch {
+      // Keep inspecting the run with default thresholds if settings are unavailable.
+    }
+    const cmdIdleWarnMs = this.cmdIdleWarnMs ?? (settings?.workerCmdIdleWarnMin ?? 15) * 60_000;
+    const longRunWarnMs = this.longRunWarnMs ?? (settings?.workerLongRunWarnMin ?? 25) * 60_000;
+    const notifiedWarnings = plan.autoWake?.notifiedWarnings || {};
+    const localWarnings = this.localWarnings.get(plan.id);
     const notifiedWorkers =
       plan.autoWake?.notifiedWorkers && typeof plan.autoWake.notifiedWorkers === 'object'
         ? plan.autoWake.notifiedWorkers
@@ -807,6 +840,7 @@ export class PlanAutoWakeManager {
     let allSettled = true;
     const allStates = [];
     const newlyChanged = [];
+    const newlyWarned = [];
     const notifiedWorkersPatch = {};
 
     for (const w of workers) {
@@ -816,6 +850,28 @@ export class PlanAutoWakeManager {
       }
       if (st) {
         allStates.push(st);
+      }
+      if (st?.status === 'running') {
+        const lastEventMs = Date.parse(st.lastEventAt || st.turnStartedAt || st.startedAt || '');
+        const turnStartedMs = Date.parse(st.turnStartedAt || st.startedAt || '');
+        const turnKey = st.activeTurnId || st.runId || st.turnStartedAt || '1';
+        const minutesSince = (ms) => Number.isFinite(ms) ? Math.max(0, Math.floor((nowMs - ms) / 60_000)) : '—';
+        const warn = (kind) => {
+          const key = `${kind}:${w.name}:${turnKey}`;
+          if (Object.hasOwn(notifiedWarnings, key) || localWarnings?.has(key)) return;
+          newlyWarned.push({
+            key, kind, workerName: w.name,
+            runMin: minutesSince(turnStartedMs),
+            idleMin: minutesSince(lastEventMs),
+            activity: String(st.currentActivity || st.currentCommand || '—').replace(/\s+/g, ' ').slice(0, 200),
+          });
+        };
+        if (st.inCommand === true && cmdIdleWarnMs > 0 && Number.isFinite(lastEventMs) && nowMs - lastEventMs >= cmdIdleWarnMs) {
+          warn('cmd_idle');
+        }
+        if (longRunWarnMs > 0 && Number.isFinite(turnStartedMs) && nowMs - turnStartedMs >= longRunWarnMs) {
+          warn('long_run');
+        }
       }
       const sig = getWorkerWakeSignature(st);
       if (!sig) {
@@ -833,11 +889,13 @@ export class PlanAutoWakeManager {
       }
     }
 
+    const warningKeys = newlyWarned.map((warning) => warning.key);
     const deltaKey = `${allSettled ? 'settled' : 'progress'}|${newlyChanged
-      .map((c) => `${c.workerName}=${c.signature}`)
+      .map((c) => `${c.workerName}=${c.signature}`).concat(warningKeys)
       .sort()
       .join(';')}`;
-    return { allStates, newlyChanged, notifiedWorkersPatch, allSettled, deltaKey };
+    const hasUpdates = newlyChanged.length > 0 || newlyWarned.length > 0;
+    return { allStates, newlyChanged, newlyWarned, warningKeys, hasUpdates, notifiedWorkersPatch, allSettled, deltaKey, settings };
   }
 
   #clearPendingAckEntry(planId) {
@@ -849,18 +907,28 @@ export class PlanAutoWakeManager {
     this.pendingAckByPlan.delete(planId);
   }
 
+  #ackWake(planId, gen, { warningKeys, notifiedWorkersPatch, allSettled, deltaKey }, nowMs) {
+    const ownerId = this.ownerId;
+    if (warningKeys.length && typeof this.store.recordPlanAutoWakeWarning !== 'function') {
+      // Older stores have no warning ledger. Deduplicate locally for this run.
+      const seen = this.localWarnings.get(planId) || new Set();
+      for (const key of warningKeys) seen.add(key);
+      this.localWarnings.set(planId, seen);
+    } else if (warningKeys.length && !Object.keys(notifiedWorkersPatch).length) {
+      return this.store.recordPlanAutoWakeWarning(planId, gen, warningKeys, { nowMs, ownerId });
+    }
+    // Record mixed state changes and warnings atomically under the same lease.
+    this.store.recordPlanAutoWakeAttempt(planId, gen, {
+      ok: true, maxAttempts: this.maxAttempts, nowMs,
+      notifiedWorkersPatch, warningKeys, allSettled, deltaKey, ownerId,
+    });
+    if (allSettled) this.localWarnings.delete(planId);
+  }
+
   #flushPendingAcks(nowMs) {
     for (const [planId, pending] of [...this.pendingAckByPlan.entries()]) {
       try {
-        this.store.recordPlanAutoWakeAttempt(planId, pending.gen, {
-          ok: true,
-          maxAttempts: this.maxAttempts,
-          nowMs,
-          notifiedWorkersPatch: pending.notifiedWorkersPatch,
-          allSettled: pending.allSettled,
-          deltaKey: pending.deltaKey,
-          ownerId: this.ownerId,
-        });
+        this.#ackWake(planId, pending.gen, pending, nowMs);
         this.#clearPendingAckEntry(planId);
       } catch {
         // R7: Keep lease renewed while ack write is pending so another Sidecar cannot
@@ -961,7 +1029,7 @@ export class PlanAutoWakeManager {
 
       const delta = this.#collectPlanWakeDelta(plan, nowMs);
       if (!delta) continue;
-      if (delta.newlyChanged.length === 0) {
+      if (!delta.hasUpdates) {
         if (delta.allSettled) {
           // Every worker's exact current terminal signature was already notified;
           // cleanly disarm without sending a duplicate wake.
@@ -1015,7 +1083,7 @@ export class PlanAutoWakeManager {
           return;
         }
         const initialDelta = this.#collectPlanWakeDelta(freshPlan, this.nowFn());
-        if (!initialDelta || initialDelta.newlyChanged.length === 0) {
+        if (!initialDelta?.hasUpdates) {
           return;
         }
 
@@ -1030,7 +1098,7 @@ export class PlanAutoWakeManager {
           return;
         }
         const delta = this.#collectPlanWakeDelta(preSendPlan, this.nowFn());
-        if (!delta || delta.newlyChanged.length === 0) {
+        if (!delta?.hasUpdates) {
           if (delta?.allSettled) {
             try {
               this.store.recordPlanAutoWakeAttempt(planId, expectedGen, {
@@ -1065,6 +1133,7 @@ export class PlanAutoWakeManager {
               deltaKey: delta.deltaKey,
               allSettled: delta.allSettled,
               notifiedWorkersPatch: delta.notifiedWorkersPatch,
+              warningKeys: delta.warningKeys,
               leaseMs: this.deliveryLeaseMs,
               nowMs: this.nowFn(),
             });
@@ -1083,18 +1152,14 @@ export class PlanAutoWakeManager {
           claimedLease = true;
         }
 
-        let settings;
-        try {
-          settings = this.store.getEffectiveSettings(cid, { strict: true }).settings;
-        } catch {
-          // Deliver the wake even when current settings cannot be read.
-        }
+        const { settings } = delta;
         const message = formatPlanAutoWakeMessage(
           preSendPlan,
           delta.allStates,
           settings?.locale,
           {
             changedWorkers: delta.newlyChanged,
+            newlyWarned: delta.newlyWarned,
             allSettled: delta.allSettled,
             settings,
           },
@@ -1138,15 +1203,7 @@ export class PlanAutoWakeManager {
         // V13 + R7: Separate send success from post-send ledger persistence and keep
         // renewTimer alive across pendingAckByPlan so another Sidecar cannot duplicate-send!
         try {
-          this.store.recordPlanAutoWakeAttempt(planId, expectedGen, {
-            ok: true,
-            maxAttempts: this.maxAttempts,
-            nowMs: this.nowFn(),
-            notifiedWorkersPatch: delta.notifiedWorkersPatch,
-            allSettled: delta.allSettled,
-            deltaKey: delta.deltaKey,
-            ownerId: this.ownerId,
-          });
+          this.#ackWake(planId, expectedGen, delta, this.nowFn());
           this.#clearPendingAckEntry(planId);
           claimedLease = false;
         } catch (ackErr) {
@@ -1158,6 +1215,7 @@ export class PlanAutoWakeManager {
           this.pendingAckByPlan.set(planId, {
             gen: expectedGen,
             deltaKey: delta.deltaKey,
+            warningKeys: delta.warningKeys,
             notifiedWorkersPatch: delta.notifiedWorkersPatch,
             allSettled: delta.allSettled,
             renewTimer,
@@ -1169,6 +1227,7 @@ export class PlanAutoWakeManager {
         }
         const changedDesc = delta.newlyChanged
           .map((c) => `${c.workerName}=${c.status}`)
+          .concat(delta.warningKeys)
           .join(', ');
         console.log(
           `[codex-swarm-sidecar] auto-wake sent (${delta.allSettled ? 'settled' : 'progress'}) for ${planId}: ${changedDesc}`,

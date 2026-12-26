@@ -531,7 +531,11 @@ async function refresh(planId = state.planId, isBackground = false, opts = {}) {
       state.planId && rawNextPlan?.id && rawNextPlan.id !== state.planId,
     );
     const unavailable = Boolean(sc.requestedPlanMissing || !rawNextPlan || planMismatch);
-    const nextPlan = unavailable ? null : rawNextPlan;
+    // A replayed tool result can trigger a foreground refresh with an older draft.
+    const previous = state.dashboard?.activePlan;
+    const keepMerged = previous?.id === planId && previous.status === 'merged' &&
+      rawNextPlan?.status === 'awaiting_approval';
+    const nextPlan = unavailable ? null : keepMerged ? previous : rawNextPlan;
 
     // U3: Never allow a slow background poll to regress a settled card back to awaiting_approval.
     const prevStatus = state.dashboard?.activePlan?.status;
@@ -582,7 +586,7 @@ async function refresh(planId = state.planId, isBackground = false, opts = {}) {
     state.planUnavailable = unavailable;
     state.dashboard = unavailable
       ? { ...sc, activePlan: null, requestedPlanMissing: true }
-      : sc;
+      : { ...sc, activePlan: nextPlan };
 
     if (unavailable) {
       if (state.debounceTimer) {
@@ -730,8 +734,9 @@ function buildSettledFooterAndSub(plan, loc) {
       footerHtml: `<div class="card-footer-bar"><span class="sync-note">${escapeHtml(t(loc, 'readonlyFooterRevision'))}</span>${resendBtnHtml}</div>`,
     };
   }
-  if (plan.status === 'launched' || isAutoApproved) {
-    const labelKey = isAutoApproved ? 'readonlyFooterAuto' : 'readonlyFooterLaunched';
+  if (plan.status === 'merged' || plan.status === 'launched' || isAutoApproved) {
+    const labelKey = plan.status === 'merged' ? 'readonlyFooterMerged'
+      : isAutoApproved ? 'readonlyFooterAuto' : 'readonlyFooterLaunched';
     const footerHtml =
       state.pendingNotifyMessage && state.notifyState === 'failed'
         ? `
@@ -816,6 +821,15 @@ async function confirmAuthoritativePlanStatus(planId, allowedStatuses) {
   }
 }
 
+function approvalWakeMessage(plan, updatedPlan) {
+  if (updatedPlan.status === 'merged') {
+    return t(getLocale(), 'cardWakeMsgMerged', {
+      planId: updatedPlan.mergedIntoPlanId || updatedPlan.targetPlanId || plan.targetPlanId || plan.id,
+    });
+  }
+  return t(getLocale(), 'cardWakeMsgApproved', { planId: plan.id });
+}
+
 async function handleRetryNotify() {
   if (state.notifyState === 'sending') return;
   const plan = getMatchedPlan();
@@ -868,8 +882,8 @@ async function handleRetryLaunch() {
       throw new Error(res.content?.[0]?.text || 'Launch failed');
     }
     let updatedPlan = res?.structuredContent?.plan || null;
-    if (!updatedPlan || updatedPlan.status !== 'launched') {
-      const auth = await confirmAuthoritativePlanStatus(plan.id, ['launched']);
+    if (!['launched', 'merged'].includes(updatedPlan?.status)) {
+      const auth = await confirmAuthoritativePlanStatus(plan.id, ['launched', 'merged']);
       if (isStaleBind()) return;
       if (!auth.confirmed) {
         throw new Error('Launch status was not confirmed by server');
@@ -886,7 +900,7 @@ async function handleRetryLaunch() {
     state.renderedUpdatedAt = updatedPlan.updatedAt || state.renderedUpdatedAt;
     state.submitting = null;
     state.actionError = '';
-    const wakeMsg = t(getLocale(), 'cardWakeMsgApproved', { planId: plan.id });
+    const wakeMsg = approvalWakeMessage(plan, updatedPlan);
     state.pendingNotifyMessage = wakeMsg;
     state.notifyState = 'sending';
     render();
@@ -983,7 +997,19 @@ async function handleApproveAndLaunch() {
       }
       return;
     }
+    // A successful merge returns the live target plan. Keep the card pinned to
+    // its own approved roster, including when starting an added worker failed.
+    const sc = res?.structuredContent;
+    const mergedIntoTarget = plan.cardMode === 'append_active_plan' && plan.targetPlanId &&
+      sc?.mergedIntoPlanId === plan.targetPlanId && sc.plan?.id === plan.targetPlanId;
+    const returnedPlan = mergedIntoTarget
+      ? { ...getMatchedPlan(), status: 'merged', mergedIntoPlanId: plan.targetPlanId }
+      : sc?.plan;
     if (res?.isError) {
+      if (mergedIntoTarget) {
+        state.dashboard.activePlan = returnedPlan;
+        state.dirty = false;
+      }
       // V12 (UI-3): If approval persisted "approved" before startPlan threw, update local state
       // to "approved" so the card surfaces the explicit Retry Launch recovery button immediately!
       if (
@@ -1000,7 +1026,6 @@ async function handleApproveAndLaunch() {
       throw new Error(errText || 'Approve & launch failed');
     }
 
-    const returnedPlan = res?.structuredContent?.plan;
     if (returnedPlan?.id && state.planId && returnedPlan.id !== state.planId) {
       cancelPendingPollsAndRefreshes();
       state.planUnavailable = true;
@@ -1018,7 +1043,7 @@ async function handleApproveAndLaunch() {
     if (!updatedPlan) {
       // B9 + V12: Never fabricate "launched" from an empty response, and NEVER treat
       // unlaunched "approved" as "launched" when waking the coordinator!
-      const auth = await confirmAuthoritativePlanStatus(plan.id, ['launched', 'auto_approved']);
+      const auth = await confirmAuthoritativePlanStatus(plan.id, ['launched', 'merged', 'auto_approved']);
       if (isStaleBind()) return;
       if (!auth.confirmed) {
         state.submitting = null;
@@ -1056,7 +1081,7 @@ async function handleApproveAndLaunch() {
     state.rejectOpen = false;
     state.submitting = null;
 
-    const wakeMsg = t(getLocale(), 'cardWakeMsgApproved', { planId: plan.id });
+    const wakeMsg = approvalWakeMessage(plan, updatedPlan);
     state.pendingNotifyMessage = wakeMsg;
     state.notifyState = 'sending';
     render();
@@ -1402,15 +1427,20 @@ function render() {
       plan.approvalMode === 'auto' &&
       (plan.status === 'approved' || plan.status === 'launched'));
 
-  const isAddWorkers = plan.cardMode === 'add_workers';
+  const isAppend = plan.cardMode === 'append_active_plan';
+  const isAddWorkers = plan.cardMode === 'add_workers' || isAppend;
   const isCreateTeam = plan.cardMode === 'create_team';
   const teamContextHtml =
-    editable && isAddWorkers && plan.teamName
+    editable && isAddWorkers && (isAppend || plan.teamName)
       ? `
         <div class="team-context-strip" id="card-team-context">
-          <span class="team-context-pill">${escapeHtml(t(loc, 'cardTeamContextPill', { taskNumber: plan.taskNumber || 2 }))}</span>
+          <span class="team-context-pill">${escapeHtml(t(loc, isAppend ? 'cardAppendContextPill' : 'cardTeamContextPill', {
+            taskNumber: isAppend ? plan.targetTaskNumber || plan.taskNumber || 1 : plan.taskNumber || 2,
+          }))}</span>
           <span class="team-context-text">${escapeHtml(
-            t(loc, 'cardTeamContextDesc', {
+            isAppend ? tPlural(loc, 'cardAppendContextDesc', Number(plan.targetActiveWorkerCount) || 0, {
+              title: plan.targetSwarmTitle || plan.swarmTitle,
+            }) : t(loc, 'cardTeamContextDesc', {
               teamName: plan.teamName,
               priorCount: Number(plan.priorTeamWorkerCount) || 0,
             }),
@@ -1426,7 +1456,7 @@ function render() {
       ? tPlural(loc, 'cardHeaderCreateTeam', count)
       : tPlural(loc, 'cardHeaderAwaiting', count);
   let headerSub = isAddWorkers
-    ? t(loc, 'cardSubAddWorkers', { title: plan.swarmTitle })
+    ? t(loc, isAppend ? 'cardSubAppend' : 'cardSubAddWorkers', { title: plan.swarmTitle })
     : isCreateTeam
       ? t(loc, 'cardSubCreateTeam', { title: plan.swarmTitle })
       : t(loc, 'cardSubAwaiting', { title: plan.swarmTitle });
@@ -1469,6 +1499,13 @@ function render() {
     headerSub = t(loc, 'cardSubCancelled', { title: plan.swarmTitle });
     badgeText = t(loc, 'badgeCancelled');
     footerHtml = `<div class="card-footer-bar"><span class="sync-note">${escapeHtml(t(loc, 'readonlyFooterCancelled'))}</span></div>`;
+  } else if (plan.status === 'merged') {
+    tone = 'ok';
+    headerTitle = tPlural(loc, 'cardHeaderAddLaunched', count);
+    headerSub = plan.targetSwarmTitle || plan.swarmTitle;
+    badgeText = t(loc, 'badgeApproved');
+    footerHtml = buildSettledFooterAndSub(plan, loc).footerHtml;
+    if (state.actionError) footerHtml += `<div class="card-action-err">${escapeHtml(state.actionError)}</div>`;
   } else if (isAutoApproved) {
     tone = 'ok';
     headerTitle = isAddWorkers
@@ -1539,7 +1576,7 @@ function render() {
               state.submitting === 'approve'
                 ? t(loc, 'cardApprovingBtn')
                 : isAddWorkers
-                  ? t(loc, 'cardApproveAddBtn')
+                  ? t(loc, isAppend ? 'cardApproveAppendBtn' : 'cardApproveAddBtn')
                   : isCreateTeam
                     ? t(loc, 'cardApproveCreateBtn')
                     : t(loc, 'cardApproveBtn'),
@@ -1825,6 +1862,7 @@ app.ontoolresult = (result) => {
     const preserveSamePlanDraft =
       !isDifferentPlan && Boolean(state.dirty || state.debounceTimer || state.saveInFlight);
     if (plan) {
+      if (plan.status === 'merged') state.dashboard = { ...state.dashboard, activePlan: plan };
       if (!preserveSamePlanDraft) {
         syncDraft(plan);
       }

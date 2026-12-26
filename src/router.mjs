@@ -6,11 +6,46 @@ import {
 } from './models.mjs';
 
 export const RECLAIM_TTL_OPTIONS = Object.freeze([1, 4, 24, 168]);
+export const WORKER_API_IDLE_TIMEOUT_OPTIONS = Object.freeze([0, 5, 10, 15, 20, 30]);
+export const WORKER_CMD_IDLE_WARN_OPTIONS = Object.freeze([0, 10, 15, 20, 30]);
+export const WORKER_LONG_RUN_WARN_OPTIONS = Object.freeze([0, 15, 25, 45, 60]);
 
 export function normalizeReclaimTtlHours(raw, fallback = 168) {
   const num = Number(raw);
   if (RECLAIM_TTL_OPTIONS.includes(num)) return num;
   return RECLAIM_TTL_OPTIONS.includes(fallback) ? fallback : 168;
+}
+
+// Only an explicit zero disables a safeguard. Empty strings and null are not zero.
+function workerSettingNumber(raw) {
+  return typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+}
+
+function normalizeWorkerMinutes(raw, fallback, options, defaultValue) {
+  const value = workerSettingNumber(raw);
+  if (options.includes(value)) return value;
+  return options.includes(fallback) ? fallback : defaultValue;
+}
+
+export function normalizeWorkerApiIdleTimeoutMin(raw, fallback = 10) {
+  return normalizeWorkerMinutes(raw, fallback, WORKER_API_IDLE_TIMEOUT_OPTIONS, 10);
+}
+
+export function normalizeWorkerCmdIdleWarnMin(raw, fallback = 15) {
+  return normalizeWorkerMinutes(raw, fallback, WORKER_CMD_IDLE_WARN_OPTIONS, 15);
+}
+
+export function normalizeWorkerLongRunWarnMin(raw, fallback = 25) {
+  return normalizeWorkerMinutes(raw, fallback, WORKER_LONG_RUN_WARN_OPTIONS, 25);
+}
+
+export function normalizeContextThresholdPct(raw, fallback = 60) {
+  const value = workerSettingNumber(raw);
+  const block = fallback === DEFAULT_SETTINGS.workerContextBlockPct;
+  return value === 0 || (Number.isInteger(value) &&
+    value >= (block ? 40 : 30) && value <= (block ? 95 : 90))
+    ? value
+    : fallback;
 }
 
 export const DEFAULT_SETTINGS = Object.freeze({
@@ -21,6 +56,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   defaultCodexServiceTier: 'default',
   agentAllowedModels: [], // empty = all visible models; non-empty = explicit slug[] whitelist for agent_auto
   agentModelEfforts: {}, // slug -> 'auto' (by task difficulty) | concrete effort (hard-locked for that model in agent_auto)
+  workerApiIdleTimeoutMin: 10,
+  workerCmdIdleWarnMin: 15,
+  workerLongRunWarnMin: 25,
+  workerContextAutoCompactPct: 60,
+  workerContextBlockPct: 80,
   autoReclaimEnabled: true, // periodic & cold-start cleanup of finished Codex sessions & clean worktrees
   reclaimTtlHours: 168, // 1 | 4 | 24 | 168 (7d archive-first default)
   reclaimSkipDirtyWorktrees: true, // protect worktrees with uncommitted changes or unmerged commits during auto-reclaim
@@ -271,6 +311,19 @@ export function sanitizeWorkerName(rawName, fallbackIndex = 1) {
     }
   }
   return clean;
+}
+
+export function makeDedupedWorkerName(baseName, seen) {
+  if (!seen.has(baseName)) return baseName;
+  let suffix = 2;
+  while (true) {
+    const suffixStr = `-${suffix}`;
+    const maxPrefixLen = Math.max(1, 24 - suffixStr.length);
+    const prefix = baseName.slice(0, maxPrefixLen).replace(/[-_]+$/, '') || 'w';
+    const candidate = `${prefix}${suffixStr}`;
+    if (!seen.has(candidate)) return candidate;
+    suffix++;
+  }
 }
 
 export function validateWorkerName(name) {

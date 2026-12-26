@@ -5,9 +5,14 @@ import path from 'node:path';
 import { resolveSharedPluginDataDir } from './data-dir.mjs';
 import {
   DEFAULT_SETTINGS,
+  makeDedupedWorkerName,
   normalizeAgentModelEfforts,
+  normalizeContextThresholdPct,
   normalizeReclaimTtlHours,
   normalizeSlugList,
+  normalizeWorkerApiIdleTimeoutMin,
+  normalizeWorkerCmdIdleWarnMin,
+  normalizeWorkerLongRunWarnMin,
 } from './router.mjs';
 
 export { resolveSharedPluginDataDir };
@@ -66,6 +71,7 @@ const MAX_RECORDED_PLAN_IDS = 200;
 
 export function isExecutedMemoryPlan(plan, workerStates = []) {
   if (!plan || typeof plan !== 'object') return false;
+  if (plan.status === 'merged') return false;
   if (plan.status === 'launched') return true;
   const states = Array.isArray(workerStates) ? workerStates : [];
   for (const ws of states) {
@@ -213,6 +219,14 @@ export function isWorkerStateResumable(ws, planWorker = null) {
   return inspectWorkerResumability(ws, planWorker).resumable;
 }
 
+const WORKER_POLICY_NORMALIZERS = {
+  workerApiIdleTimeoutMin: normalizeWorkerApiIdleTimeoutMin,
+  workerCmdIdleWarnMin: normalizeWorkerCmdIdleWarnMin,
+  workerLongRunWarnMin: normalizeWorkerLongRunWarnMin,
+  workerContextAutoCompactPct: normalizeContextThresholdPct,
+  workerContextBlockPct: normalizeContextThresholdPct,
+};
+
 export const CONVERSATION_OVERRIDABLE_KEYS = Object.freeze([
   'defaultApprovalMode',
   'modelSelectionMode',
@@ -220,6 +234,7 @@ export const CONVERSATION_OVERRIDABLE_KEYS = Object.freeze([
   'defaultCodexEffort',
   'agentAllowedModels',
   'agentModelEfforts',
+  ...Object.keys(WORKER_POLICY_NORMALIZERS),
 ]);
 
 export const DEFAULT_LEASE_MS = 60_000;
@@ -842,6 +857,9 @@ function compactSummaryText(raw, maxLen = MAX_MEMORY_SUMMARY_CHARS) {
 }
 
 function sanitizeOverridableField(key, value) {
+  if (Object.hasOwn(WORKER_POLICY_NORMALIZERS, key)) {
+    return WORKER_POLICY_NORMALIZERS[key](value, DEFAULT_SETTINGS[key]);
+  }
   switch (key) {
     case 'defaultApprovalMode':
       return value === 'auto' ? 'auto' : 'confirm';
@@ -992,6 +1010,13 @@ function sanitizeSettingsObject(raw = {}) {
         ? { ...src.roleOverrides }
         : {},
   };
+  for (const key of Object.keys(WORKER_POLICY_NORMALIZERS)) {
+    result[key] = sanitizeOverridableField(key, src[key]);
+  }
+  // Compare only after resolving the full inheritance chain. Keep overrides sparse.
+  if (result.workerContextBlockPct > 0 && result.workerContextBlockPct < result.workerContextAutoCompactPct) {
+    result.workerContextBlockPct = result.workerContextAutoCompactPct;
+  }
   if (src.updatedAt) {
     result.updatedAt = src.updatedAt;
   }
@@ -1057,7 +1082,10 @@ export class CodexSwarmStore {
     const lockPath = path.join(this.dataDir, 'settings.json.lock');
     return withFileLock(lockPath, () => {
       const current = this.getSettings();
-      const safePatch = patch && typeof patch === 'object' ? patch : {};
+      const safePatch = patch && typeof patch === 'object' ? { ...patch } : {};
+      for (const key of Object.keys(WORKER_POLICY_NORMALIZERS)) {
+        if (safePatch[key] === undefined) delete safePatch[key];
+      }
       const next = sanitizeSettingsObject({
         ...current,
         ...safePatch,
@@ -1637,7 +1665,7 @@ export class CodexSwarmStore {
     const plans = this.#listPlansForConversationInternal(conversationId, {
       strict: false,
       includeChildren: true,
-    });
+    }).filter((plan) => plan.status !== 'merged');
     return limit > 0 ? plans.slice(0, limit) : plans;
   }
 
@@ -2108,7 +2136,7 @@ export class CodexSwarmStore {
         return null;
       }
       const plan = this.getPlan(mappedId);
-      if (plan && normalizeConversationId(plan.conversationId) === cid) {
+      if (plan && plan.status !== 'merged' && normalizeConversationId(plan.conversationId) === cid) {
         return plan;
       }
     }
@@ -2147,7 +2175,7 @@ export class CodexSwarmStore {
         continue;
       }
       const p = normalizeLoadedPlan(raw);
-      if (p && normalizeConversationId(p.conversationId) === cid) {
+      if (p && p.status !== 'merged' && normalizeConversationId(p.conversationId) === cid) {
         matches.push(p);
       }
     }
@@ -2233,6 +2261,30 @@ export class CodexSwarmStore {
     };
   }
 
+  countActivePlanWorkers(plan, states = this.listWorkerStates(plan.id)) {
+    const statuses = new Map(states.map((s) => [s.workerName, s.status]));
+    // A launched roster member has no state file until the runner claims it.
+    return (plan.workers || []).filter((w) =>
+      ['pending', 'running', 'stopping'].includes(statuses.get(w.name) || 'pending'),
+    ).length;
+  }
+
+  appendWorkersToPlan(targetPlanId, newWorkers) {
+    let addedWorkers;
+    // transitionPlanStatus reads, checks and saves under the target's plan lock.
+    const plan = this.transitionPlanStatus(targetPlanId, 'launched', (target) => {
+      const seen = new Set(target.workers.map((w) => w.name));
+      const addedAt = new Date().toISOString();
+      addedWorkers = newWorkers.map((worker) => {
+        const name = makeDedupedWorkerName(worker.name, seen);
+        seen.add(name);
+        return { ...worker, name, addedAt };
+      });
+      target.workers.push(...addedWorkers);
+    });
+    return { plan, addedWorkers };
+  }
+
   createPlan({
     swarmTitle,
     goal,
@@ -2242,15 +2294,20 @@ export class CodexSwarmStore {
     cwd = '',
     conversationId = '',
     parentConversationId,
+    targetPlanId = null,
   }) {
     const id = `plan_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const now = new Date().toISOString();
-    const mode = approvalMode === 'auto' ? 'auto' : 'confirm';
+    const target = targetPlanId ? this.getPlan(targetPlanId) : null;
+    const cid = normalizeConversationId(conversationId || target?.conversationId);
+    if (targetPlanId && (target?.status !== 'launched' || normalizeConversationId(target.conversationId) !== cid)) {
+      throw new Error(`Active plan "${targetPlanId}" not found in this conversation.`);
+    }
+    const mode = !target && approvalMode === 'auto' ? 'auto' : 'confirm';
     const selMode =
       modelSelectionMode === 'agent_auto' ? 'agent_auto' : 'global_fixed';
-    const cid = normalizeConversationId(conversationId);
     if (parentConversationId != null) this.setConversationParent(cid, parentConversationId);
-    const titleStr = String(swarmTitle || 'Codex Swarm Task').trim();
+    const titleStr = String(swarmTitle || target?.swarmTitle || 'Codex Swarm Task').trim();
     const teamInfo = cid
       ? this.getConversationTeamInfo(cid)
       : {
@@ -2267,14 +2324,20 @@ export class CodexSwarmStore {
     const plan = {
       id,
       conversationId: cid,
-      teamId,
-      teamName,
-      cardMode,
-      taskNumber,
+      teamId: target?.teamId || teamId,
+      teamName: target?.teamName || teamName,
+      cardMode: target ? 'append_active_plan' : cardMode,
+      taskNumber: target?.taskNumber || taskNumber,
+      ...(target ? {
+        targetPlanId: target.id,
+        targetTaskNumber: target.taskNumber || teamInfo.taskCount || 1,
+        targetSwarmTitle: target.swarmTitle,
+        targetActiveWorkerCount: this.countActivePlanWorkers(target),
+      } : {}),
       priorTeamWorkerCount: teamInfo.priorTeamWorkerCount || 0,
       swarmTitle: titleStr,
-      goal: String(goal || '').trim(),
-      cwd: String(cwd || '').trim(),
+      goal: String(goal || target?.goal || '').trim(),
+      cwd: String(target?.cwd ?? cwd).trim(),
       approvalMode: mode,
       modelSelectionMode: selMode,
       status: mode === 'auto' ? 'approved' : 'awaiting_approval',
@@ -2361,6 +2424,11 @@ export class CodexSwarmStore {
         // Atomically check & update latest plan inside index lock; on equal timestamp keep current latest
         this.updateConversationIndex((idx) => {
           const currentId = idx[cid];
+          if (plan.status === 'merged') {
+            if (currentId !== plan.id) return false;
+            idx[cid] = plan.mergedIntoPlanId;
+            return true;
+          }
           if (currentId === plan.id) return false;
           const curMapped = currentId ? this.getPlan(currentId) : null;
           if (
@@ -2720,6 +2788,13 @@ export class CodexSwarmStore {
       const now = new Date().toISOString();
       const cleanNote = String(note || '').trim();
 
+      if (plan.status === 'merged') {
+        if (decision === 'approve') return plan;
+        const err = new Error(`Plan "${planId}" was already merged into "${plan.mergedIntoPlanId}".`);
+        err.code = 'PLAN_ALREADY_CLOSED';
+        throw err;
+      }
+
       if (decision === 'revise') {
         if (plan.status === 'launched') {
           const err = new Error(`Plan "${planId}" is already launched and cannot be returned for revision.`);
@@ -2797,6 +2872,33 @@ export class CodexSwarmStore {
       plan.approvedBy = actor;
       plan.approvedAt = plan.approvedAt || now;
       plan.approvalNote = cleanNote;
+      if (plan.cardMode === 'append_active_plan' && plan.targetPlanId) {
+        // Keep the draft locked until the merge is recorded. A repeated approval
+        // reads 'merged' above and cannot append the same roster a second time.
+        return this.withPlanLock(plan.targetPlanId, () => {
+          const target = this.getPlan(plan.targetPlanId);
+          if (target?.status === 'launched' &&
+              target.conversationId === plan.conversationId &&
+              this.countActivePlanWorkers(target) > 0) {
+            const { addedWorkers } = this.appendWorkersToPlan(target.id, plan.workers);
+            plan.workers = addedWorkers;
+            plan.status = 'merged';
+            plan.mergedIntoPlanId = target.id;
+          } else {
+            // The original turn settled while the card was open. The user has
+            // approved this roster, so it can launch as a normal new turn.
+            const team = this.getConversationTeamInfo(plan.conversationId);
+            plan.cardMode = team.hasTeam ? 'add_workers' : 'create_team';
+            plan.taskNumber = team.taskCount + 1;
+            plan.priorTeamWorkerCount = team.priorTeamWorkerCount;
+            delete plan.targetPlanId;
+            delete plan.targetTaskNumber;
+            delete plan.targetSwarmTitle;
+            delete plan.targetActiveWorkerCount;
+          }
+          return this.savePlan(plan);
+        });
+      }
       return this.savePlan(plan);
     });
   }
@@ -2931,6 +3033,14 @@ export class CodexSwarmStore {
           .map((n) => String(n || '').trim())
           .filter(Boolean),
       );
+      const notifiedWarnings = { ...prev.notifiedWarnings };
+      if (forceBump && excludeSet.size) {
+        // Sidecar keys are kind:workerName:turnKey. A sibling's turn continues
+        // across generation changes when another worker is added or resumed.
+        for (const key of Object.keys(notifiedWarnings)) {
+          if (excludeSet.has(key.split(':', 2)[1])) delete notifiedWarnings[key];
+        }
+      }
 
       const workers = Array.isArray(plan.workers) ? plan.workers : [];
       const states = this.listWorkerStates(planId);
@@ -2954,7 +3064,7 @@ export class CodexSwarmStore {
       }
 
       let nextNotified = {};
-      if (reason === 'followup' || reason === 'retry_failed') {
+      if (reason === 'followup' || reason === 'retry_failed' || reason === 'add_workers') {
         if (prev.armed === true) {
           // Mid-run follow-up/retry while plan is still armed: preserve already-notified
           // sibling signatures, drop resumed/non-terminal workers so they wake on settle,
@@ -3044,6 +3154,7 @@ export class CodexSwarmStore {
         inFlightDeltaKey: null,
         disarmedReason: null,
         notifiedWorkers: nextNotified,
+        notifiedWarnings,
       };
       return this.savePlan(plan);
     });
@@ -3324,6 +3435,17 @@ export class CodexSwarmStore {
     });
   }
 
+  recordPlanAutoWakeWarning(planId, expectedGen, warningKeys, { nowMs, ownerId } = {}) {
+    // Reuse the generation/owner checks and lease release of a partial delivery.
+    return this.recordPlanAutoWakeAttempt(planId, expectedGen, {
+      ok: true,
+      allSettled: false,
+      warningKeys,
+      nowMs,
+      ownerId,
+    });
+  }
+
   recordPlanAutoWakeAttempt(
     planId,
     generation,
@@ -3333,6 +3455,7 @@ export class CodexSwarmStore {
       maxAttempts = 3,
       nowMs = Date.now(),
       notifiedWorkersPatch = null,
+      warningKeys = [],
       allSettled = true,
       deltaKey = null,
       ownerId = null,
@@ -3353,7 +3476,9 @@ export class CodexSwarmStore {
         return plan;
       }
       const nowIso = new Date(nowMs).toISOString();
+      prev.notifiedWarnings ??= {};
       if (ok) {
+        for (const key of warningKeys) prev.notifiedWarnings[key] = nowIso;
         const prevNotified =
           prev.notifiedWorkers && typeof prev.notifiedWorkers === 'object'
             ? prev.notifiedWorkers

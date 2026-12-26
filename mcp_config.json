@@ -15,6 +15,9 @@
         "codex_plan_create": {
           "eager": true
         },
+        "codex_plan_add_workers": {
+          "eager": true
+        },
         "codex_plan_approve": {
           "eager": true
         },

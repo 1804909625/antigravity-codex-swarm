@@ -5,6 +5,22 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { buildEnvWithPathDirs, resolveCodexBinaryInfo } from './codex-binary.mjs';
 
+export function terminateChildProcess(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32' && child.pid) {
+    try { child.kill(); } catch { /* Still try the full process tree. */ }
+    try {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true, stdio: 'ignore',
+      });
+      killer.on('error', () => {});
+      killer.unref?.();
+    } catch { /* Best effort when taskkill is unavailable. */ }
+  } else {
+    try { child.kill('SIGTERM'); } catch { /* Already gone. */ }
+  }
+}
+
 function isTable(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -128,6 +144,7 @@ export class NativeCodexThread {
     if (apiKey) spawnEnv.CODEX_API_KEY = apiKey;
 
     let schemaDir, outputSchemaFile, child, rl;
+    const onAbort = () => terminateChildProcess(child);
     try {
       if (outputSchema !== undefined) {
         if (!isTable(outputSchema)) throw new Error('outputSchema must be a plain JSON object');
@@ -139,9 +156,12 @@ export class NativeCodexThread {
         ...this.options, threadOptions: this.threadOptions, threadId: this._id,
         outputSchemaFile, cyberAccessProgram, images,
       });
+      signal?.throwIfAborted();
       child = spawn(codexPathOverride, commandArgs, {
-        env: spawnEnv, signal, windowsHide: true, shell: false,
+        env: spawnEnv, windowsHide: true, shell: false,
       });
+      // Abort while the PID is still live, even if a descendant holds stdout open.
+      signal?.addEventListener('abort', onAbort, { once: true });
       let spawnError;
       let stderrText = '';
       child.once('error', err => { spawnError = err; });
@@ -172,8 +192,9 @@ export class NativeCodexThread {
       if (spawnError) throw spawnError;
       if (code !== 0) throw new Error(`Codex Exec exited with code ${code ?? 1}: ${stderrText}`);
     } finally {
+      signal?.removeEventListener('abort', onAbort);
       rl?.close();
-      if (child && !child.killed && child.exitCode === null && child.signalCode === null) child.kill();
+      terminateChildProcess(child);
       if (schemaDir) await rm(schemaDir, { recursive: true, force: true });
     }
   }

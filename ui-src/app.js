@@ -42,7 +42,15 @@ function isFeedFilterAll(filterVal = state.boardFilter) {
   return !filterVal || filterVal === FEED_FILTER_ALL;
 }
 
+const WORKER_GUARDS = [
+  { key: 'workerApiIdleTimeoutMin', values: [0, 5, 10, 20], unit: 'm', fallback: 10 },
+  { key: 'workerLongRunWarnMin', values: [0, 15, 25, 45], unit: 'm', fallback: 25 },
+  { key: 'workerContextAutoCompactPct', values: [0, 50, 60, 70], unit: '%', fallback: 60 },
+  { key: 'workerContextBlockPct', values: [0, 80, 90, 95], unit: '%', fallback: 80 },
+];
+
 const CONVERSATION_OVERRIDABLE_KEYS = new Set([
+  ...WORKER_GUARDS.map(({ key }) => key),
   'defaultApprovalMode',
   'modelSelectionMode',
   'defaultCodexModel',
@@ -1348,6 +1356,24 @@ function formatWorkerTokens(st, loc) {
   });
 }
 
+function contextUsageSignature(usage) {
+  if (!usage?.available || !Number.isFinite(usage.usedPercent)) return '';
+  return [usage.health, usage.usedPercent, usage.usedTokens, usage.contextWindow, usage.compactedCount].join(':');
+}
+
+function renderContextUsagePill(usage, loc) {
+  if (!usage?.available || !Number.isFinite(usage.usedPercent)) return '';
+  const pct = Math.round(usage.usedPercent);
+  const health = ['warn', 'critical'].includes(usage.health) ? usage.health : 'healthy';
+  const tokens = (n) => Number.isFinite(n) ? formatCompactTokens(n).replace('.0k', 'k') : '—';
+  const title = t(loc, 'workerCtxTitle', {
+    used: tokens(usage.usedTokens),
+    limit: tokens(usage.contextWindow),
+    count: usage.compactedCount ?? 0,
+  });
+  return `<span class="ctx-usage-pill is-${health}" title="${escapeHtml(title)}">${escapeHtml(t(loc, 'workerCtxPill', { pct }))}</span>`;
+}
+
 function getWorkerEffectiveStatus(plan, st) {
   return st?.status || (plan?.status === 'launched' ? 'pending' : plan?.status || 'pending');
 }
@@ -2029,7 +2055,20 @@ function mountShellOnce() {
           </div>
         </section>
 
-        <!-- Card 4: Advanced · History Archive & Worktree Cleanup (collapsed by default) -->
+        <section id="card-worker-guards" class="dala-surface settings-card">
+          <div class="card-eyebrow-row">
+            <div class="eyebrow" id="lbl-worker-guards"></div>
+            <span id="tag-scope-guards" class="scope-tag" hidden></span>
+          </div>
+          ${WORKER_GUARDS.map(({ key }) => `
+            <div class="settings-card-row">
+              <span id="lbl-${key}"></span>
+              <div class="pill-seg" role="group" aria-labelledby="lbl-${key}" data-guard="${key}"></div>
+            </div>
+          `).join('')}
+        </section>
+
+        <!-- Advanced · History Archive & Worktree Cleanup (collapsed by default) -->
         <section id="card-reclaim" class="dala-surface settings-card reclaim-disclosure">
           <button
             type="button"
@@ -2228,6 +2267,8 @@ function mountShellOnce() {
   dom.tagScopeApproval = document.getElementById('tag-scope-approval');
   dom.cardModels = document.getElementById('card-policy-models');
   dom.tagScopeModels = document.getElementById('tag-scope-models');
+  dom.cardGuards = document.getElementById('card-worker-guards');
+  dom.tagScopeGuards = document.getElementById('tag-scope-guards');
   dom.cardReclaim = document.getElementById('card-reclaim');
   dom.btnToggleReclaim = document.getElementById('btn-toggle-reclaim');
   dom.reclaimBodyAcc = document.getElementById('reclaim-body-acc');
@@ -2935,6 +2976,15 @@ function bindEventsOnce() {
         true,
       );
     });
+  });
+
+  dom.cardGuards.addEventListener('click', (event) => {
+    const btn = event.target.closest('button[data-guard-value]');
+    if (!btn) return;
+    const key = btn.closest('[data-guard]').dataset.guard;
+    saveSettingsPatch({ [key]: Number(btn.dataset.guardValue) }, (loc) =>
+      t(loc, 'toastWorkerGuardSaved', { setting: t(loc, key) }),
+    );
   });
 
   // Settings: Select all standard models
@@ -4330,7 +4380,7 @@ function patchOverviewSubView(plan, workerStates) {
       const rInfo = resolveUiWorkerResumability(plan, w, st);
       const retrying = state.retryingWorkers.has(`${plan.id}:${w.name}`) ? '1' : '0';
       const archivedFlag = isWorkerStateArchived(eff, st) ? '1' : '0';
-      return `${w.name}:${eff}:${archivedFlag}:${rInfo.resumable ? '1' : '0'}:${rInfo.reason || ''}:${retrying}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${st?.turns?.length || 0}:${fastTextHash(st?.currentActivity || '')}:${fastTextHash(st?.lastMessage || '')}`;
+      return `${w.name}:${eff}:${archivedFlag}:${rInfo.resumable ? '1' : '0'}:${rInfo.reason || ''}:${retrying}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${st?.turns?.length || 0}:${fastTextHash(st?.currentActivity || '')}:${fastTextHash(st?.lastMessage || '')}:${contextUsageSignature(st?.contextUsage)}`;
     })
     .join('|')}`;
 
@@ -4415,6 +4465,7 @@ function patchOverviewSubView(plan, workerStates) {
               <div class="thread-head">
                 <span class="thread-name mono">@${escapeHtml(w.name)}</span>
                 <span class="thread-status" style="color:${sc.text};">${escapeHtml(statusLabel(eff, loc, 'worker'))}</span>
+                ${renderContextUsagePill(st?.contextUsage, loc)}
               </div>
               <div class="thread-oneline">${escapeHtml(oneLine)}</div>
             </div>
@@ -5393,6 +5444,7 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
     dom.boardFooter.dataset.sig = '';
     dom.boardFooter.innerHTML = `
       <div class="composer-wrap">
+        <div id="composer-ctx-hint" class="composer-ctx-hint" hidden></div>
         <div class="composer-box dala-trans">
           <textarea id="native-composer-input" class="composer-textarea" rows="2"></textarea>
           <div class="composer-bar">
@@ -5448,6 +5500,12 @@ function patchFeedFooter(plan, workers, workerStates, isAll, activeWorker, activ
   tokEl.textContent = tokTxt;
   tokEl.hidden = !tokTxt;
   hintEl.textContent = hintText;
+  const usage = activeSt?.contextUsage;
+  const ctxHint = document.getElementById('composer-ctx-hint');
+  ctxHint.hidden = !usage?.available || !Number.isFinite(usage.usedPercent) ||
+    (usage.health !== 'warn' && usage.health !== 'critical');
+  ctxHint.classList.toggle('is-critical', usage?.health === 'critical');
+  ctxHint.textContent = ctxHint.hidden ? '' : t(loc, 'composerCtxHint', { pct: Math.round(usage.usedPercent) });
   sendBtn.dataset.canSend = canSend ? '1' : '0';
   sendBtn.textContent = sendLabel;
   sendBtn.disabled = !canSend || !ta.value.trim();
@@ -5480,7 +5538,7 @@ function patchMembersSubView() {
         state.stoppingKeys.has(singleStopKey) ||
         state.stoppingKeys.has(`${plan.id}:__all__`);
       const archFlag = isWorkerStateArchived(eff, st) ? '1' : '0';
-      return `${w.name}:${eff}:${archFlag}:${rInfo.resumable ? '1' : '0'}:${rInfo.reason || ''}:${w.workspace || 'share'}:${w.sandbox || ''}:${stopping ? '1' : '0'}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${fastTextHash(st?.lastMessage || '')}:${fastTextHash(st?.currentActivity || '')}:${Boolean(st?.sessionReclaimedAt)}`;
+      return `${w.name}:${eff}:${archFlag}:${rInfo.resumable ? '1' : '0'}:${rInfo.reason || ''}:${w.workspace || 'share'}:${w.sandbox || ''}:${stopping ? '1' : '0'}:${st?.timelineRev ?? ''}:${st?.lastDurationMs || 0}:${st?.changedFiles?.length || 0}:${fastTextHash(st?.lastMessage || '')}:${fastTextHash(st?.currentActivity || '')}:${Boolean(st?.sessionReclaimedAt)}:${contextUsageSignature(st?.contextUsage)}`;
     })
     .join('|')}`;
 
@@ -5541,6 +5599,7 @@ function patchMembersSubView() {
                 ${renderAvatarBadge(av, 32, eff, archCls)}
                 <span class="mono" style="font-size:12.5px;font-weight:500;color:var(--fg);">@${escapeHtml(w.name)}</span>
                 <span class="tiny">${escapeHtml(w.modelDisplayName || w.model)} · ${escapeHtml(w.reasoningEffort || 'high')}</span>
+                ${renderContextUsagePill(st?.contextUsage, loc)}
               </div>
               <div class="member-head-right">
                 ${durTxt || tokTxt ? `<span class="tiny mono">${escapeHtml([durTxt, tokTxt].filter(Boolean).join(' · '))}</span>` : ''}
@@ -6515,7 +6574,7 @@ function patchSettingsScopeBar() {
       el.className = 'scope-tag is-global';
     }
   }
-  for (const el of [dom.tagScopeApproval, dom.tagScopeModels]) {
+  for (const el of [dom.tagScopeApproval, dom.tagScopeModels, dom.tagScopeGuards]) {
     el.hidden = !showScopeBar;
     if (showScopeBar) {
       el.textContent = scopeIsConv ? convPillText : globalPillText;
@@ -6598,6 +6657,23 @@ function patchSettingsView(animateModels = false) {
   dom.btnSelectionGlobal.textContent = `${selection === 'global_fixed' ? '✓ ' : ''}${t(loc, 'selectionGlobal')}`;
   dom.btnSelectionAgent.className = `pill-seg-btn dala-trans${selection === 'agent_auto' ? ' active-iris' : ''}`;
   dom.btnSelectionAgent.textContent = `${selection === 'agent_auto' ? '✓ ' : ''}${t(loc, 'selectionAgent')}`;
+
+  document.getElementById('lbl-worker-guards').textContent = t(loc, 'workerGuardsTitle');
+  for (const { key, values, unit, fallback } of WORKER_GUARDS) {
+    const current = Number.isFinite(s[key]) ? s[key] : fallback;
+    const options = values.includes(current) ? values : [...values, current].sort((a, b) => a - b);
+    document.getElementById(`lbl-${key}`).textContent = t(loc, key);
+    const group = dom.cardGuards.querySelector(`[data-guard="${key}"]`);
+    const sig = `${loc}|${current}`;
+    if (group.dataset.sig === sig) continue;
+    group.dataset.sig = sig;
+    group.innerHTML = options.map((value) => `
+      <button type="button" class="pill-seg-btn dala-trans${value === current ? ' active-iris' : ''}"
+        data-guard-value="${value}" aria-pressed="${value === current}" data-busy-lock="1" ${state.busy ? 'disabled' : ''}>
+        ${value ? `${value}${unit}` : escapeHtml(t(loc, 'workerGuardOff'))}
+      </button>
+    `).join('');
+  }
 
   patchModelsIncremental(animateModels);
   patchReclaimSettings();

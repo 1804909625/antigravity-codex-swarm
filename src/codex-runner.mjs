@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveCodexBinaryInfo, resolveNativeCodexBinary } from './codex-binary.mjs';
+import { compactCodexThread, inspectThreadContextUsage } from './codex-context.mjs';
 import { NativeCodexClient } from './codex-exec-client.mjs';
 import { AUTO_EFFORT, findCodexModel, pickNearestEffort } from './models.mjs';
 import { pickEffortForRole } from './router.mjs';
@@ -311,6 +312,13 @@ function compactText(text, maxLen = 120) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (clean.length <= maxLen) return clean;
   return `${sliceHeadCodePointSafe(clean, Math.max(0, maxLen - 1))}…`;
+}
+
+function formatDurationCompact(ms) {
+  if (ms < 1000) return `${ms}ms`;
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  return `${Math.floor(seconds / 60)}m${seconds % 60 ? ` ${seconds % 60}s` : ''}`;
 }
 
 function emptyUsage() {
@@ -1860,6 +1868,13 @@ export function formatWorkerSummary(st) {
     worktreePath: st.worktreePath || null,
     branch: st.branch || null,
     currentActivity: st.currentActivity || '',
+    lastEventAt: st.lastEventAt || null,
+    inCommand: Boolean(st.inCommand),
+    activeCommand: st.activeCommand ?? null,
+    contextUsage: st.contextUsage ?? null,
+    compactionCount: st.compactionCount ?? 0,
+    lastCompactedAt: st.lastCompactedAt || null,
+    ...(st.compaction ? { compaction: st.compaction } : {}),
     lastMessage: st.lastMessage || '',
     lastMessageItemId: st.lastMessageItemId || null,
     timelineRev: Number.isInteger(st.timelineRev) ? st.timelineRev : 0,
@@ -1874,6 +1889,7 @@ export function formatWorkerSummary(st) {
     reclaimError: st.reclaimError || null,
     reclaimAttempts: st.reclaimAttempts || 0,
     error: st.error || null,
+    errorCode: st.errorCode || null,
     ...(st.persistError ? { persistError: st.persistError } : {}),
     updatedAt: st.updatedAt || null,
   };
@@ -1888,6 +1904,9 @@ export class CodexSwarmRunner {
    * @param {string} [opts.ownerInstanceId]
    * @param {number} [opts.leaseMs]
    * @param {number} [opts.heartbeatIntervalMs]
+   * @param {number} [opts.apiIdleTimeoutMs]
+   * @param {typeof inspectThreadContextUsage} [opts.inspectThreadContextFn]
+   * @param {typeof compactCodexThread} [opts.compactThreadFn]
    */
   constructor({
     store,
@@ -1897,10 +1916,16 @@ export class CodexSwarmRunner {
     leaseMs = DEFAULT_LEASE_MS,
     heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
     stopPollIntervalMs = DEFAULT_STOP_POLL_INTERVAL_MS,
+    apiIdleTimeoutMs = null,
+    inspectThreadContextFn = null,
+    compactThreadFn = null,
   }) {
     this.store = store;
     this.getCatalog = getCatalog;
     this.createCodexClient = createCodexClient;
+    this.apiIdleTimeoutMs = apiIdleTimeoutMs;
+    this.inspectThreadContextFn = inspectThreadContextFn ?? inspectThreadContextUsage;
+    this.compactThreadFn = compactThreadFn ?? compactCodexThread;
     this.ownerInstanceId = ownerInstanceId || generateInstanceId();
     this.leaseMs =
       Number.isFinite(Number(leaseMs)) && Number(leaseMs) > 0
@@ -2366,6 +2391,7 @@ export class CodexSwarmRunner {
 
     // B2: Atomic cancel-vs-launch guard — verify status === 'approved' (or already
     // 'launched' idempotently) and write status = 'launched' + launchedAt inside ONE plan lock.
+    const alreadyStarted = new Map();
     const launchedPlan = this.store.withPlanLock(cleanPlanId, () => {
       const plan = this.store.assertPlanApproved(cleanPlanId);
       if (explicitRetrySet && explicitRetrySet.size > 0) {
@@ -2383,6 +2409,15 @@ export class CodexSwarmRunner {
       let planModified = false;
 
       for (const w of plan.workers || []) {
+        if (wasAlreadyLaunched && !this.failedPersistStates.has(this.runKey(plan.id, w.name))) {
+          const state = this.store.getWorkerState(plan.id, w.name);
+          const retry = state?.status === 'failed' &&
+            (explicitRetrySet?.has(w.name) || (retryFailedWorkers === true && !state.threadId));
+          if (state && state.status !== 'pending' && !retry) {
+            alreadyStarted.set(w.name, state);
+            continue;
+          }
+        }
         const concreteEffort = this.ensureConcreteEffort(w);
         if (w.reasoningEffort !== concreteEffort) {
           w.reasoningEffort = concreteEffort;
@@ -2401,13 +2436,14 @@ export class CodexSwarmRunner {
     const workerSummaries = [];
     const retriedWorkers = [];
     const startedWorkers = [];
+    const newlyStartedWorkers = [];
     const allWorkers = launchedPlan.workers || [];
 
     for (let idx = 0; idx < allWorkers.length; idx++) {
       const w = allWorkers[idx];
       const key = this.runKey(launchedPlan.id, w.name);
-      if (this.activeRuns.has(key) || this.launchingWorkers.has(key)) {
-        const cur = this.store.getWorkerState(launchedPlan.id, w.name);
+      if (alreadyStarted.has(w.name) || this.activeRuns.has(key) || this.launchingWorkers.has(key)) {
+        const cur = alreadyStarted.get(w.name) || this.store.getWorkerState(launchedPlan.id, w.name);
         if (cur) {
           workerSummaries.push(formatWorkerSummary(cur));
         }
@@ -2481,6 +2517,10 @@ export class CodexSwarmRunner {
               branch: hasExistingWorktree ? existing.branch || null : null,
               repoRoot: hasExistingWorktree ? existing.repoRoot || null : null,
               threadId: isFailedRetry ? null : existing?.threadId || null,
+              contextUsage: null,
+              compactionCount: 0,
+              lastCompactedAt: null,
+              compaction: null,
               ...(retiredThreadIds.length > 0 ? { retiredThreadIds } : {}),
               ...(isFailedRetry
                 ? {
@@ -2496,6 +2536,10 @@ export class CodexSwarmRunner {
               runId,
               activeTurnId: runId,
               turnStartedAt: claimStartedIso,
+              lastEventAt: claimStartedIso,
+              inCommand: false,
+              activeCommand: null,
+              errorCode: null,
               lastDurationMs: null,
               currentActivity: isFailedRetry
                 ? 'Retrying startup...'
@@ -2597,6 +2641,9 @@ export class CodexSwarmRunner {
                 runId: effectiveRunId,
                 activeTurnId: effectiveRunId,
                 heartbeatAt: nowIso,
+                lastEventAt: nowIso,
+                inCommand: false,
+                activeCommand: null,
                 turnStartedAt: claimStartedIso,
                 lastDurationMs: null,
                 currentActivity: 'Starting Codex thread...',
@@ -2634,6 +2681,7 @@ export class CodexSwarmRunner {
             claimStartedAtMs,
             initialExistingState: initialState || claim.state || null,
           });
+          newlyStartedWorkers.push(w.name);
         } catch (err) {
           const failNow = new Date().toISOString();
           const errMsg = err?.message || String(err);
@@ -2760,15 +2808,90 @@ export class CodexSwarmRunner {
     return {
       plan: launchedPlan,
       workers: workerSummaries,
+      newlyStartedWorkers,
       ...(retriedWorkers.length > 0 ? { retriedWorkers } : {}),
     };
+  }
+
+  #inspectContext(state, options = {}) {
+    const catalog = this.getCatalog?.();
+    return this.inspectThreadContextFn(state?.threadId || null, {
+      modelSlug: state?.model,
+      catalog,
+      modelsCachePath: catalog?.cachePath,
+      existingCompactionCount: Math.max(state?.compactionCount || 0, state?.contextUsage?.compactedCount || 0),
+      ...options,
+    });
+  }
+
+  inspectWorkerContext(planId, workerName, options = {}) {
+    return this.#inspectContext(this.store.getWorkerState(planId, workerName), options);
+  }
+
+  async #refreshTerminalContext(state) {
+    try {
+      const measurement = this.#inspectContext(state);
+      const contextUsage = measurement?.then ? await measurement : measurement;
+      if (!contextUsage) return;
+      this.#updateWorkerStateLocked(state.planId, state.workerName, (current) => {
+        // A delayed measurement must not update a resumed or reclaimed thread.
+        if (current?.threadId !== state.threadId || current.finishedAt !== state.finishedAt ||
+            current.sessionReclaimedAt || current.archivedAt ||
+            current.compactionCount !== state.compactionCount) return null;
+        return { contextUsage };
+      }, { timeoutMs: 0 });
+      state.contextUsage = contextUsage;
+    } catch {
+      // The turn is already persisted. Context telemetry is best effort.
+    }
+  }
+
+  async compactWorkerThread(planId, workerName) {
+    return this.#withWorkerLock(planId, workerName, async () => {
+      const state = this.store.getWorkerState(planId, workerName);
+      if (this.isWorkerActive(planId, workerName) || this.launchingWorkers.has(this.runKey(planId, workerName)) ||
+          state?.status === 'running' || state?.status === 'stopping') {
+        return { ok: false, errorCode: 'WORKER_BUSY', error: `Worker "${workerName}" is currently running.` };
+      }
+      if (!state?.threadId) {
+        return { ok: false, errorCode: 'NO_THREAD_ID', error: `Worker "${workerName}" has no persisted threadId.` };
+      }
+      if (state.archivedAt || state.memoryState === 'archived') {
+        return { ok: false, errorCode: 'WORKER_ARCHIVED', error: `Worker "${workerName}" is archived.` };
+      }
+      if (state.sessionReclaimedAt || state.reclaimedAt) {
+        return { ok: false, errorCode: 'SESSION_RECLAIMED', error: `Worker "${workerName}" session was reclaimed.` };
+      }
+
+      const result = await this.compactThreadFn(state.threadId);
+      if (!result.ok) return result;
+      const compactionCount = Math.max(state.compactionCount || 0, state.contextUsage?.compactedCount || 0) + 1;
+      const lastCompactedAt = new Date().toISOString();
+      const timelineRev = (state.timelineRev || 0) + 1;
+      const recentEvents = (state.recentEvents || []).slice(-(MAX_RECENT_EVENTS - 1));
+      recentEvents.push({
+        ts: lastCompactedAt, updatedAt: lastCompactedAt, rev: timelineRev,
+        type: 'context_compacted', text: `Context compacted (#${compactionCount})`,
+      });
+      let contextUsage = null;
+      try {
+        contextUsage = await this.#inspectContext({ ...state, compactionCount });
+      } catch {
+        // A failed measurement must not discard a completed compaction.
+      }
+      this.#updateWorkerStateLocked(planId, workerName, {
+        compactionCount, lastCompactedAt, contextUsage, timelineRev,
+        recentEvents: trimEventsToByteBudget(recentEvents, MAX_TURN_EVENTS_PAYLOAD_BYTES),
+      });
+      return { ...result, compactionCount, lastCompactedAt, contextUsage };
+    });
   }
 
   /**
    * Send a follow-up message to an existing Codex worker by resuming its persisted threadId.
    * Starts asynchronously in the background and returns immediately.
    */
-  sendWorkerMessage(planId, workerName, message) {
+  sendWorkerMessage(planId, workerName, message, { contextUsage, compaction } = {}) {
     if (typeof message !== 'string' || !message.trim()) {
       const err = new Error('INVALID_MESSAGE: Follow-up message cannot be empty or whitespace-only.');
       err.code = 'INVALID_MESSAGE';
@@ -2896,6 +3019,12 @@ export class CodexSwarmRunner {
             runId,
             activeTurnId: runId,
             turnStartedAt: claimStartedIso,
+            lastEventAt: claimStartedIso,
+            inCommand: false,
+            activeCommand: null,
+            errorCode: null,
+            contextUsage: contextUsage ?? existing.contextUsage ?? null,
+            compaction: compaction ?? null,
             lastDurationMs: null,
             currentActivity: 'Resuming thread...',
             lastMessage: '',
@@ -3040,6 +3169,12 @@ export class CodexSwarmRunner {
     const promise = (async () => {
       let heartbeatTimer = null;
       let stopPollTimer = null;
+      let idleWatchdogTimer = null;
+      let idleTimedOut = false;
+      let idleTimeoutMsg = null;
+      let lastEventAtMs = startedAt;
+      let lastEventAtIso = new Date(startedAt).toISOString();
+      const activeCommands = new Map();
       let deferredFlushTimer = null;
       let turnFinalized = false;
       let settledEmitted = false;
@@ -3336,6 +3471,9 @@ export class CodexSwarmRunner {
                   runId: effectiveRunId,
                   activeTurnId: effectiveRunId,
                   heartbeatAt: new Date(now).toISOString(),
+                  lastEventAt: lastEventAtIso,
+                  inCommand: activeCommands.size > 0,
+                  activeCommand: activeCommands.size ? [...activeCommands.values()].at(-1) : null,
                   threadId,
                   currentActivity,
                   lastMessage: turnResponse,
@@ -3408,6 +3546,31 @@ export class CodexSwarmRunner {
           stopPollTimer.unref();
         }
 
+        let effectiveApiIdleTimeoutMs = this.apiIdleTimeoutMs;
+        if (!Number.isFinite(effectiveApiIdleTimeoutMs) || effectiveApiIdleTimeoutMs < 0) {
+          let minutes = 10;
+          try {
+            const effective = this.store.getEffectiveSettings?.(plan.conversationId);
+            minutes = (effective?.settings ?? effective)?.workerApiIdleTimeoutMin ?? 10;
+          } catch {
+            // Keep the default timeout if settings cannot be read.
+          }
+          effectiveApiIdleTimeoutMs = minutes * 60_000;
+        }
+        if (effectiveApiIdleTimeoutMs > 0) {
+          const intervalMs = Math.min(5000, Math.max(50, Math.floor(effectiveApiIdleTimeoutMs / 4)));
+          idleWatchdogTimer = setInterval(() => {
+            if (turnFinalized || controller.signal.aborted || activeCommands.size > 0) return;
+            const idleMs = Date.now() - lastEventAtMs;
+            if (idleMs < effectiveApiIdleTimeoutMs) return;
+            idleTimedOut = true;
+            idleTimeoutMsg = `Worker timed out after ${formatDurationCompact(idleMs)} with no API/stream events (auto-aborted so coordinator can recover)`;
+            controller.abort(new Error(idleTimeoutMsg));
+          }, intervalMs);
+          idleWatchdogTimer.unref?.();
+        }
+
+        let thread;
         try {
           checkRemoteStopRequest();
           if (controller.signal.aborted) {
@@ -3424,16 +3587,12 @@ export class CodexSwarmRunner {
             approvalPolicy: 'never',
           };
 
-          const thread = resumeThreadId
+          thread = resumeThreadId
             ? codex.resumeThread(resumeThreadId, threadOptions)
             : codex.startThread(threadOptions);
 
-          const streamed = await thread.runStreamed(prompt, {
-            signal: controller.signal,
-          });
-
-          // Race iterator.next() with abort so stop returns promptly and triggers CLI cleanup.
-          const iterator = streamed.events[Symbol.asyncIterator]();
+          // The CLI can stall before the first event or while pulling a later one.
+          let iterator;
           const abortPromise = new Promise((_, reject) => {
             if (controller.signal.aborted) {
               reject(controller.signal.reason || new Error('Aborted'));
@@ -3441,11 +3600,19 @@ export class CodexSwarmRunner {
             }
             controller.signal.addEventListener(
               'abort',
-              () => reject(controller.signal.reason || new Error('Aborted')),
+              () => {
+                // Manual stops must wait for startup to exit before worktree cleanup.
+                if (iterator || idleTimedOut) reject(controller.signal.reason || new Error('Aborted'));
+              },
               { once: true },
             );
           });
           abortPromise.catch(() => {});
+          const streamed = await Promise.race([
+            thread.runStreamed(prompt, { signal: controller.signal }),
+            abortPromise,
+          ]);
+          iterator = streamed.events[Symbol.asyncIterator]();
 
           try {
             while (true) {
@@ -3460,9 +3627,19 @@ export class CodexSwarmRunner {
                 throw controller.signal.reason || new Error('Aborted');
               }
               const ev = step.value;
+              if (!ev || typeof ev !== 'object') continue;
+              lastEventAtMs = Date.now();
+              lastEventAtIso = new Date(lastEventAtMs).toISOString();
               const summary = summarizeSdkEvent(ev);
-              if (!summary) continue;
+              if (!summary) {
+                flushProgress();
+                continue;
+              }
 
+              if (summary.itemType === 'command_execution') {
+                if (ev.type === 'item.started') activeCommands.set(summary.itemId, summary.command);
+                if (ev.type === 'item.completed') activeCommands.delete(summary.itemId);
+              }
               if (summary.threadId) threadId = summary.threadId;
               if (summary.activity) currentActivity = summary.activity;
               if (summary.agentMessage !== undefined && summary.agentMessage) {
@@ -3491,19 +3668,19 @@ export class CodexSwarmRunner {
           } catch (iterErr) {
             if (controller.signal.aborted) {
               try {
-                await iterator.return?.();
+                // An async generator queues return() behind its pending next().
+                const cleanup = iterator.return?.();
+                if (idleTimedOut) Promise.resolve(cleanup).catch(() => {});
+                else await cleanup;
               } catch {
                 // ignore cleanup error
               }
             }
             throw iterErr;
           }
-
-          // Capture threadId from thread instance if available
-          if (!threadId && thread.id) {
-            threadId = thread.id;
-          }
+          if (!threadId && thread.id) threadId = thread.id;
         } catch (err) {
+          if (idleTimedOut && !threadId && thread?.id) threadId = thread.id;
           if (!controller.signal.aborted) {
             const errMsg = err?.message || String(err);
             const isGenericCliExit = /^Codex Exec exited with code \d+/i.test(errMsg);
@@ -3530,21 +3707,28 @@ export class CodexSwarmRunner {
           }
         }
 
-        const aborted = controller.signal.aborted;
-        const finalStatus = aborted
+        const cancelled = controller.signal.aborted && !idleTimedOut;
+        if (idleTimedOut) {
+          turnError = idleTimeoutMsg;
+          pushEvent('error', idleTimeoutMsg);
+        }
+        const errorCode = idleTimedOut ? 'WORKER_API_IDLE_TIMEOUT' : null;
+        const finalStatus = cancelled
           ? 'cancelled'
           : turnError
             ? 'failed'
             : 'completed';
-        const finalActivity = aborted
-          ? remoteStopRequestedBy
-            ? 'Stop requested by remote instance'
-            : 'Stopped by user'
-          : turnError
-            ? `Failed: ${compactText(turnError, 90)}`
-            : 'Completed';
+        const finalActivity = idleTimedOut
+          ? 'Timed out (API idle)'
+          : cancelled
+            ? remoteStopRequestedBy
+              ? 'Stop requested by remote instance'
+              : 'Stopped by user'
+            : turnError
+              ? `Failed: ${compactText(turnError, 90)}`
+              : 'Completed';
 
-        if (aborted) {
+        if (cancelled) {
           pushEvent(
             'cancelled',
             remoteStopRequestedBy
@@ -3588,7 +3772,9 @@ export class CodexSwarmRunner {
             status: finalStatus,
             usage: turnUsage,
             lastMessagePreview: compactText(turnResponse, 200),
-            error: aborted ? null : turnError,
+            error: cancelled ? null : turnError,
+            errorCode,
+            ...(existing.compaction ? { compaction: existing.compaction } : {}),
             completedAt,
             events: archivedTurnEvents,
           });
@@ -3607,6 +3793,9 @@ export class CodexSwarmRunner {
             stopRequestedBy: null,
             stopRequestedRunId: null,
             threadId,
+            lastEventAt: lastEventAtIso,
+            inCommand: false,
+            activeCommand: null,
             currentActivity: finalActivity,
             lastMessage: turnResponse,
             lastMessageItemId,
@@ -3618,7 +3807,8 @@ export class CodexSwarmRunner {
             finishedAt: completedAt,
             recentEvents: boundedRecentEvents,
             timelineRev: mergedRev,
-            error: aborted ? null : turnError,
+            error: cancelled ? null : turnError,
+            errorCode,
           };
         };
 
@@ -3674,6 +3864,8 @@ export class CodexSwarmRunner {
             updatedAt: completedAt,
           };
           this.#rememberFailedPersistState(key, finalState);
+        } else if (threadId) {
+          void this.#refreshTerminalContext(finalState);
         }
 
         if (this.activeRuns.get(key) === runEntry) {
@@ -3705,6 +3897,9 @@ export class CodexSwarmRunner {
           ownerInstanceId: null,
           ownerPid: null,
           heartbeatAt: null,
+          lastEventAt: lastEventAtIso,
+          inCommand: false,
+          activeCommand: null,
           runId: null,
           _sourceRunId: effectiveRunId,
           currentActivity: `Failed: ${compactText(errMsg, 90)}`,
@@ -3735,6 +3930,7 @@ export class CodexSwarmRunner {
       } finally {
         turnFinalized = true;
         clearDeferredFlush();
+        if (idleWatchdogTimer) clearInterval(idleWatchdogTimer);
         if (stopPollTimer) {
           clearInterval(stopPollTimer);
           stopPollTimer = null;
@@ -3805,6 +4001,8 @@ export class CodexSwarmRunner {
             });
             return {
               status: 'interrupted',
+              inCommand: false,
+              activeCommand: null,
               ownerInstanceId: null,
               ownerPid: null,
               heartbeatAt: null,
@@ -4487,6 +4685,8 @@ export class CodexSwarmRunner {
                     }
                   : {}),
                 status: 'cancelled',
+                inCommand: false,
+                activeCommand: null,
                 ownerInstanceId: null,
                 ownerPid: null,
                 heartbeatAt: null,

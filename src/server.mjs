@@ -22,6 +22,10 @@ import {
 import { CodexResourceReclaimer, isValidUuid } from './reclaimer.mjs';
 import {
   READ_ONLY_ROLES,
+  WORKER_API_IDLE_TIMEOUT_OPTIONS,
+  WORKER_CMD_IDLE_WARN_OPTIONS,
+  WORKER_LONG_RUN_WARN_OPTIONS,
+  makeDedupedWorkerName,
   normalizeAgentModelEfforts,
   normalizeReclaimTtlHours,
   normalizeSlugList,
@@ -325,6 +329,15 @@ function formatUsageInline(usage) {
   return `in=${inp}/out=${out}`;
 }
 
+function formatContextUsageInline(ctx) {
+  if (!ctx?.available) return '';
+  const tokens = (n) => n >= 1000 ? `${Math.round(n / 1000)}k` : String(n ?? '—');
+  const warning = ctx.health === 'critical'
+    ? ' ⚠ critical (use a fresh worker)'
+    : ctx.health === 'warn' ? ' ⚠ warn (compact before reuse)' : '';
+  return `ctx=${ctx.usedPercent}% (${tokens(ctx.usedTokens)}/${tokens(ctx.contextWindow)}), compacted=${ctx.compactedCount ?? 0}${warning}`;
+}
+
 function formatWorkersSummaryText(header, workers) {
   const lines = [header];
   for (const w of workers || []) {
@@ -337,6 +350,8 @@ function formatWorkersSummaryText(header, workers) {
     if (w.changedFiles?.length) parts.push(`files=${w.changedFiles.length}`);
     const tok = formatUsageInline(w.totalUsage || w.usage);
     if (tok) parts.push(`tokens=${tok}`);
+    const context = formatContextUsageInline(w.contextUsage);
+    if (context) parts.push(context);
     if (w.currentActivity && w.status === 'running') {
       parts.push(`activity="${w.currentActivity}"`);
     }
@@ -350,21 +365,8 @@ function formatWorkersSummaryText(header, workers) {
   return lines.join('\n');
 }
 
-function makeDedupedWorkerName(baseName, seen) {
-  if (!seen.has(baseName)) return baseName;
-  let suffix = 2;
-  while (true) {
-    const suffixStr = `-${suffix}`;
-    const maxPrefixLen = Math.max(1, 24 - suffixStr.length);
-    const prefix = baseName.slice(0, maxPrefixLen).replace(/[-_]+$/, '') || 'w';
-    const candidate = `${prefix}${suffixStr}`;
-    if (!seen.has(candidate)) return candidate;
-    suffix++;
-  }
-}
-
 function uniqueWorkers(workers, catalog, settings, options = {}) {
-  const seen = new Set();
+  const seen = new Set(options.existingNames);
   const resolved = [];
   const errors = [];
   const warnings = [];
@@ -414,6 +416,9 @@ export function createCodexSwarmServer({
   pluginRoot = DEFAULT_PLUGIN_ROOT,
   modelsCachePath,
   createCodexClient,
+  inspectThreadContextFn,
+  compactThreadFn,
+  apiIdleTimeoutMs,
   deleteSessionFn,
   disableScheduler = false,
   enableStatusBackgroundRefresh = null,
@@ -546,9 +551,39 @@ export function createCodexSwarmServer({
     store,
     getCatalog: () => loadCodexCatalog({ cachePath: modelsCachePath, includeHidden: true }),
     createCodexClient,
+    inspectThreadContextFn,
+    compactThreadFn,
+    apiIdleTimeoutMs,
     ownerInstanceId: instanceId,
     ...(leaseMs !== undefined ? { leaseMs } : {}),
   });
+
+  async function inspectContext(planId, workerName, settings) {
+    try {
+      return await runner.inspectWorkerContext?.(planId, workerName, {
+        autoCompactPct: settings.workerContextAutoCompactPct,
+        blockPct: settings.workerContextBlockPct,
+      });
+    } catch {
+      // A missing or unreadable session must not prevent status reads or reuse.
+      return null;
+    }
+  }
+
+  async function attachContextUsage(groups, settings) {
+    // The same worker may appear in both the active roster and recent memory.
+    const measured = new Map();
+    for (const { planId, workers } of groups) {
+      for (const worker of workers) {
+        if (!worker.threadId || !TERMINAL_WORKER_STATUSES.has(worker.status)) continue;
+        const name = worker.workerName || worker.name;
+        const key = `${planId}:${name}`;
+        if (!measured.has(key)) measured.set(key, await inspectContext(planId, name, settings));
+        const usage = measured.get(key);
+        if (usage) worker.contextUsage = usage;
+      }
+    }
+  }
 
   const reclaimer = new CodexResourceReclaimer({
     store,
@@ -898,7 +933,7 @@ export function createCodexSwarmServer({
     };
   }
 
-  function buildDashboardState({ planId, conversationId, surface } = {}) {
+  async function buildDashboardState({ planId, conversationId, surface } = {}) {
     const normalizedSurface = surface === 'aux_pane' ? 'aux_pane' : null;
     const requestCid = normalizeConversationId(conversationId);
     const cleanPlanId = String(planId || '').trim();
@@ -995,6 +1030,7 @@ export function createCodexSwarmServer({
           getCachedWorkerStates,
           { limit: 5 },
         );
+        await attachContextUsage([{ planId: activePlan?.id, workers: workerStates }, ...conversationMemory], eff.settings);
         const reclaimStats = reclaimer.computeStatsForPlans(allConvPlans, {
           protectedPlanIds: activePlan ? [activePlan.id] : [],
           getWorkerStates: getCachedWorkerStates,
@@ -1046,6 +1082,7 @@ export function createCodexSwarmServer({
               getCachedWorkerStates(scoped.activePlan.id),
             )
           : [];
+        await attachContextUsage([{ planId: scoped.activePlan?.id, workers: workerStates }], globalSettings);
         const rawReclaimStats = reclaimer.computeStatsForPlans(
           scoped.activePlan ? [scoped.activePlan] : [],
           {
@@ -1155,6 +1192,7 @@ export function createCodexSwarmServer({
       ? conversationPlans.slice(0, 10)
       : store
           .listPlans(10)
+          .filter((p) => p.status !== 'merged')
           .map((p) => summarizeRecentPlan(p, getCachedWorkerStates));
     const executedConvRawPlans = effectiveCid
       ? convRawPlans.filter((p) =>
@@ -1168,6 +1206,7 @@ export function createCodexSwarmServer({
           { limit: 5 },
         )
       : [];
+    await attachContextUsage([{ planId: scoped.activePlan?.id, workers: workerStates }, ...conversationMemory], eff.settings);
     const reclaimStats = effectiveCid
       ? reclaimer.computeStatsForPlans(convRawPlans, {
           protectedPlanIds: scoped.activePlan ? [scoped.activePlan.id] : [],
@@ -1279,6 +1318,7 @@ export function createCodexSwarmServer({
       const settings = eff.settings;
       const rawMemory = cid ? store.getConversationMemory(cid, { limit: 5 }) : [];
       const conversationMemory = Array.isArray(rawMemory) ? rawMemory : [];
+      await attachContextUsage(conversationMemory, settings);
       const catalog = getCatalog(args.includeHidden);
       if (!catalog.ok) {
         return {
@@ -1403,8 +1443,9 @@ export function createCodexSwarmServer({
             const summaryNote = w.lastSummary
               ? ` — ${compactInlineText(w.lastSummary, 140)}`
               : '';
+            const context = formatContextUsageInline(w.contextUsage);
             lines.push(
-              `  - \`${w.name}\` (${w.role || 'coder'}, ${w.status || 'unknown'}, ${threadNote})${summaryNote}`,
+              `  - \`${w.name}\` (${w.role || 'coder'}, ${w.status || 'unknown'}, ${threadNote}${context ? ', ' + context : ''})${summaryNote}`,
             );
           }
         }
@@ -1498,12 +1539,19 @@ export function createCodexSwarmServer({
     },
   );
 
+  const workerPolicySchema = {
+    workerApiIdleTimeoutMin: z.literal(WORKER_API_IDLE_TIMEOUT_OPTIONS).optional(),
+    workerCmdIdleWarnMin: z.literal(WORKER_CMD_IDLE_WARN_OPTIONS).optional(),
+    workerLongRunWarnMin: z.literal(WORKER_LONG_RUN_WARN_OPTIONS).optional(),
+    workerContextAutoCompactPct: z.union([z.literal(0), z.number().int().min(30).max(90)]).optional(),
+    workerContextBlockPct: z.union([z.literal(0), z.number().int().min(40).max(95)]).optional(),
+  };
   server.registerTool(
     'codex_set_settings',
     {
       title: 'Update Codex Swarm Settings',
       description:
-        'Persist Codex Swarm settings globally (default scope="global") or per conversation (scope="conversation" with conversationId; supports resetConversationOverrides: true). Overridable policy keys: defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort, agentAllowedModels, agentModelEfforts. Global-only keys (locale, autoReclaimEnabled, reclaimTtlHours, reclaimSkipDirtyWorktrees, showHiddenModels, defaultCodexServiceTier, roleOverrides) always save to global settings.',
+        'Persist Codex Swarm settings globally (default scope="global") or per conversation (scope="conversation" with conversationId; supports resetConversationOverrides: true). Overridable policy keys: defaultApprovalMode, modelSelectionMode, defaultCodexModel, defaultCodexEffort, agentAllowedModels, agentModelEfforts and worker timeout, warning and context thresholds (0 disables each). Global-only keys (locale, autoReclaimEnabled, reclaimTtlHours, reclaimSkipDirtyWorktrees, showHiddenModels, defaultCodexServiceTier, roleOverrides) always save to global settings.',
       inputSchema: {
         scope: z.enum(['global', 'conversation']).optional(),
         conversationId: z.string().optional(),
@@ -1516,6 +1564,7 @@ export function createCodexSwarmServer({
         agentAllowedModels: z.array(z.string()).optional(),
         resetAgentAllowedModels: z.boolean().optional(),
         agentModelEfforts: z.record(z.string(), z.string()).optional(),
+        ...workerPolicySchema,
         autoReclaimEnabled: z.boolean().optional(),
         reclaimTtlHours: z.union([z.literal(1), z.literal(4), z.literal(24), z.literal(168)]).optional(),
         reclaimSkipDirtyWorktrees: z.boolean().optional(),
@@ -1531,6 +1580,11 @@ export function createCodexSwarmServer({
           : 'global';
       const cid = extractConversationId(args, extra);
 
+      const workerPolicyPatch = Object.fromEntries(
+        Object.keys(workerPolicySchema)
+          .filter((key) => args[key] !== undefined)
+          .map((key) => [key, args[key]]),
+      );
       if (scope === 'conversation') {
         if (!cid) {
           return {
@@ -1625,7 +1679,7 @@ export function createCodexSwarmServer({
         const currentEff = store.getEffectiveSettings(cid);
         const current = currentEff.settings;
         const currentGlobal = currentEff.globalSettings;
-        const convPatch = {};
+        const convPatch = workerPolicyPatch;
 
         if (args.defaultApprovalMode !== undefined) {
           convPatch.defaultApprovalMode = args.defaultApprovalMode;
@@ -1828,7 +1882,7 @@ export function createCodexSwarmServer({
       }
 
       const current = store.getSettings();
-      const patch = {};
+      const patch = workerPolicyPatch;
       if (args.defaultApprovalMode !== undefined) {
         patch.defaultApprovalMode = args.defaultApprovalMode;
       }
@@ -2039,6 +2093,99 @@ export function createCodexSwarmServer({
     rationale: z.string().optional(),
   });
 
+  function resolveAppendTarget(cid, planId) {
+    const active = (plan) => store.countActivePlanWorkers(plan, runner.getEffectiveWorkerStates(plan.id)) > 0;
+    if (planId !== undefined) {
+      const target = store.getPlan(planId);
+      if (!target || target.id !== planId || normalizeConversationId(target.conversationId) !== cid) {
+        return { code: 'PLAN_NOT_FOUND', message: '当前会话中未找到目标计划。' };
+      }
+      if (target.status !== 'launched') {
+        return { code: 'PLAN_NOT_LAUNCHED', message: '目标计划尚未启动，无法在运行中追加成员。' };
+      }
+      if (active(target)) return { target };
+    } else {
+      const launched = store.listPlansForConversation(cid, 0)
+        .filter((p) => p.status === 'launched')
+        .sort((a, b) => compareIsoDescServer(a.createdAt, b.createdAt));
+      if (!launched.length) {
+        return { code: 'NO_ACTIVE_PLAN', message: '当前会话没有已启动的计划，请调用 codex_plan_create 开启新一轮任务' };
+      }
+      const target = launched.find(active);
+      if (target) return { target };
+    }
+    return { code: 'PLAN_ALREADY_SETTLED', message: '目标轮次已全部结束，请调用 codex_plan_create 开启新一轮任务' };
+  }
+
+  function launchAppendedWorkers(target, addedNames, { merged = false, replay = false } = {}) {
+    const appendInfo = {
+      appendedInPlace: true,
+      addedWorkers: addedNames,
+      ...(merged ? { mergedIntoPlanId: target.id } : {}),
+    };
+    const armOptions = { reason: 'add_workers', forceBump: true, excludeWorkers: addedNames };
+    let launched;
+    try {
+      reclaimer.invalidateWorktreeCache();
+      launched = runner.startPlan(target.id);
+    } catch (err) {
+      if (err.partialLaunch && err.startedWorkers?.length) tryArmPlanAutoWake(target.id, armOptions);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `成员已并入 ${target.id}，启动失败（${err.message}）。请用 codex_swarm_run 重试启动，勿重复追加。` }],
+        structuredContent: {
+          ...appendInfo,
+          errorCode: err.code || 'LAUNCH_FAILED',
+          plan: target,
+          ...(err.partialLaunch ? {
+            partialLaunch: true,
+            startedWorkers: err.startedWorkers,
+            unstartedWorkers: err.unstartedWorkers,
+            replayable: Boolean(err.replayable),
+          } : {}),
+        },
+      };
+    }
+    const settled = isWorkerSummariesSettled(launched.plan, launched.workers);
+    const { autoWakeAvailable, armError } = tryArmPlanAutoWake(
+      target.id,
+      replay && !launched.newlyStartedWorkers?.length ? { settledNow: settled } : armOptions,
+    );
+    const roster = launched.plan.workers.map((w) => w.name).join(', ');
+    const header = `已原地加入当前运行中轮次 \`${target.id}\`。新增成员 ${addedNames.join(', ')}。同轮全部成员 ${roster}。`;
+    const next = settled
+      ? '成员已全部结束，请直接收集结果。'
+      : '请在同轮输出 [Codex Swarm](sidecar://codex-swarm/codex_swarm_board/) 后立即结束本轮，等待 Sidecar 自动唤醒。END YOUR TURN IMMEDIATELY.';
+    return {
+      content: [{ type: 'text', text: `${header}\n${next}` }],
+      structuredContent: {
+        ...launched,
+        ...appendInfo,
+        autoWakeAvailable,
+        settled,
+        ...(armError ? { autoWakeError: armError } : {}),
+      },
+    };
+  }
+
+  server.registerTool(
+    'codex_plan_add_workers',
+    {
+      title: 'Add Workers to a Running Codex Swarm Plan',
+      description:
+        'Join the current running task in place, keeping existing workers and the task number. Omit planId to select the latest active plan in this conversation. Confirm mode waits for inline approval.',
+      inputSchema: {
+        conversationId: z.string().optional(),
+        parentConversationId: parentConversationIdSchema,
+        planId: z.string().optional(),
+        approvalMode: z.enum(['confirm', 'auto']).optional(),
+        workers: z.array(workerInputSchema).min(1),
+      },
+      _meta: { ui: { resourceUri: APPROVAL_CARD_URI } },
+    },
+    (args, extra) => createOrAppendPlan(args, extra, true),
+  );
+
   server.registerTool(
     'codex_plan_create',
     {
@@ -2051,6 +2198,7 @@ export function createCodexSwarmServer({
           .optional()
           .describe('Actual current conversation ID for strict per-conversation isolation'),
         parentConversationId: parentConversationIdSchema,
+        appendToPlanId: z.string().optional().describe('Join an active plan in this conversation in place'),
         swarmTitle: z.string().describe('Short swarm title'),
         goal: z.string().describe('Overall task goal'),
         cwd: z.string().optional().describe('Workspace root path'),
@@ -2064,8 +2212,24 @@ export function createCodexSwarmServer({
         ui: { resourceUri: APPROVAL_CARD_URI },
       },
     },
-    async (args, extra) => {
+    (args, extra) => createOrAppendPlan(args, extra, false),
+  );
+
+  function createOrAppendPlan(args, extra, appendOnly) {
+    try {
       const cid = extractConversationId(args, extra);
+      let target = null;
+      if (appendOnly || args.appendToPlanId !== undefined) {
+        const match = resolveAppendTarget(cid, appendOnly ? args.planId : args.appendToPlanId);
+        if (!match.target) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `${match.code}: ${match.message}` }],
+            structuredContent: { errorCode: match.code },
+          };
+        }
+        target = match.target;
+      }
       const effRes = readStrictEffectiveSettingsOrError(cid, args.parentConversationId);
       if (!effRes.ok) {
         return effRes.response;
@@ -2100,7 +2264,8 @@ export function createCodexSwarmServer({
         }
       }
 
-      const planCwd = path.resolve(String(args.cwd || '').trim() || '.');
+      const cwd = target?.cwd ?? args.cwd ?? '';
+      const planCwd = path.resolve(String(cwd).trim() || '.');
       const needsDefaultWriteWorkspace = args.workers.some((draft) =>
         (draft.workspace == null || draft.workspace === '') &&
         !READ_ONLY_ROLES.has(String(draft.role || 'coder').trim().toLowerCase()),
@@ -2108,6 +2273,7 @@ export function createCodexSwarmServer({
       const gitRepo = needsDefaultWriteWorkspace ? inspectGitRepoRoot(planCwd) : null;
       const useDirectWorkspace = gitRepo !== null && !gitRepo.repoRoot;
       const resolved = uniqueWorkers(args.workers, catalog, settings, {
+        existingNames: target?.workers.map((worker) => worker.name),
         respectManualOverride: false,
         defaultWriteWorkspace: useDirectWorkspace ? 'inherit' : 'share',
       });
@@ -2123,17 +2289,6 @@ export function createCodexSwarmServer({
         };
       }
 
-      const plan = store.createPlan({
-        conversationId: cid,
-        swarmTitle: args.swarmTitle,
-        goal: args.goal,
-        cwd: args.cwd || '',
-        approvalMode,
-        modelSelectionMode: settings.modelSelectionMode,
-        workers: resolved.workers,
-      });
-
-      const md = formatPlanMarkdownTable(plan);
       let workspaceNote = '';
       if (useDirectWorkspace) {
         workspaceNote = settings.locale === 'en'
@@ -2144,6 +2299,32 @@ export function createCodexSwarmServer({
         resolved.warnings && resolved.warnings.length > 0
           ? `\n\n> **Warning**: ${resolved.warnings.join(' ')}`
           : '';
+      const notes = approvalNote + workspaceNote + warningsNote;
+      const warningData = resolved.warnings.length
+        ? { warnings: resolved.warnings, fallbackNotice: resolved.fallbackNotice }
+        : {};
+      if (target && approvalMode === 'auto') {
+        const { plan, addedWorkers } = store.appendWorkersToPlan(target.id, resolved.workers);
+        const result = launchAppendedWorkers(plan, addedWorkers.map((w) => w.name));
+        result.content[0].text += notes;
+        Object.assign(result.structuredContent, warningData);
+        return result;
+      }
+
+      const plan = store.createPlan({
+        conversationId: cid,
+        swarmTitle: args.swarmTitle || target?.swarmTitle,
+        goal: args.goal || target?.goal,
+        cwd,
+        approvalMode,
+        modelSelectionMode: settings.modelSelectionMode,
+        workers: resolved.workers,
+        targetPlanId: target?.id,
+      });
+      const md = formatPlanMarkdownTable(plan);
+      const appendNote = target
+        ? `\n\n确认后将原地并入运行中的轮次 \`${target.id}\`，不干扰原有成员。若审批时该轮已结束，将作为新一轮启动。请立即结束本轮，等待用户在卡片上审批。`
+        : '';
       const autoWakeLikely =
         Boolean(normalizeConversationId(plan.conversationId)) && readAutoWakeAvailability();
       const nextStepNote =
@@ -2154,20 +2335,21 @@ export function createCodexSwarmServer({
             : '\n\nAuto-approved: proceed immediately to `codex_swarm_run{planId}`, output a concise 1-line launch status with `[Codex Swarm](sidecar://codex-swarm/codex_swarm_board/)` in the SAME turn, and then wait via `codex_swarm_wait{planId}`.';
 
       return {
-        content: [{ type: 'text', text: md + approvalNote + workspaceNote + warningsNote + nextStepNote }],
+        content: [{ type: 'text', text: md + notes + appendNote + nextStepNote }],
         structuredContent: {
           plan,
           conversationId: plan.conversationId || null,
-          ...(resolved.warnings && resolved.warnings.length > 0
-            ? {
-                warnings: resolved.warnings,
-                fallbackNotice: resolved.fallbackNotice,
-              }
-            : {}),
+          ...warningData,
         },
       };
-    },
-  );
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: err.message }],
+        ...(err.code ? { structuredContent: { errorCode: err.code } } : {}),
+      };
+    }
+  }
 
   // 5. Update an existing plan (ALWAYS respects user manual overrides from approval card!)
   server.registerTool(
@@ -2379,11 +2561,11 @@ export function createCodexSwarmServer({
           const noteMatchesOrEmpty =
             !cleanNote ||
             cleanNote === existingNoteForDecision ||
-            (args.decision === 'approve' && existing.status === 'launched');
+            (args.decision === 'approve' && ['launched', 'merged'].includes(existing.status));
           const decisionAlreadyMatchesStatus =
             noteMatchesOrEmpty &&
             ((args.decision === 'approve' &&
-              (existing.status === 'approved' || existing.status === 'launched')) ||
+              ['approved', 'launched', 'merged'].includes(existing.status)) ||
               (args.decision === 'cancel' && existing.status === 'cancelled') ||
               (args.decision === 'revise' && existing.status === 'revision_requested'));
           // R21: Allow same-status note updates (revise on revision_requested, cancel on cancelled)
@@ -2470,7 +2652,7 @@ export function createCodexSwarmServer({
               actor: args.actor || 'user',
               note: args.note || '',
             });
-            return { updated };
+            return { updated, alreadyMerged: existing.status === 'merged' };
           } catch (err) {
             return {
               errorResponse: {
@@ -2492,6 +2674,28 @@ export function createCodexSwarmServer({
         return lockOutcome.errorResponse;
       }
       const updated = lockOutcome.updated;
+
+      if (updated.status === 'merged') {
+        const target = store.getPlan(updated.mergedIntoPlanId);
+        if (!target || target.conversationId !== updated.conversationId) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: '已合并的目标轮次不存在。' }],
+            structuredContent: { errorCode: 'PLAN_NOT_FOUND' },
+          };
+        }
+        const addedWorkers = updated.workers.map((w) => w.name);
+        if (args.launch === true) {
+          return launchAppendedWorkers(target, addedWorkers, {
+            merged: true,
+            replay: lockOutcome.alreadyMerged,
+          });
+        }
+        return {
+          content: [{ type: 'text', text: `已将 ${addedWorkers.join(', ')} 原地并入轮次 ${target.id}。请调用 codex_swarm_run{planId: "${target.id}"} 启动新增成员。` }],
+          structuredContent: { plan: target, mergedIntoPlanId: target.id, addedWorkers, appendedInPlace: true },
+        };
+      }
 
       if (args.decision === 'approve' && args.launch === true) {
         let launched;
@@ -2780,21 +2984,18 @@ export function createCodexSwarmServer({
         planId: z.string().describe('Plan ID'),
         workerName: z.string().describe('Target worker name'),
         message: z.string().min(1).describe('Follow-up prompt or review feedback'),
+        compactFirst: z.boolean().optional().describe('Require successful native context compaction before resuming'),
+        force: z.boolean().optional().describe('Bypass the overload block while retaining automatic compaction'),
       },
     },
     async (args, extra) => {
       const cid = extractConversationId(args, extra);
-      if (cid) {
-        const { activePlan } = resolveScopedPlan({
-          planId: args.planId,
-          conversationId: cid,
-        });
-        if (!activePlan) {
-          return {
-            isError: true,
-            content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
-          };
-        }
+      const { activePlan } = resolveScopedPlan({ planId: args.planId, conversationId: cid });
+      if (!activePlan) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Plan "${args.planId}" not found.` }],
+        };
       }
       if (typeof args.message !== 'string' || !args.message.trim()) {
         return {
@@ -2809,12 +3010,61 @@ export function createCodexSwarmServer({
         };
       }
       let workerSummary;
+      let contextUsage;
+      let compactedInfo;
+      let compactWarning;
       try {
+        const { planId, workerName } = args;
+        const state = activePlan.workers.some((w) => w.name === workerName)
+          ? store.getWorkerState(planId, workerName)
+          : null;
+        if (state?.threadId && TERMINAL_WORKER_STATUSES.has(state.status) &&
+            !state.archivedAt && state.memoryState !== 'archived' &&
+            !state.sessionReclaimedAt && !state.reclaimedAt) {
+          const eff = readStrictEffectiveSettingsOrError(activePlan.conversationId || cid);
+          if (!eff.ok) return eff.response;
+          const { workerContextAutoCompactPct: autoPct, workerContextBlockPct: blockPct } = eff.eff.settings;
+          const ctx = await inspectContext(planId, workerName, eff.eff.settings);
+          contextUsage = ctx;
+          const shouldCompact = autoPct > 0 && ctx?.available && ctx.usedPercent >= autoPct;
+          if (!args.force && !args.compactFirst && blockPct > 0 && ctx?.available &&
+              (ctx.usedPercent >= blockPct || (shouldCompact && ctx.compactedCount >= 2))) {
+            return {
+              isError: true,
+              content: [{
+                type: 'text',
+                text: `CONTEXT_OVERLOADED: ${workerName} 上下文已达 ${ctx.usedPercent}% (${ctx.usedTokens}/${ctx.contextWindow})，已压缩 ${ctx.compactedCount ?? 0} 次。继续复用效率将显著下降，建议新派上下文干净的子代理。确需复用可传 compactFirst: true 或 force: true。`,
+              }],
+              structuredContent: { errorCode: 'CONTEXT_OVERLOADED', contextUsage: ctx, planId, workerName },
+            };
+          }
+          if (args.compactFirst || shouldCompact) {
+            try {
+              const compacted = await runner.compactWorkerThread(planId, workerName);
+              if (!compacted.ok) throw new Error(compacted.error || 'Native compaction failed');
+              contextUsage = compacted.contextUsage;
+              compactedInfo = {
+                beforePct: ctx?.usedPercent ?? null,
+                afterPct: contextUsage?.usedPercent ?? null,
+              };
+            } catch (err) {
+              if (args.compactFirst) {
+                return {
+                  isError: true,
+                  content: [{ type: 'text', text: `CONTEXT_COMPACT_FAILED: 压缩失败，未发送追问。\n${err.message}` }],
+                  structuredContent: { errorCode: 'CONTEXT_COMPACT_FAILED', contextUsage: ctx, planId, workerName },
+                };
+              }
+              compactWarning = `自动压缩失败，已继续发送追问（${err.message}）。`;
+            }
+          }
+        }
         reclaimer.invalidateWorktreeCache();
         workerSummary = runner.sendWorkerMessage(
           args.planId,
           args.workerName,
           args.message,
+          { contextUsage, compaction: compactedInfo },
         );
       } catch (err) {
         return {
@@ -2836,6 +3086,10 @@ export function createCodexSwarmServer({
       }
 
       const armErrSuffix = armError ? ` (auto-wake registration failed: ${armError})` : '';
+      const pct = (value) => value == null ? '—' : `${value}%`;
+      const compactNote = compactedInfo
+        ? `上下文已压缩（${pct(compactedInfo.beforePct)} → ${pct(compactedInfo.afterPct)}）。\n`
+        : compactWarning ? `${compactWarning}\n` : '';
       const sendNote = autoWakeAvailable
         ? `Resumed Codex worker \`${workerSummary.workerName}\` (threadId=${workerSummary.threadId}). Sidecar auto-wake is ACTIVE — END YOUR TURN IMMEDIATELY (zero polling; Sidecar will wake this conversation on any worker state change or final settlement).`
         : `Resumed Codex worker \`${workerSummary.workerName}\` (threadId=${workerSummary.threadId})${armErrSuffix}. Call \`codex_swarm_wait{planId: "${args.planId}"}\` to await completion.`;
@@ -2844,12 +3098,14 @@ export function createCodexSwarmServer({
         content: [
           {
             type: 'text',
-            text: sendNote,
+            text: compactNote + sendNote,
           },
         ],
         structuredContent: {
           planId: args.planId,
           worker: workerSummary,
+          ...(compactedInfo ? { compactedInfo } : {}),
+          ...(compactWarning ? { compactWarning } : {}),
           autoWakeAvailable,
           ...(armError ? { autoWakeError: armError } : {}),
         },
@@ -3070,6 +3326,7 @@ export function createCodexSwarmServer({
         ? states.filter((s) => s.workerName === args.workerName)
         : states
       ).map(formatWorkerSummary);
+      await attachContextUsage([{ planId: plan.id, workers: filtered }], settings);
       const settled = isWorkerSummariesSettled(effectivePlan, allFormatted);
       const autoWakeStatus = buildAutoWakeSummary(effectivePlan);
 
@@ -3456,7 +3713,7 @@ export function createCodexSwarmServer({
     },
     async (args = {}, extra) => {
       const cid = extractConversationId(args, extra);
-      const state = buildDashboardState({
+      const state = await buildDashboardState({
         planId: args.planId,
         conversationId: cid,
         surface: args.surface,

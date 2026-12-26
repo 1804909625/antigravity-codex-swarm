@@ -1270,6 +1270,41 @@ body[data-theme="light"] .conv-plan-select {
   font-size: 11.5px;
   flex-shrink: 0;
 }
+.thread-head:has(.ctx-usage-pill) {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.ctx-usage-pill {
+  display: inline-flex;
+  max-width: 100%;
+  padding: 1px 7px;
+  border: 1px solid var(--border-1);
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.ctx-usage-pill.is-healthy {
+  background: var(--surface-2);
+  color: var(--fg-2);
+}
+.ctx-usage-pill.is-warn {
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border-color: var(--saffron-border);
+}
+.ctx-usage-pill.is-critical {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+}
+@media (max-width: 460px) {
+  .thread-row { flex-wrap: wrap; }
+  .thread-row .thread-left { flex-basis: 200px; }
+  .thread-row .thread-right { margin-left: auto; }
+  .member-head-left:has(.ctx-usage-pill) { overflow-wrap: anywhere; }
+}
 .thread-oneline {
   font-size: 12px;
   color: var(--fg-3);
@@ -2423,6 +2458,14 @@ body[data-theme="light"] .step-commentary {
 .board-all-jump:hover { text-decoration: underline; }
 
 .composer-wrap { padding: 12px 14px; }
+.composer-ctx-hint {
+  margin-bottom: 6px;
+  color: var(--warn-text);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.composer-ctx-hint.is-critical { color: var(--danger); }
 .composer-box {
   border-radius: 18px;
   border: 1px solid var(--border-2);
@@ -2758,6 +2801,19 @@ body[data-theme="light"] .step-commentary {
 }
 .settings-card-row > div {
   min-width: 0;
+}
+#card-worker-guards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  font-size: 12px;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+#card-worker-guards .settings-card-row { gap: 6px 12px; }
+#card-worker-guards .pill-seg-btn { flex: 1 1 auto; padding-inline: 10px; }
+@media (max-width: 460px) {
+  #card-worker-guards .pill-seg { width: 100%; }
 }
 .settings-card-desc {
   font-size: 12px;
